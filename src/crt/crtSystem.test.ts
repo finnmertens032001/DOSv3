@@ -84,11 +84,12 @@ test('Aging uniforms degrade realistically at age = 1 and degauss temporarily cl
   assert.equal(settled.degaussEnvelope, 0);
 });
 
-test('CRT OSD has all 17 items, renders 320x200 pixels, auto-closes after 15s, and launches DOS System Options', () => {
-  assert.equal(OSD_MENU_ITEMS.length, 17);
+test('CRT OSD has all 18 items including CRT Zoom, renders 320x200 pixels, auto-closes after 15s, and launches DOS System Options', () => {
+  assert.equal(OSD_MENU_ITEMS.length, 18);
   const defaults = computeOsdShaderParams(DEFAULT_OSD_SETTINGS);
   assert.equal(defaults.brightnessOffset, 0);
   assert.equal(defaults.contrastScale, 1);
+  assert.equal(defaults.cameraZoom, 1);
   assert.deepEqual(defaults.colorGain, [1, 1, 1]);
 
   let degaussed = false;
@@ -113,6 +114,13 @@ test('CRT OSD has all 17 items, renders 320x200 pixels, auto-closes after 15s, a
   osd.update(makeInput(['right']), 0.016, false);
   assert.equal(osd.settings.contrast, 52);
 
+  // Navigate to CRT Zoom & adjust up
+  osd.selectedIndex = OSD_MENU_ITEMS.findIndex((i) => i.id === 'zoom');
+  assert.ok(osd.selectedIndex >= 0);
+  osd.update(makeInput(['right']), 0.016, false);
+  assert.equal(osd.settings.zoom, 52);
+  assert.ok(computeOsdShaderParams(osd.settings).cameraZoom > 1.0);
+
   // Navigate to Degauss & trigger
   osd.selectedIndex = OSD_MENU_ITEMS.findIndex((i) => i.id === 'degauss');
   osd.update(makeInput(['confirm']), 0.016, false);
@@ -122,6 +130,7 @@ test('CRT OSD has all 17 items, renders 320x200 pixels, auto-closes after 15s, a
   osd.selectedIndex = OSD_MENU_ITEMS.findIndex((i) => i.id === 'recall');
   osd.update(makeInput(['confirm']), 0.016, false);
   assert.equal(osd.settings.contrast, 50);
+  assert.equal(osd.settings.zoom, 50);
 
   // Auto-close after inactivity
   osd.update(makeInput(), OSD_AUTO_CLOSE_SEC + 0.1, false);

@@ -33,6 +33,7 @@ export type OsdItemId =
   | 'moire'
   | 'osdPos'
   | 'recall'
+  | 'zoom'
   | 'dosOptions';
 
 export type ColorTempPreset = '6500K' | '9300K' | 'User';
@@ -55,6 +56,7 @@ export interface OsdSettings {
   colorB: number; // 0..100 (default 100)
   moire: number; // 0..100 (default 0)
   osdPos: number; // 0..100 (default 50)
+  zoom: number; // 0..100 (default 50 = 1.00x, 100 = 5.00x)
 }
 
 export const DEFAULT_OSD_SETTINGS: OsdSettings = {
@@ -75,6 +77,7 @@ export const DEFAULT_OSD_SETTINGS: OsdSettings = {
   colorB: 100,
   moire: 0,
   osdPos: 50,
+  zoom: 50,
 };
 
 export interface OsdMenuItem {
@@ -100,6 +103,7 @@ export const OSD_MENU_ITEMS: readonly OsdMenuItem[] = [
   { id: 'moire', label: 'Moire', kind: 'slider' },
   { id: 'osdPos', label: 'OSD Position', kind: 'slider' },
   { id: 'recall', label: 'Recall', kind: 'action' },
+  { id: 'zoom', label: 'CRT Zoom', kind: 'slider' },
   { id: 'dosOptions', label: 'DOS System Options', kind: 'action' },
 ];
 
@@ -115,6 +119,14 @@ export interface OsdShaderParams {
   rotation: number;
   colorGain: [number, number, number];
   moireAmount: number;
+  cameraZoom: number;
+}
+
+export function computeOsdZoomFactor(zoomSetting: number): number {
+  const z = Math.max(0, Math.min(100, zoomSetting));
+  return z >= 50
+    ? Math.pow(5.0, (z - 50) / 50)
+    : 0.65 + (z / 50) * 0.35;
 }
 
 export function computeOsdShaderParams(s: OsdSettings): OsdShaderParams {
@@ -160,6 +172,7 @@ export function computeOsdShaderParams(s: OsdSettings): OsdShaderParams {
     rotation,
     colorGain,
     moireAmount: s.moire / 100,
+    cameraZoom: computeOsdZoomFactor(s.zoom),
   };
 }
 
@@ -318,6 +331,10 @@ export const OSD_ICONS_16X16: Record<OsdItemId, readonly number[]> = {
     0x03e0, 0x0ff8, 0x1c1c, 0x3004, 0x7c02, 0x7802, 0x7001, 0x4001,
     0x0001, 0x0002, 0x4002, 0x6004, 0x3008, 0x1ff0, 0x07c0, 0x0000,
   ],
+  zoom: [
+    0x07c0, 0x1830, 0x2108, 0x4104, 0x47c4, 0x4104, 0x2108, 0x1830,
+    0x07f0, 0x0038, 0x001c, 0x000e, 0x0006, 0x0000, 0x0000, 0x0000,
+  ],
   dosOptions: [
     0x0000, 0x0000, 0x3c00, 0x4200, 0x40c8, 0x40c4, 0x4002, 0x40c4,
     0x42c8, 0x3c00, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
@@ -363,6 +380,8 @@ export class CrtOsdController {
   private nativeImageData: ImageData | null = null;
 
   private callbacks: OsdCallbacks;
+  private holdRepeatAction: 'left' | 'right' | 'up' | 'down' | null = null;
+  private holdRepeatTimer = 0;
 
   constructor(callbacks: OsdCallbacks) {
     this.callbacks = callbacks;
@@ -467,18 +486,49 @@ export class CrtOsdController {
 
     const item = OSD_MENU_ITEMS[this.selectedIndex]!;
 
+    let repeatDir: 'left' | 'right' | 'up' | 'down' | null = null;
+    if (input.isHeld('left')) repeatDir = 'left';
+    else if (input.isHeld('right')) repeatDir = 'right';
+    else if (input.isHeld('up')) repeatDir = 'up';
+    else if (input.isHeld('down')) repeatDir = 'down';
+
+    let firedRepeat: 'left' | 'right' | 'up' | 'down' | null = null;
+    if (repeatDir && !input.has(repeatDir)) {
+      if (this.holdRepeatAction !== repeatDir) {
+        this.holdRepeatAction = repeatDir;
+        this.holdRepeatTimer = 0.28;
+      } else {
+        this.holdRepeatTimer -= dt;
+        if (this.holdRepeatTimer <= 0) {
+          this.holdRepeatTimer = 0.055;
+          firedRepeat = repeatDir;
+        }
+      }
+    } else if (repeatDir && input.has(repeatDir)) {
+      this.holdRepeatAction = repeatDir;
+      this.holdRepeatTimer = 0.28;
+    } else {
+      this.holdRepeatAction = null;
+      this.holdRepeatTimer = 0;
+    }
+
+    const trigLeft = input.has('left') || firedRepeat === 'left';
+    const trigRight = input.has('right') || firedRepeat === 'right';
+    const trigUp = input.has('up') || firedRepeat === 'up';
+    const trigDown = input.has('down') || firedRepeat === 'down';
+
     if (this.colorSubMode && item.id === 'colorTemp') {
-      if (input.has('up')) {
+      if (trigUp) {
         resetTimer();
         this.colorSubIndex = (this.colorSubIndex + 3) % 4;
         this.callbacks.onBlip?.();
-      } else if (input.has('down')) {
+      } else if (trigDown) {
         resetTimer();
         this.colorSubIndex = (this.colorSubIndex + 1) % 4;
         this.callbacks.onBlip?.();
-      } else if (input.has('left') || input.has('right')) {
+      } else if (trigLeft || trigRight) {
         resetTimer();
-        const dir = input.has('right') ? 1 : -1;
+        const dir = trigRight ? 1 : -1;
         if (this.colorSubIndex === 0) {
           this.cycleColorPreset(dir);
         } else {
@@ -502,18 +552,18 @@ export class CrtOsdController {
       return true;
     }
 
-    if (input.has('up')) {
+    if (trigUp) {
       resetTimer();
       this.selectedIndex =
         (this.selectedIndex - 1 + OSD_MENU_ITEMS.length) % OSD_MENU_ITEMS.length;
       this.callbacks.onBlip?.();
-    } else if (input.has('down')) {
+    } else if (trigDown) {
       resetTimer();
       this.selectedIndex = (this.selectedIndex + 1) % OSD_MENU_ITEMS.length;
       this.callbacks.onBlip?.();
-    } else if (input.has('left') || input.has('right')) {
+    } else if (trigLeft || trigRight) {
       resetTimer();
-      const dir = input.has('right') ? 1 : -1;
+      const dir = trigRight ? 1 : -1;
       this.adjustItem(item, dir);
       this.callbacks.onBlip?.();
     } else if (input.has('confirm')) {
@@ -787,7 +837,11 @@ export class CrtOsdController {
         >;
         const val = this.settings[key];
         this.drawSliderBar(centerX - 60, whiteY + 20, 120, 10, val);
-        this.drawOsdTextCentered(centerX, whiteY + 35, String(val), rr, rg, rb);
+        const valueLabel =
+          activeItem.id === 'zoom'
+            ? `${val} (${computeOsdZoomFactor(val).toFixed(2)}x)`
+            : String(val);
+        this.drawOsdTextCentered(centerX, whiteY + 35, valueLabel, rr, rg, rb);
       } else if (activeItem.kind === 'colorTemp') {
         const presetLabel = `< ${this.settings.colorTempPreset} >`;
         this.drawOsdTextCentered(centerX, whiteY + 19, presetLabel, rr, rg, rb);

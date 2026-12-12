@@ -288,6 +288,9 @@ export class DosLauncher {
     } else if (input.has('num8') && this.games.length >= 8) {
       this.selectedIndex = 7;
       this.launchSelected();
+    } else if (input.has('num9') && this.games.length >= 9) {
+      this.selectedIndex = 8;
+      this.launchSelected();
     } else if (input.has('confirm')) {
       this.launchSelected();
     }

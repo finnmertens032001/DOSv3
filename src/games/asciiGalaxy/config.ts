@@ -1,0 +1,130 @@
+/**
+ * ============================================================================
+ * ASCII GALAXY — TUNABLE CONFIGURATION CONSTANTS
+ * All simulation parameters, Milky Way structural constants, zoom limits,
+ * time steps, and VGA palette definitions live here.
+ * ============================================================================
+ */
+
+export const GALAXY_CONFIG = {
+  // Default and allowed total star counts (billions)
+  minStarsBillion: 100,
+  maxStarsBillion: 400,
+  defaultStarsBillion: 250,
+  defaultSeed: 19890420,
+
+  // Milky Way structure (in light years)
+  galaxyDiameterLy: 100_000,
+  galaxyRadiusLy: 50_000,
+  diskThicknessLy: 1_000,
+  thinDiskScaleLengthLy: 8_480, // ~2.6 kpc
+  thinDiskScaleHeightLy: 978,   // ~300 pc
+  thickDiskScaleLengthLy: 11_740, // ~3.6 kpc
+  thickDiskScaleHeightLy: 2_935,  // ~900 pc
+  bulgeScaleRadiusLy: 2_600,
+  barHalfLengthLy: 13_000,
+  barAngleRad: (27 * Math.PI) / 180,
+  haloScaleRadiusLy: 18_000,
+
+  // Solar galactocentric position (IAU-aligned: +X toward GC, +Y solar rotation, +Z North)
+  sunDistanceFromCoreLy: 26_000,
+  sunHeightAbovePlaneLy: 55,
+  sunOrbitalSpeedKms: 220,
+
+  // Catalog / procedural merge rules
+  catalogCompleteRadiusLy: 15, // Inside 15 ly of Sol, no procedural stars are spawned
+
+  // Cell lattice tiers (light years) for procedural star generation
+  starCellTiersLy: [4, 16, 64] as readonly number[],
+  maxDrawnStarsPerFrame: 30_000,
+  maxLruCacheCells: 8192,
+  maxSyncCellsPerFrame: 8,
+  maxWorkerCellsInFlight: 32,
+
+  // View & zoom limits (meters per horizontal cell)
+  // Galaxy: 100,000 ly across ~90 map cells => ~1.11e3 ly/cell => ~1.05e19 m/cell
+  // Planet surface detail: ~1 m/cell
+  maxMetersPerCell: 2.0e19,
+  minMetersPerCell: 1.0,
+  initialMetersPerCell: 1.25e19, // Fits whole Milky Way comfortably in map pane
+
+  // Cell aspect ratio: in 132x50 stretched onto 4:3 CRT, cellH/cellW ≈ 1.98 ≈ 2.0
+  // Standard monospace fonts are also ~1:2 width:height.
+  cellAspectRatio: 2.0,
+
+  // Default grid size
+  defaultCols: 132,
+  defaultRows: 50,
+
+  // Nearby catalog update rate & visible rows
+  nearbyRefreshIntervalSec: 0.2, // 5 Hz
+  nearbyCount: 14,
+  maxLabelsOnMap: 15,
+
+  // Persistence key
+  storageKey: 'ascii_galaxy_settings_v1',
+} as const;
+
+export const TIME_SPEED_STEPS: readonly {
+  scale: number;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { scale: 1, label: '1x real time', shortLabel: '1x' },
+  { scale: 10, label: '10 seconds per second', shortLabel: '10x' },
+  { scale: 60, label: '1 minute per second', shortLabel: '60x' },
+  { scale: 600, label: '10 minutes per second', shortLabel: '600x' },
+  { scale: 3600, label: '1 hour per second', shortLabel: '1h/s' },
+  { scale: 86_400, label: '1 day per second', shortLabel: '1d/s' },
+  { scale: 864_000, label: '10 days per second', shortLabel: '10d/s' },
+  { scale: 31_557_600, label: '1 year per second', shortLabel: '1yr/s' },
+  { scale: 315_576_000, label: '10 years per second', shortLabel: '10yr/s' },
+  { scale: 3.15576e10, label: '1,000 years per second', shortLabel: '1kyr/s' },
+  { scale: 3.15576e12, label: '100,000 years per second', shortLabel: '100kyr/s' },
+  { scale: 3.15576e13, label: '1 Myr per second', shortLabel: '1Myr/s' },
+  { scale: 3.15576e14, label: '10 Myr per second', shortLabel: '10Myr/s' },
+];
+
+// Exact 16-color VGA palette indices
+export const VGA = {
+  BLACK: 0,
+  BLUE: 1,
+  GREEN: 2,
+  CYAN: 3,
+  RED: 4,
+  MAGENTA: 5,
+  BROWN: 6,
+  LIGHT_GRAY: 7,
+  DARK_GRAY: 8,
+  BRIGHT_BLUE: 9,
+  BRIGHT_GREEN: 10,
+  BRIGHT_CYAN: 11,
+  BRIGHT_RED: 12,
+  BRIGHT_MAGENTA: 13,
+  YELLOW: 14,
+  WHITE: 15,
+} as const;
+
+export type VgaColor = (typeof VGA)[keyof typeof VGA];
+
+// Monochrome mapping (preserves brightness hierarchy on black background)
+export const VGA_MONO_MAP: readonly number[] = [
+  0,  // 0 Black -> Black
+  8,  // 1 Blue -> Dark Gray
+  7,  // 2 Green -> Light Gray
+  7,  // 3 Cyan -> Light Gray
+  8,  // 4 Red -> Dark Gray
+  7,  // 5 Magenta -> Light Gray
+  7,  // 6 Brown -> Light Gray
+  7,  // 7 Light Gray -> Light Gray
+  8,  // 8 Dark Gray -> Dark Gray
+  15, // 9 Bright Blue -> White
+  15, // 10 Bright Green -> White
+  15, // 11 Bright Cyan -> White
+  15, // 12 Bright Red -> White
+  15, // 13 Bright Magenta -> White
+  15, // 14 Yellow -> White
+  15, // 15 White -> White
+];
+
+export const DENSITY_RAMP = ' .:-=+*#%@';

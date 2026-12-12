@@ -27,6 +27,8 @@ import { Chess3dGame } from './games/chess3d/game';
 import { FlashPlayerGame } from './games/flashPlayer/game';
 import { AsciiAquariumGame } from './games/asciiAquarium/game';
 import { LastSectorGame } from './games/lastSector/game';
+import { AsciiGalaxyGame } from './games/asciiGalaxy/game';
+import { presentToCanvas } from './games/asciiGalaxy/cellRenderer';
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -40,13 +42,15 @@ export default function App() {
 
     const params = new URLSearchParams(window.location.search);
     const autoParam = params.get('autostart');
+    const isStandalone = params.get('standalone') === '1';
     const isAutostart =
       autoParam === '1' ||
       autoParam === 'universe' ||
       autoParam === 'chess3d' ||
       autoParam === 'flash' ||
       autoParam === 'aquarium' ||
-      autoParam === 'lastsector';
+      autoParam === 'lastsector' ||
+      autoParam === 'asciigalaxy';
 
     let currentPhosphor: PhosphorMode = CRT_CONFIG.defaultPhosphor;
     let systemSettings: DosSystemSettings = loadSystemSettings();
@@ -68,6 +72,7 @@ export default function App() {
     const flashGame = new FlashPlayerGame();
     const aquariumGame = new AsciiAquariumGame();
     const lastSectorGame = new LastSectorGame();
+    const asciiGalaxyGame = new AsciiGalaxyGame();
     const games = [
       cryptGame,
       crypt2Game,
@@ -77,7 +82,62 @@ export default function App() {
       flashGame,
       aquariumGame,
       lastSectorGame,
+      asciiGalaxyGame,
     ];
+
+    if (isStandalone) {
+      const canvas = document.createElement('canvas');
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      canvas.style.display = 'block';
+      canvas.style.imageRendering = 'pixelated';
+      container.innerHTML = '';
+      container.appendChild(canvas);
+
+      const cellW = 8;
+      const cellH = 16;
+      const updateGridSize = () => {
+        const w = Math.max(640, container.clientWidth || Math.floor(window.innerHeight * (4 / 3)));
+        const h = Math.max(480, container.clientHeight || window.innerHeight);
+        const cols = Math.max(80, Math.floor(w / cellW));
+        const rows = Math.max(30, Math.floor(h / cellH));
+        asciiGalaxyGame.setViewportGridSize(cols, rows);
+      };
+
+      asciiGalaxyGame.init({
+        audio,
+        requestExitToLauncher: () => {},
+      });
+      asciiGalaxyGame.setStandaloneCanvas(canvas);
+      updateGridSize();
+      window.addEventListener('resize', updateGridSize);
+      const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateGridSize) : null;
+      ro?.observe(container);
+      input.attach();
+
+      let rafId = 0;
+      let prevTs = performance.now();
+      const tick = (now: number) => {
+        const dt = Math.min(0.1, Math.max(0.001, (now - prevTs) / 1000));
+        prevTs = now;
+        const frameInput = input.consumeFrame();
+        asciiGalaxyGame.update(frameInput, dt);
+        asciiGalaxyGame.render(grid);
+        presentToCanvas(asciiGalaxyGame.cellBuffer, canvas, cellW, cellH);
+        rafId = window.requestAnimationFrame(tick);
+      };
+      rafId = window.requestAnimationFrame(tick);
+
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        window.removeEventListener('resize', updateGridSize);
+        ro?.disconnect();
+        detachAudioUnlock();
+        input.detach();
+        asciiGalaxyGame.exit();
+        audio.dispose();
+      };
+    }
 
     const textModeManager = new TextModeManager(() => {
       triggerModeResyncState(agingState);
@@ -217,6 +277,10 @@ export default function App() {
           ds.floor = lastSectorGame.save.currentScene;
           ds.phase = lastSectorGame.screen;
           ds.state = lastSectorGame.screen === 'playing' ? 'playing' : 'title';
+        } else if (activeId === 'asciigalaxy') {
+          ds.floor = asciiGalaxyGame.getScaleLevel();
+          ds.phase = asciiGalaxyGame.modal;
+          ds.state = 'playing';
         }
       }
     };
@@ -265,6 +329,9 @@ export default function App() {
       launcher.launchSelected(true);
     } else if (autoParam === 'lastsector') {
       launcher.selectedIndex = games.indexOf(lastSectorGame);
+      launcher.launchSelected(true);
+    } else if (autoParam === 'asciigalaxy') {
+      launcher.selectedIndex = games.indexOf(asciiGalaxyGame);
       launcher.launchSelected(true);
     }
 
@@ -403,7 +470,9 @@ export default function App() {
                               ? String(aquariumGame.core.save.fish.length)
                               : active?.id === 'lastsector'
                                 ? lastSectorGame.save.currentScene
-                                : '';
+                                : active?.id === 'asciigalaxy'
+                                  ? asciiGalaxyGame.getScaleLevel()
+                                  : '';
             const pStr =
               active?.id === 'crypt'
                 ? cryptGame.core.phase
@@ -421,7 +490,9 @@ export default function App() {
                             ? aquariumGame.core.screen
                             : active?.id === 'lastsector'
                               ? lastSectorGame.screen
-                              : '';
+                              : active?.id === 'asciigalaxy'
+                                ? asciiGalaxyGame.modal
+                                : '';
             if (fStr !== lastFloor || pStr !== lastPhase) {
               lastFloor = fStr;
               lastPhase = pStr;
@@ -469,11 +540,15 @@ export default function App() {
   }, []);
 
   return (
-    <main className="relative w-screen h-screen bg-black overflow-hidden">
+    <main className="relative w-screen h-screen bg-black overflow-hidden flex items-center justify-center">
       <div
         ref={mountRef}
         data-testid="crt-viewport"
-        className="w-full h-full"
+        className="relative bg-black overflow-hidden"
+        style={{
+          width: 'min(100vw, calc(100vh * 4 / 3))',
+          height: 'min(100vh, calc(100vw * 3 / 4))',
+        }}
         aria-label="CRT Monitor Display"
       />
       <button
