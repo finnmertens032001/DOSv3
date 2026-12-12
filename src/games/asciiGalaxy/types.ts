@@ -150,6 +150,8 @@ export interface MinorBeltSpec {
   provenance: ProvenanceTag;
 }
 
+export type BlackHoleKind = 'SMBH' | 'IMBH' | 'stellar BH';
+
 export interface CompanionStarSpec {
   id: string;
   name: string;
@@ -161,6 +163,8 @@ export interface CompanionStarSpec {
   teffK: number | null;
   orbit: OrbitalElements;
   provenance: ProvenanceTag;
+  approx?: boolean;
+  specialNote?: string;
 }
 
 export interface StarRecord {
@@ -208,8 +212,20 @@ export interface StarRecord {
   belts?: MinorBeltSpec[];
   /** Extra note (e.g. for Sgr A* or special objects) */
   specialNote?: string;
-  /** True if Sgr A* or other non-stellar galactic feature */
+  /** True if Sgr A* (Galactic Centre anchor) */
   isSgrAStar?: boolean;
+  /** True for any black hole (Sgr A*, M87*, Cygnus X-1, IMBHs, procedural BHs) */
+  isBlackHole?: boolean;
+  /** Classification for black holes */
+  bhKind?: BlackHoleKind;
+  /** True if extragalactic (excluded from Milky Way flat rotation & local galaxy field) */
+  isExtragalactic?: boolean;
+  /** True if relativistic jets start ON by default (e.g. M87*) */
+  jetsDefaultOn?: boolean;
+  /** Whether an accretion disc is actively fed (SMBHs & companion-fed binaries) */
+  hasAccretionDisc?: boolean;
+  /** Optional accretion disc inclination override in degrees */
+  discInclinationDeg?: number;
   /** Whether planets have already been populated */
   planetsGenerated?: boolean;
 }
@@ -233,7 +249,31 @@ export type SelectionTarget =
   | { type: 'star'; star: StarRecord }
   | { type: 'planet'; star: StarRecord; planet: PlanetRecord }
   | { type: 'moon'; star: StarRecord; planet: PlanetRecord; moon: MoonRecord }
+  | { type: 'companion'; star: StarRecord; companion: CompanionStarSpec }
   | { type: 'region'; region: RegionFeature };
+
+const SOLAR_MASS_APPROX_KG = 1.98847e30;
+
+export function isBlackHoleRecord(star: Pick<StarRecord, 'isBlackHole' | 'isSgrAStar' | 'spectralLetter'>): boolean {
+  return Boolean(star.isBlackHole || star.isSgrAStar || star.spectralLetter === 'BH');
+}
+
+export function getBlackHoleKind(star: StarRecord): BlackHoleKind {
+  if (star.bhKind) return star.bhKind;
+  if (star.isSgrAStar || star.id === 'star_sgra' || star.id === 'star_m87') return 'SMBH';
+  const massSol = (star.massKg ?? 0) / SOLAR_MASS_APPROX_KG;
+  if (massSol >= 1e5) return 'SMBH';
+  if (massSol >= 100) return 'IMBH';
+  return 'stellar BH';
+}
+
+export function isBlackHoleAccreting(star: StarRecord): boolean {
+  if (!isBlackHoleRecord(star)) return false;
+  if (star.hasAccretionDisc !== undefined) return star.hasAccretionDisc;
+  const kind = getBlackHoleKind(star);
+  if (kind === 'SMBH') return true;
+  return star.multiplicity > 1 || (star.companions?.length ?? 0) > 0;
+}
 
 export interface NBodyBodyState {
   id: string;

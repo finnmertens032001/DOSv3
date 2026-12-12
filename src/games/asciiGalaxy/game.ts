@@ -3,6 +3,7 @@ import type { CharGrid } from '../../engine/grid';
 import type { InputState } from '../../engine/input';
 import { TEXT_MODES, TextCellBuffer } from '../../engine/textMode';
 import { screenUVToCell } from '../lastSector/inputCursor';
+import { BlackHoleRenderCache, renderBlackHole } from './blackHoleRenderer';
 import { RealStarCatalog } from './catalogs';
 import {
   applyDepthDimming,
@@ -22,6 +23,7 @@ import {
 } from './camera3d';
 import { AsciiCellBuffer, presentToTextCellBuffer } from './cellRenderer';
 import {
+  BLACK_HOLE_CONFIG,
   DENSITY_RAMP,
   GALAXY_CONFIG,
   TIME_SPEED_STEPS,
@@ -31,9 +33,11 @@ import {
 import {
   addMetersToSector,
   AU_M,
+  C_LIGHT,
   DAY_SEC,
   formatDistanceMeters,
   formatSci,
+  G_CONST,
   type GalacticSectorCoord,
   LY_M,
   nowJ2000Days,
@@ -51,6 +55,7 @@ import {
 import {
   evaluateGalaxyVisualField,
   generateProceduralPlanets,
+  getGlobularClusterIMBHs,
   getStaticRegionFeatures,
 } from './galaxyModel';
 import {
@@ -59,6 +64,7 @@ import {
   GRID_HALF_Z_LY,
   raymarchGalaxy3D,
 } from './galaxyDensityGrid';
+import { type LiveDataCtx, MoreInfoWindow } from './infoWindow';
 import {
   computeOrbitalState,
   evolveGalacticStarPosition,
@@ -91,15 +97,17 @@ import {
   spectralColor,
   type View3DPanelInfo,
 } from './uiPanels';
-import type {
-  LayerMode,
-  NBodySimState,
-  PlanetRecord,
-  RegionFeature,
-  SavedSettings,
-  ScaleLevel,
-  SelectionTarget,
-  StarRecord,
+import {
+  isBlackHoleAccreting,
+  isBlackHoleRecord,
+  type LayerMode,
+  type NBodySimState,
+  type PlanetRecord,
+  type RegionFeature,
+  type SavedSettings,
+  type ScaleLevel,
+  type SelectionTarget,
+  type StarRecord,
 } from './types';
 
 /**
@@ -176,8 +184,17 @@ export class AsciiGalaxyGame implements GameModule {
   public starCache = new StarCellCache();
   public surfaceCache = new SurfaceMapCache();
   public galaxyGridCache = new GalaxyDensityGridCache();
+  public blackHoleCache = new BlackHoleRenderCache();
   private depthBuffer: AsciiDepthBuffer | null = null;
   public regions: RegionFeature[] = [];
+  public clusterImbhs: StarRecord[] = [];
+
+  // Black hole visual & animation state
+  private showBhJets = false;
+  private bhJetsTargetId = '';
+  private discPhaseRad = 0;
+  private discAnimAccumSec = 0;
+  private discSteadyBlend = 0;
 
   // Simulation settings
   public totalStarsBillion: number = GALAXY_CONFIG.defaultStarsBillion;
@@ -249,6 +266,16 @@ export class AsciiGalaxyGame implements GameModule {
   private nearbyTimer = 0;
   private childRowMap = new Map<number, number>();
   private nearbyRowMap = new Map<number, number>();
+  private moreInfoRow: number | null = null;
+  private moreInfoHover = false;
+  public infoWindow = new MoreInfoWindow({
+    onJumpToTarget: (target) => {
+      this.flyToTarget(target, true);
+      this.panelScroll = 0;
+    },
+    onAudioMove: () => this.ctx?.audio.playMenuMove(),
+    onAudioSelect: () => this.ctx?.audio.playMenuSelect(),
+  });
 
   // Search / Date modal state
   private modalInput = '';
@@ -294,17 +321,27 @@ export class AsciiGalaxyGame implements GameModule {
     this.starCache.ensureWorker();
     this.surfaceCache.ensureWorker();
     this.galaxyGridCache.ensureWorker();
+    this.blackHoleCache.ensureWorker();
     const applied = ctx.requestTextMode?.(132, 50, 'vga8x8') ?? TEXT_MODES['132x50'];
     this.textBuffer.resize(applied);
     this.cellBuffer.resize(applied.cols, applied.rows);
     this.depthBuffer = null;
 
     this.regions = getStaticRegionFeatures(this.seed);
+    this.clusterImbhs = getGlobularClusterIMBHs(this.seed);
+    this.showBhJets = false;
+    this.bhJetsTargetId = '';
+    this.discPhaseRad = 0;
+    this.discAnimAccumSec = 0;
+    this.discSteadyBlend = 0;
     this.daysSinceJ2000 = nowJ2000Days();
     this.paused = false;
     this.modal = 'none';
     this.nearbyFocused = false;
     this.panelScroll = 0;
+    this.moreInfoRow = null;
+    this.moreInfoHover = false;
+    this.infoWindow.close();
     this.nbody = null;
 
     // Restore saved settings if present
@@ -315,6 +352,7 @@ export class AsciiGalaxyGame implements GameModule {
         Math.min(GALAXY_CONFIG.maxStarsBillion, saved.totalStarsBillion || GALAXY_CONFIG.defaultStarsBillion)
       );
       this.seed = saved.seed || GALAXY_CONFIG.defaultSeed;
+      this.clusterImbhs = getGlobularClusterIMBHs(this.seed);
       this.monochrome = Boolean(saved.monochrome);
       this.camSector = sectorFromLy(saved.cameraXLy || 0, saved.cameraYLy || 0, saved.cameraZLy || 0);
       this.slabCenterZLy = saved.slabCenterZLy || 0;
@@ -344,11 +382,13 @@ export class AsciiGalaxyGame implements GameModule {
   }
 
   public exit(): void {
+    this.infoWindow.close();
     this.persistNow();
     this.detachListeners();
     this.starCache.dispose();
     this.surfaceCache.dispose();
     this.galaxyGridCache.dispose();
+    this.blackHoleCache.dispose();
     this.depthBuffer = null;
     if (this.fileInputEl && this.fileInputEl.parentElement) {
       this.fileInputEl.parentElement.removeChild(this.fileInputEl);
@@ -357,6 +397,16 @@ export class AsciiGalaxyGame implements GameModule {
   }
 
   public onEscapePressed(): boolean {
+    if (this.infoWindow.isOpen) {
+      if (this.infoWindow.showHelp) {
+        this.infoWindow.showHelp = false;
+      } else {
+        this.infoWindow.close();
+      }
+      this.ctx?.audio.playMenuMove();
+      this.frameDirty = true;
+      return true;
+    }
     if (this.modal !== 'none') {
       this.modal = 'none';
       this.ctx?.audio.playMenuMove();
@@ -395,13 +445,48 @@ export class AsciiGalaxyGame implements GameModule {
     });
   }
 
+  private getSchwarzschildRadiusM(star: StarRecord): number {
+    if (star.radiusM != null && star.radiusM > 0) return star.radiusM;
+    const massKg = star.massKg ?? SOLAR_MASS_KG;
+    return (2 * G_CONST * massKg) / (C_LIGHT * C_LIGHT);
+  }
+
+  private getSystemEnterSpanLy(starHint?: StarRecord | null): number {
+    const selStar =
+      this.selected &&
+      (this.selected.type === 'star' ||
+        this.selected.type === 'planet' ||
+        this.selected.type === 'moon' ||
+        this.selected.type === 'companion')
+        ? this.selected.star
+        : null;
+    const s = starHint ?? this.systemStar ?? selStar;
+    if (s && isBlackHoleRecord(s)) {
+      const rsM = this.getSchwarzschildRadiusM(s);
+      return Math.max(0.08, (2200 * rsM) / LY_M);
+    }
+    return 0.08;
+  }
+
+  public isBhJetsEnabledFor(s: StarRecord): boolean {
+    if (s.id !== this.bhJetsTargetId) {
+      this.bhJetsTargetId = s.id;
+      this.showBhJets = Boolean(s.jetsDefaultOn);
+    }
+    return this.showBhJets;
+  }
+
   public getScaleLevel(): ScaleLevel {
     const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
     const viewSpanM = this.metersPerCell * rects.innerW;
     const viewSpanLy = viewSpanM / LY_M;
+    const enterSpanLy = this.getSystemEnterSpanLy();
+    if (this.systemStar && isBlackHoleRecord(this.systemStar) && viewSpanLy < enterSpanLy) {
+      return 'SYSTEM';
+    }
     if (viewSpanLy >= 22_000) return 'GALAXY';
     if (viewSpanLy >= 2_200) return 'ARM';
-    if (viewSpanLy >= 0.08 || !this.systemStar) return 'NEIGHBOURHOOD';
+    if (viewSpanLy >= enterSpanLy || !this.systemStar) return 'NEIGHBOURHOOD';
     if (viewSpanM >= 4.0e9) return 'SYSTEM';
     return 'PLANET';
   }
@@ -503,6 +588,14 @@ export class AsciiGalaxyGame implements GameModule {
     const cell = this.pointerToCell(e.clientX, e.clientY);
     if (cell) this.pointerCell = cell;
 
+    if (this.infoWindow.isOpen) {
+      if (cell) {
+        this.infoWindow.handlePointerMove(cell.col, cell.row);
+        this.frameDirty = true;
+      }
+      return;
+    }
+
     if (this.rightDragActive && this.view3d) {
       const totalMoved = Math.hypot(
         e.clientX - this.rightDragStartClient.x,
@@ -550,6 +643,12 @@ export class AsciiGalaxyGame implements GameModule {
     const cell = this.pointerToCell(e.clientX, e.clientY);
     if (!cell) return;
     this.pointerCell = cell;
+
+    if (this.infoWindow.isOpen) {
+      this.infoWindow.handlePointerDown(cell.col, cell.row, e.button);
+      this.frameDirty = true;
+      return;
+    }
     const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
     const inMap = cell.col < rects.panelX && cell.row < rects.bottomY;
 
@@ -582,6 +681,17 @@ export class AsciiGalaxyGame implements GameModule {
       return;
     }
     const cell = this.pointerToCell(e.clientX, e.clientY) ?? this.pointerCell;
+
+    if (this.infoWindow.isOpen) {
+      this.dragActive = false;
+      this.rightDragActive = false;
+      this.infoWindow.handlePointerUp();
+      if (e.button === 0 || e.button === 2) {
+        this.pendingClicks.push({ button: e.button, col: cell.col, row: cell.row, dbl: false });
+      }
+      this.frameDirty = true;
+      return;
+    }
 
     if (e.button === 2 && this.rightDragActive) {
       const moved = this.rightDragMoved;
@@ -685,8 +795,11 @@ export class AsciiGalaxyGame implements GameModule {
       this.systemLocalM.x += dxM;
       this.systemLocalM.y += dyM;
       this.systemLocalM.z += dzM;
-      // If panned outside ~0.25 ly from system star, drop back to galactic sector frame
-      if (Math.hypot(this.systemLocalM.x, this.systemLocalM.y, this.systemLocalM.z) > 0.25 * LY_M) {
+      const dropRadiusM = isBlackHoleRecord(this.systemStar)
+        ? Math.max(0.25 * LY_M, this.getSchwarzschildRadiusM(this.systemStar) * 3500)
+        : 0.25 * LY_M;
+      // If panned outside local system horizon, drop back to galactic sector frame
+      if (Math.hypot(this.systemLocalM.x, this.systemLocalM.y, this.systemLocalM.z) > dropRadiusM) {
         const g = this.getCameraGalacticLy();
         this.camSector = sectorFromLy(g.xLy, g.yLy, g.zLy);
         this.systemStar = null;
@@ -698,8 +811,21 @@ export class AsciiGalaxyGame implements GameModule {
   }
 
   private applyZoomStep(factor: number, anchorCol: number, anchorRow: number): void {
+    let minAllowed: number = GALAXY_CONFIG.minMetersPerCell;
+    if (
+      this.systemStar &&
+      isBlackHoleRecord(this.systemStar) &&
+      (!this.selected || (this.selected.type === 'star' && this.selected.star.id === this.systemStar.id))
+    ) {
+      const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
+      const rsM = this.getSchwarzschildRadiusM(this.systemStar);
+      minAllowed = Math.max(
+        GALAXY_CONFIG.minMetersPerCell,
+        (BLACK_HOLE_CONFIG.minZoomViewportRs * rsM) / Math.max(1, rects.innerW)
+      );
+    }
     const next = Math.max(
-      GALAXY_CONFIG.minMetersPerCell,
+      minAllowed,
       Math.min(GALAXY_CONFIG.maxMetersPerCell, this.targetMetersPerCell * factor)
     );
     this.targetMetersPerCell = next;
@@ -709,7 +835,8 @@ export class AsciiGalaxyGame implements GameModule {
   private enterSystemContextIfClose(): void {
     const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
     const viewSpanLy = (this.metersPerCell * rects.innerW) / LY_M;
-    if (viewSpanLy >= 0.08) {
+    const enterSpanLy = this.getSystemEnterSpanLy();
+    if (viewSpanLy >= enterSpanLy) {
       // Back out to galactic sector frame cleanly
       if (this.systemStar) {
         const g = this.getCameraGalacticLy();
@@ -722,18 +849,20 @@ export class AsciiGalaxyGame implements GameModule {
 
     if (this.systemStar) return;
 
-    // Pick selected star if close, otherwise nearest star within 0.15 ly
+    // Pick selected star if close, otherwise nearest star within 0.15 ly (or BH enter span)
     const camLy = sectorToLy(this.camSector);
     let candidate: StarRecord | null = null;
     if (
       this.selected &&
       (this.selected.type === 'star' ||
         this.selected.type === 'planet' ||
-        this.selected.type === 'moon')
+        this.selected.type === 'moon' ||
+        this.selected.type === 'companion')
     ) {
       const s = this.selected.star;
       const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
-      if (Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy) < 0.2) {
+      const maxCandLy = Math.max(0.2, this.getSystemEnterSpanLy(s));
+      if (Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy) < maxCandLy) {
         candidate = s;
       }
     }
@@ -741,6 +870,15 @@ export class AsciiGalaxyGame implements GameModule {
     if (!candidate) {
       let bestDist = 0.15;
       for (const s of this.catalog.stars) {
+        const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
+        const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy);
+        const thresh = isBlackHoleRecord(s) ? Math.max(bestDist, this.getSystemEnterSpanLy(s)) : bestDist;
+        if (d < thresh) {
+          bestDist = d;
+          candidate = s;
+        }
+      }
+      for (const s of this.clusterImbhs) {
         const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
         const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy);
         if (d < bestDist) {
@@ -752,6 +890,9 @@ export class AsciiGalaxyGame implements GameModule {
 
     if (candidate) {
       this.ensureStarPlanets(candidate);
+      if (isBlackHoleRecord(candidate)) {
+        this.isBhJetsEnabledFor(candidate);
+      }
       const ev = evolveGalacticStarPosition(candidate, this.daysSinceJ2000);
       const starSec = sectorFromLy(ev.xLy, ev.yLy, ev.zLy);
       const delta = sectorDeltaMeters(this.camSector, starSec);
@@ -760,7 +901,9 @@ export class AsciiGalaxyGame implements GameModule {
       // Prevent stale selection from a different star system mismatching the rendered body
       if (
         this.selected &&
-        (this.selected.type === 'planet' || this.selected.type === 'moon') &&
+        (this.selected.type === 'planet' ||
+          this.selected.type === 'moon' ||
+          this.selected.type === 'companion') &&
         this.selected.star.id !== candidate.id
       ) {
         this.selected = { type: 'star', star: candidate };
@@ -775,6 +918,9 @@ export class AsciiGalaxyGame implements GameModule {
 
     if (target.type === 'star') {
       this.ensureStarPlanets(target.star);
+      if (isBlackHoleRecord(target.star)) {
+        this.isBhJetsEnabledFor(target.star);
+      }
       if (this.nbody && this.nbody.starId !== target.star.id) {
         this.nbody = null;
       }
@@ -782,7 +928,7 @@ export class AsciiGalaxyGame implements GameModule {
         const ev = evolveGalacticStarPosition(target.star, this.daysSinceJ2000);
         this.slabCenterZLy = ev.zLy;
       }
-    } else if (target.type === 'planet' || target.type === 'moon') {
+    } else if (target.type === 'planet' || target.type === 'moon' || target.type === 'companion') {
       this.ensureStarPlanets(target.star);
       if (snapZ && this.autoSnapZ) {
         const ev = evolveGalacticStarPosition(target.star, this.daysSinceJ2000);
@@ -820,6 +966,31 @@ export class AsciiGalaxyGame implements GameModule {
       const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
       this.following = true;
 
+      if (isBlackHoleRecord(s)) {
+        this.isBhJetsEnabledFor(s);
+        const rsM = this.getSchwarzschildRadiusM(s);
+        if (diveZoom) {
+          this.systemStar = s;
+          this.systemLocalM = { x: 0, y: 0, z: 0 };
+          // Frame shadow + accretion disc cleanly (~38 Rs across shorter axis)
+          const spanM = 38 * rsM;
+          this.targetMetersPerCell = Math.max(
+            GALAXY_CONFIG.minMetersPerCell,
+            spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+          );
+        } else {
+          this.systemStar = null;
+          this.systemLocalM = { x: 0, y: 0, z: 0 };
+          this.camSector = sectorFromLy(ev.xLy, ev.yLy, ev.zLy);
+          const curSpanLy = (this.metersPerCell * rects.innerW) / LY_M;
+          const minHoodLy = Math.max(0.08, this.getSystemEnterSpanLy(s));
+          if (curSpanLy > 120 || curSpanLy < minHoodLy) {
+            this.targetMetersPerCell = (Math.max(30, minHoodLy * 2.5) * LY_M) / rects.innerW;
+          }
+        }
+        return;
+      }
+
       if (diveZoom) {
         this.systemStar = s;
         this.systemLocalM = { x: 0, y: 0, z: 0 };
@@ -843,6 +1014,27 @@ export class AsciiGalaxyGame implements GameModule {
           this.targetMetersPerCell = (30 * LY_M) / rects.innerW;
         }
       }
+      return;
+    }
+
+    if (target.type === 'companion') {
+      const { star, companion } = target;
+      this.systemStar = star;
+      const csv = computeOrbitalState(
+        companion.orbit,
+        (star.massKg ?? SOLAR_MASS_KG) + (companion.massKg ?? 0),
+        this.daysSinceJ2000
+      );
+      this.systemLocalM = { x: csv.x, y: csv.y, z: csv.z };
+      this.following = true;
+      const radM = companion.radiusM ?? 6.957e8;
+      const spanM = diveZoom
+        ? Math.max(radM * 18, Math.min(companion.orbit.aM * 2.3, Math.max(radM * 30, companion.orbit.aM * 0.55)))
+        : Math.max(radM * 18, companion.orbit.aM * 2.4);
+      this.targetMetersPerCell = Math.max(
+        GALAXY_CONFIG.minMetersPerCell,
+        spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+      );
       return;
     }
 
@@ -885,6 +1077,10 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.selected.type === 'star') {
       const scale = this.getScaleLevel();
       if (scale === 'SYSTEM' || scale === 'PLANET') {
+        if (isBlackHoleRecord(this.selected.star)) {
+          this.applyZoomStep(0.45, Math.floor(this.cellBuffer.cols * 0.35), Math.floor(this.cellBuffer.rows / 2));
+          return;
+        }
         const planets = this.ensureStarPlanets(this.selected.star);
         if (planets.length > 0) {
           this.flyToTarget({ type: 'planet', star: this.selected.star, planet: planets[0]! }, true);
@@ -903,7 +1099,7 @@ export class AsciiGalaxyGame implements GameModule {
       this.flyToTarget({ type: 'planet', star: this.selected.star, planet: this.selected.planet }, true);
       return;
     }
-    if (this.selected?.type === 'planet') {
+    if (this.selected?.type === 'planet' || this.selected?.type === 'companion') {
       this.flyToTarget({ type: 'star', star: this.selected.star }, true);
       return;
     }
@@ -917,7 +1113,8 @@ export class AsciiGalaxyGame implements GameModule {
         this.camSector = sectorFromLy(ev.xLy, ev.yLy, ev.zLy);
         this.selected = { type: 'star', star: s };
       }
-      this.targetMetersPerCell = (40 * LY_M) / rects.innerW;
+      const backSpanLy = s && isBlackHoleRecord(s) ? Math.max(40, this.getSystemEnterSpanLy(s) * 2.5) : 40;
+      this.targetMetersPerCell = (backSpanLy * LY_M) / rects.innerW;
       return;
     }
     if (scale === 'NEIGHBOURHOOD') {
@@ -957,7 +1154,10 @@ export class AsciiGalaxyGame implements GameModule {
     if (
       this.nearbyMode === 'selection' &&
       this.selected &&
-      (this.selected.type === 'star' || this.selected.type === 'planet' || this.selected.type === 'moon')
+      (this.selected.type === 'star' ||
+        this.selected.type === 'planet' ||
+        this.selected.type === 'moon' ||
+        this.selected.type === 'companion')
     ) {
       const ev = evolveGalacticStarPosition(this.selected.star, this.daysSinceJ2000);
       refX = ev.xLy;
@@ -977,6 +1177,13 @@ export class AsciiGalaxyGame implements GameModule {
 
     const candidates: { star: StarRecord; distLy: number }[] = [];
     for (const s of this.catalog.stars) {
+      if (s.id === excludeId) continue;
+      if (s.isExtragalactic) continue;
+      const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
+      const d = Math.hypot(ev.xLy - refX, ev.yLy - refY, ev.zLy - refZ);
+      candidates.push({ star: s, distLy: d });
+    }
+    for (const s of this.clusterImbhs) {
       if (s.id === excludeId) continue;
       const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
       const d = Math.hypot(ev.xLy - refX, ev.yLy - refY, ev.zLy - refZ);
@@ -1015,7 +1222,7 @@ export class AsciiGalaxyGame implements GameModule {
 
     candidates.sort((a, b) => a.distLy - b.distLy);
     this.nearbyEntries = candidates
-      .slice(0, GALAXY_CONFIG.nearbyCount)
+      .slice(0, Math.max(GALAXY_CONFIG.nearbyCount, 42))
       .map((c, idx) => ({
         rank: idx + 1,
         star: c.star,
@@ -1032,7 +1239,7 @@ export class AsciiGalaxyGame implements GameModule {
 
     if (!q) {
       // Quick suggestions
-      const quickIds = ['star_sol', 'star_proxima', 'star_alpha_cen_a', 'star_sirius_a', 'star_trappist1', 'star_sgra'];
+      const quickIds = ['star_sol', 'star_proxima', 'star_alpha_cen_a', 'star_sirius_a', 'star_trappist1', 'star_sgra', 'star_m87'];
       for (const id of quickIds) {
         const s = this.catalog.byId.get(id);
         if (s) {
@@ -1074,7 +1281,7 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // Match stars
+    // Match stars & black holes
     for (const s of this.catalog.findByName(q).slice(0, 14)) {
       hits.push({
         label: s.name,
@@ -1082,6 +1289,33 @@ export class AsciiGalaxyGame implements GameModule {
         fg: spectralColor(s.spectralLetter),
         target: { type: 'star', star: s },
       });
+    }
+
+    // Match named companion stars (e.g. S2, S14, HDE 226868)
+    for (const s of this.catalog.stars) {
+      if (!s.companions) continue;
+      for (const comp of s.companions) {
+        if (comp.name.toLowerCase().includes(q) || comp.id.toLowerCase().includes(q)) {
+          hits.push({
+            label: comp.name,
+            sub: `${comp.spectralType} (orbiting ${s.name}) [${s.provenance}]`,
+            fg: spectralColor(comp.spectralLetter),
+            target: { type: 'companion', star: s, companion: comp },
+          });
+        }
+      }
+    }
+
+    // Match globular cluster IMBHs
+    for (const imbh of this.clusterImbhs) {
+      if (imbh.name.toLowerCase().includes(q) || 'imbh'.includes(q)) {
+        hits.push({
+          label: imbh.name,
+          sub: `${imbh.spectralType} [PROC]`,
+          fg: VGA.BRIGHT_MAGENTA,
+          target: { type: 'star', star: imbh },
+        });
+      }
     }
 
     // Match regions / clusters / nebulae
@@ -1141,10 +1375,40 @@ export class AsciiGalaxyGame implements GameModule {
       const instFps = 1 / Math.max(0.001, dt);
       this.fps = this.fps * 0.9 + instFps * 0.1;
     }
+    if (this.blackHoleCache.consumeReady()) {
+      this.frameDirty = true;
+    }
 
     if (this.statusToastTimer > 0) {
       this.statusToastTimer = Math.max(0, this.statusToastTimer - dt);
       if (this.statusToastTimer === 0) this.statusToast = '';
+    }
+
+    // Full-screen Scientific Data MORE INFO window intercepts inputs while simulation keeps running underneath
+    if (this.infoWindow.isOpen) {
+      if (input.wasCodeJustPressed('F6')) {
+        this.toggleMonochrome();
+      }
+      while (this.pendingWheelTicks.length > 0) {
+        const w = this.pendingWheelTicks.shift()!;
+        this.infoWindow.handleWheel(w.deltaY);
+      }
+      while (this.pendingClicks.length > 0) {
+        const c = this.pendingClicks.shift()!;
+        this.infoWindow.handlePointerClick(c.col, c.row, c.button, c.dbl, this.daysSinceJ2000);
+      }
+      this.infoWindow.handleKeyInput(input, this.daysSinceJ2000);
+      this.stepSimulation(dt);
+      if (this.following && this.selected) {
+        this.trackFollowedObject();
+      }
+      this.nearbyTimer += dt;
+      if (this.nearbyTimer >= GALAXY_CONFIG.nearbyRefreshIntervalSec) {
+        this.nearbyTimer = 0;
+        this.refreshNearbyCatalog();
+      }
+      this.infoWindow.tick(dt, this.buildLiveDataCtx());
+      return;
     }
 
     // Handle active modal text input first
@@ -1284,6 +1548,24 @@ export class AsciiGalaxyGame implements GameModule {
       }
     } else if (input.wasCodeJustPressed('KeyN')) {
       this.toggleNBodyMode();
+    } else if (input.wasCodeJustPressed('KeyK')) {
+      const bh =
+        this.systemStar && isBlackHoleRecord(this.systemStar)
+          ? this.systemStar
+          : this.selected &&
+              'star' in this.selected &&
+              isBlackHoleRecord(this.selected.star)
+            ? this.selected.star
+            : null;
+      if (bh) {
+        this.isBhJetsEnabledFor(bh);
+        this.showBhJets = !this.showBhJets;
+        this.toast(`Black hole jets [K] (${bh.name}): ${this.showBhJets ? 'ON' : 'OFF'}`);
+      } else {
+        this.showBhJets = !this.showBhJets;
+        this.toast(`Black hole jets [K]: ${this.showBhJets ? 'ON' : 'OFF'}`);
+      }
+      this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('Home')) {
       const sol = this.catalog.byId.get('star_sol');
       if (sol) this.flyToTarget({ type: 'star', star: sol }, false);
@@ -1291,6 +1573,13 @@ export class AsciiGalaxyGame implements GameModule {
     } else if (input.wasCodeJustPressed('Tab')) {
       this.nearbyFocused = !this.nearbyFocused;
       this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('KeyI')) {
+      if (this.selected) {
+        this.infoWindow.open(this.selected, this.buildLiveDataCtx());
+        this.ctx?.audio.playMenuSelect();
+        return;
+      }
+      this.toast('Select a star, planet, moon, or region first [I]');
     }
 
     // Time controls
@@ -1412,11 +1701,15 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // Hover state for nearby catalog rows and map pickables
+    // Hover state for nearby catalog rows, [I] MORE INFO button, and map pickables
     this.nearbyHoverIdx = -1;
-    if (this.pointerCell.col >= rects.panelX) {
+    this.moreInfoHover = false;
+    if (this.pointerCell.col >= rects.panelX && this.pointerCell.col < rects.panelX + rects.panelW) {
       const idx = this.nearbyRowMap.get(this.pointerCell.row);
       if (idx !== undefined) this.nearbyHoverIdx = idx;
+      if (this.moreInfoRow !== null && this.pointerCell.row === this.moreInfoRow) {
+        this.moreInfoHover = true;
+      }
     }
     this.hoveredPickable = this.findNearestPickable(this.pointerCell.col, this.pointerCell.row);
 
@@ -1433,13 +1726,36 @@ export class AsciiGalaxyGame implements GameModule {
 
       // Click inside right Data Panel
       if (click.col >= rects.panelX && click.row < rects.bottomY) {
+        if (this.moreInfoRow !== null && click.row === this.moreInfoRow && this.selected) {
+          this.infoWindow.open(this.selected, this.buildLiveDataCtx());
+          this.ctx?.audio.playMenuSelect();
+          continue;
+        }
+        if (
+          click.dbl &&
+          click.row >= rects.panelY + 1 &&
+          click.row <= rects.panelY + 2 &&
+          this.selected
+        ) {
+          this.infoWindow.open(this.selected, this.buildLiveDataCtx());
+          this.ctx?.audio.playMenuSelect();
+          continue;
+        }
         const childIdx = this.childRowMap.get(click.row);
         if (childIdx !== undefined && this.selected) {
           if (this.selected.type === 'star') {
-            const p = (this.selected.star.planets ?? [])[childIdx];
-            if (p) {
-              this.flyToTarget({ type: 'planet', star: this.selected.star, planet: p }, click.dbl);
-              this.ctx?.audio.playMenuSelect();
+            if (isBlackHoleRecord(this.selected.star)) {
+              const comp = (this.selected.star.companions ?? [])[childIdx];
+              if (comp) {
+                this.flyToTarget({ type: 'companion', star: this.selected.star, companion: comp }, click.dbl);
+                this.ctx?.audio.playMenuSelect();
+              }
+            } else {
+              const p = (this.selected.star.planets ?? [])[childIdx];
+              if (p) {
+                this.flyToTarget({ type: 'planet', star: this.selected.star, planet: p }, click.dbl);
+                this.ctx?.audio.playMenuSelect();
+              }
             }
           } else if (this.selected.type === 'planet') {
             const m = this.selected.planet.moons[childIdx];
@@ -1630,12 +1946,28 @@ export class AsciiGalaxyGame implements GameModule {
 
   private stepSimulation(dt: number): void {
     if (this.paused) return;
-    const speedScale = TIME_SPEED_STEPS[this.speedIndex]!.scale * this.speedDir;
+    const rawSpeed = TIME_SPEED_STEPS[this.speedIndex]!.scale;
+    const speedScale = rawSpeed * this.speedDir;
     const simDtSec = dt * speedScale;
     this.daysSinceJ2000 += simDtSec / DAY_SEC;
 
     if (this.nbody && this.nbody.active && this.systemStar) {
       stepNBodySimulation(this.nbody, simDtSec);
+    }
+
+    // Accretion disc smooth 10 Hz azimuthal turbulence update with time-warp speed cap
+    const absRawOmega = 0.45 * Math.pow(Math.max(1, Math.abs(rawSpeed)), 0.25);
+    const capOmega = BLACK_HOLE_CONFIG.maxAnimOmegaRadPerSec;
+    const clampedOmega = Math.min(capOmega, absRawOmega) * this.speedDir;
+    const targetSteady =
+      absRawOmega <= capOmega ? 0 : Math.min(1, (absRawOmega - capOmega) / (capOmega * 2.0));
+    this.discSteadyBlend += (targetSteady - this.discSteadyBlend) * Math.min(1, dt * 6);
+    this.discAnimAccumSec += dt;
+    const stepSec = 1 / BLACK_HOLE_CONFIG.discNoiseUpdateHz;
+    if (this.discAnimAccumSec >= stepSec) {
+      const ticks = Math.floor(this.discAnimAccumSec / stepSec);
+      this.discAnimAccumSec -= ticks * stepSec;
+      this.discPhaseRad += clampedOmega * ticks * stepSec;
     }
   }
 
@@ -1647,6 +1979,15 @@ export class AsciiGalaxyGame implements GameModule {
         this.systemLocalM = { x: 0, y: 0, z: 0 };
       } else {
         this.camSector = sectorFromLy(ev.xLy, ev.yLy, ev.zLy);
+      }
+    } else if (this.selected.type === 'companion') {
+      if (this.systemStar) {
+        const csv = computeOrbitalState(
+          this.selected.companion.orbit,
+          (this.selected.star.massKg ?? SOLAR_MASS_KG) + (this.selected.companion.massKg ?? 0),
+          this.daysSinceJ2000
+        );
+        this.systemLocalM = { x: csv.x, y: csv.y, z: csv.z };
       }
     } else if (this.selected.type === 'planet') {
       if (this.systemStar) {
@@ -1837,6 +2178,15 @@ export class AsciiGalaxyGame implements GameModule {
           tx = sv.x;
           ty = sv.y;
           tz = sv.z;
+        } else if (this.selected.type === 'companion') {
+          const csv = computeOrbitalState(
+            this.selected.companion.orbit,
+            (this.selected.star.massKg ?? SOLAR_MASS_KG) + (this.selected.companion.massKg ?? 0),
+            this.daysSinceJ2000
+          );
+          tx = csv.x;
+          ty = csv.y;
+          tz = csv.z;
         } else if (this.selected.type === 'moon') {
           const pSv = this.getPlanetPosMeters(this.selected.star, this.selected.planet);
           const mSv = computeOrbitalState(
@@ -1873,6 +2223,21 @@ export class AsciiGalaxyGame implements GameModule {
     };
   }
 
+  private buildLiveDataCtx(): LiveDataCtx {
+    const is3DActive = this.view3d || this.view3dAnimating;
+    const scale = this.getScaleLevel();
+    const camLy = this.getCameraGalacticLy();
+    const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
+    const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
+    const eclipseStatus = is3DActive ? computeBodyEclipseStatus(this.selected, this.daysSinceJ2000) : null;
+    return {
+      daysSinceJ2000: this.daysSinceJ2000,
+      nbody: this.nbody,
+      view3dInfo,
+      eclipseStatus,
+    };
+  }
+
   private renderFrame(): void {
     this.frameDirty = false;
     const buf = this.cellBuffer;
@@ -1886,6 +2251,21 @@ export class AsciiGalaxyGame implements GameModule {
     const rects = computeLayout(buf.cols, buf.rows);
     const scale = this.getScaleLevel();
     const is3DActive = this.view3d || this.view3dAnimating;
+    const camLy = this.getCameraGalacticLy();
+
+    if (this.infoWindow.isOpen) {
+      const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
+      const eclipseStatus = is3DActive ? computeBodyEclipseStatus(this.selected, this.daysSinceJ2000) : null;
+      this.infoWindow.setTarget(this.selected, {
+        daysSinceJ2000: this.daysSinceJ2000,
+        nbody: this.nbody,
+        view3dInfo,
+        eclipseStatus,
+      });
+      this.infoWindow.render(buf);
+      presentToTextCellBuffer(buf, this.textBuffer);
+      return;
+    }
 
     // Reserve minimap rectangle before placing map/surface labels
     if (this.showMinimap) {
@@ -1949,7 +2329,6 @@ export class AsciiGalaxyGame implements GameModule {
     this.hoveredPickable = this.findNearestPickable(this.pointerCell.col, this.pointerCell.row);
 
     // Draw Minimap (top-left of map)
-    const camLy = this.getCameraGalacticLy();
     if (this.showMinimap) {
       renderMinimap(
         buf,
@@ -1972,7 +2351,8 @@ export class AsciiGalaxyGame implements GameModule {
         : this.selected &&
             (this.selected.type === 'star' ||
               this.selected.type === 'planet' ||
-              this.selected.type === 'moon')
+              this.selected.type === 'moon' ||
+              this.selected.type === 'companion')
           ? evolveGalacticStarPosition(this.selected.star, this.daysSinceJ2000).zLy
           : null;
     renderEdgeOnGauge(
@@ -2000,7 +2380,9 @@ export class AsciiGalaxyGame implements GameModule {
                 ? this.selected.planet.name
                 : this.selected.type === 'moon'
                   ? this.selected.moon.name
-                  : this.selected.region.name
+                  : this.selected.type === 'companion'
+                    ? this.selected.companion.name
+                    : this.selected.region.name
           }`
         : '';
     const titlePrefix = is3DActive ? `${frameStyle.titlePrefix} (3D)` : frameStyle.titlePrefix;
@@ -2018,6 +2400,13 @@ export class AsciiGalaxyGame implements GameModule {
     // Right Data Panel + Nearby Catalog
     const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
     const eclipseStatus = is3DActive ? computeBodyEclipseStatus(this.selected, this.daysSinceJ2000) : null;
+    const activeBhForJets =
+      this.systemStar && isBlackHoleRecord(this.systemStar)
+        ? this.systemStar
+        : this.selected && 'star' in this.selected && isBlackHoleRecord(this.selected.star)
+          ? this.selected.star
+          : null;
+    const bhJetsActive = activeBhForJets ? this.isBhJetsEnabledFor(activeBhForJets) : undefined;
     const panelRes = renderRightDataPanel(
       buf,
       rects,
@@ -2031,10 +2420,13 @@ export class AsciiGalaxyGame implements GameModule {
       this.nearbyCursor,
       this.nearbyHoverIdx,
       view3dInfo,
-      eclipseStatus
+      eclipseStatus,
+      this.moreInfoHover,
+      bhJetsActive
     );
     this.childRowMap = panelRes.childRowMap;
     this.nearbyRowMap = panelRes.nearbyRowMap;
+    this.moreInfoRow = panelRes.moreInfoRow;
     this.maxPanelScroll = panelRes.maxScroll;
 
     // Bottom status bar
@@ -2199,7 +2591,9 @@ export class AsciiGalaxyGame implements GameModule {
             ? t.planet.name
             : t.type === 'moon'
               ? t.moon.name
-              : t.region.name;
+              : t.type === 'companion'
+                ? t.companion.name
+                : t.region.name;
       buf.text(innerX + 1, innerY + 1, `[CLICK] ${name}`, VGA.BRIGHT_GREEN, VGA.BLACK);
     } else if (this.getScaleLevel() === 'GALAXY' && this.pointerCell.col < rects.gaugeX) {
       buf.text(innerX + innerW - 36, innerY + 1, 'Scroll wheel to zoom closer', VGA.DARK_GRAY, VGA.BLACK);
@@ -2357,6 +2751,7 @@ export class AsciiGalaxyGame implements GameModule {
     }
 
     for (const s of this.catalog.stars) {
+      if (s.isExtragalactic) continue;
       const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
       const inSlab =
         this.layerMode === 'PROJECTION' ||
@@ -2367,9 +2762,14 @@ export class AsciiGalaxyGame implements GameModule {
       const row = Math.round(centerRow + (ev.yLy - camLy.yLy) / lyPerRow);
       if (col < innerX || col >= innerX + innerW || row < innerY || row >= innerY + innerH) continue;
 
-      const fg = inSlab ? spectralColor(s.spectralLetter) : VGA.DARK_GRAY;
-      const glyph = !inSlab ? '·' : s.absMag != null && s.absMag < -2 ? 'O' : '*';
+      const isBh = isBlackHoleRecord(s);
+      const fg = !inSlab ? VGA.DARK_GRAY : isBh ? VGA.WHITE : spectralColor(s.spectralLetter);
+      const glyph = !inSlab ? '·' : isBh ? '@' : s.absMag != null && s.absMag < -2 ? 'O' : '*';
       buf.put(col, row, glyph, fg, VGA.BLACK);
+      if (inSlab && isBh) {
+        buf.putClipped(col - 1, row, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+        buf.putClipped(col + 1, row, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+      }
       this.starsDrawn++;
       if (inSlab) {
         this.pickables.push({ target: { type: 'star', star: s }, col, row, radiusCols: 1.8, priority: 4 });
@@ -2478,8 +2878,9 @@ export class AsciiGalaxyGame implements GameModule {
       }
     };
 
-    // Collect real catalog stars first (full Z span)
+    // Collect real catalog stars & globular cluster IMBHs first (full Z span)
     for (const s of this.catalog.stars) {
+      if (s.isExtragalactic) continue;
       let xLy = s.xLy;
       let yLy = s.yLy;
       let zLy = s.zLy;
@@ -2490,6 +2891,23 @@ export class AsciiGalaxyGame implements GameModule {
         yLy += vyKms * dtLyPerKms;
         zLy += s.vzKms * dtLyPerKms;
       } else if (!nearEpoch) {
+        const ev = evolveGalacticStarPosition(s, days);
+        xLy = ev.xLy;
+        yLy = ev.yLy;
+        zLy = ev.zLy;
+        vxKms = ev.vxKms;
+        vyKms = ev.vyKms;
+      }
+      seenIds.add(s.id);
+      recordStar(s, xLy, yLy, zLy, vxKms, vyKms, true);
+    }
+    for (const s of this.clusterImbhs) {
+      let xLy = s.xLy;
+      let yLy = s.yLy;
+      let zLy = s.zLy;
+      let vxKms = s.vxKms;
+      let vyKms = s.vyKms;
+      if (!nearEpoch) {
         const ev = evolveGalacticStarPosition(s, days);
         xLy = ev.xLy;
         yLy = ev.yLy;
@@ -2582,20 +3000,26 @@ export class AsciiGalaxyGame implements GameModule {
         continue;
       }
 
+      const isBh = isBlackHoleRecord(c.star);
       const lumSol = (c.star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
       const appBrightness = lumSol / brightScale;
       let glyph = '.';
-      if (c.star.spectralLetter === 'D') glyph = 'o';
+      if (isBh) glyph = '@';
+      else if (c.star.spectralLetter === 'D') glyph = 'o';
       else if (c.star.spectralLetter === 'RG' || appBrightness > 18) glyph = 'O';
       else if (appBrightness > 2.2 || c.star.provenance === 'REAL') glyph = '*';
       else if (appBrightness > 0.25) glyph = '+';
 
-      const fg = spectralColor(c.star.spectralLetter);
+      const fg = isBh ? VGA.WHITE : spectralColor(c.star.spectralLetter);
       buf.put(c.col, c.row, glyph, fg, VGA.BLACK);
+      if (isBh) {
+        buf.putClipped(c.col - 1, c.row, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+        buf.putClipped(c.col + 1, c.row, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+      }
       this.starsDrawn++;
 
       // Binary pair visual when resolvable at close zoom
-      if (c.star.multiplicity > 1 && viewWidthLy < 25) {
+      if (!isBh && c.star.multiplicity > 1 && viewWidthLy < 25) {
         buf.putClipped(c.col + 1, c.row, '.', fg, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
       }
 
@@ -2617,23 +3041,26 @@ export class AsciiGalaxyGame implements GameModule {
         target: { type: 'star', star: c.star },
         col: c.col,
         row: c.row,
-        radiusCols: 1.5,
+        radiusCols: isBh ? 2.0 : 1.5,
         priority: c.star.provenance === 'REAL' ? 5 : 1,
       });
 
       const isSel =
         this.selected &&
-        (this.selected.type === 'star' || this.selected.type === 'planet' || this.selected.type === 'moon') &&
+        (this.selected.type === 'star' ||
+          this.selected.type === 'planet' ||
+          this.selected.type === 'moon' ||
+          this.selected.type === 'companion') &&
         this.selected.star.id === c.star.id;
 
-      if (this.showLabels && (isSel || c.star.provenance === 'REAL' || rank !== undefined)) {
+      if (this.showLabels && (isSel || isBh || c.star.provenance === 'REAL' || rank !== undefined)) {
         const tag = rank !== undefined ? `${rank}:${c.star.name}` : c.star.name;
         labelList.push({
-          col: c.col + 2,
+          col: c.col + (isBh ? 3 : 2),
           row: c.row,
           text: tag.slice(0, 16),
           fg: isSel ? VGA.WHITE : rank !== undefined ? VGA.BRIGHT_CYAN : fg,
-          prio: isSel ? 100 : rank !== undefined ? 60 - rank : 10,
+          prio: isSel ? 100 : rank !== undefined ? 60 - rank : isBh ? 25 : 10,
         });
       }
     }
@@ -2706,8 +3133,10 @@ export class AsciiGalaxyGame implements GameModule {
 
     const starSc = worldToScreen(0, 0);
 
-    // 2. Habitable Zone & Frost Line rings
-    if (this.showHabitableZone && !star.isSgrAStar && scale === 'SYSTEM') {
+    const isCentralBh = isBlackHoleRecord(star);
+
+    // 2. Habitable Zone & Frost Line rings (never shown around black holes)
+    if (this.showHabitableZone && !isCentralBh && !star.isSgrAStar && scale === 'SYSTEM') {
       const hzInCols = (0.95 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M) / this.metersPerCell;
       const hzOutCols = (1.37 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M) / this.metersPerCell;
       const frostCols = (2.7 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M) / this.metersPerCell;
@@ -2716,7 +3145,7 @@ export class AsciiGalaxyGame implements GameModule {
       buf.drawOrbitCircle(starSc.col, starSc.row, frostCols, ':', VGA.CYAN, innerX, innerY, innerX + innerW, innerY + innerH, 3);
     }
 
-    // 3. Planet orbits
+    // 3. Planet orbits & companion star orbits (including S2..S55 around Sgr A*)
     if (this.showOrbits) {
       for (const p of planets) {
         const isSelPlanet =
@@ -2743,6 +3172,30 @@ export class AsciiGalaxyGame implements GameModule {
           );
         }
       }
+      if (star.companions) {
+        for (const comp of star.companions) {
+          const isSelComp = this.selected?.type === 'companion' && this.selected.companion.id === comp.id;
+          const orbitCols = comp.orbit.aM / this.metersPerCell;
+          if (orbitCols < 2 || orbitCols > 4000) continue;
+          const pts = sampleOrbitPoints(comp.orbit, starMass + (comp.massKg ?? 0), this.daysSinceJ2000, 96);
+          const orbFg = isSelComp ? VGA.BRIGHT_CYAN : VGA.DARK_GRAY;
+          for (let i = 0; i < pts.length; i += isSelComp ? 1 : 2) {
+            const pt = pts[i]!;
+            const sc = worldToScreen(pt.x, pt.y);
+            buf.putClipped(
+              Math.round(sc.col),
+              Math.round(sc.row),
+              isSelComp ? '·' : '.',
+              orbFg,
+              VGA.BLACK,
+              innerX,
+              innerY,
+              innerX + innerW,
+              innerY + innerH
+            );
+          }
+        }
+      }
     }
 
     const intersectsViewport = (col: number, row: number, radCols: number): boolean => {
@@ -2760,70 +3213,159 @@ export class AsciiGalaxyGame implements GameModule {
 
     const deferredLabels: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
 
-    // 4. Central Star (scaled orthographic disc if >= 1.2 cells, otherwise marker '*')
-    const starRadCols = (star.radiusM ?? 6.957e8) / this.metersPerCell;
-    const starFg = spectralColor(star.spectralLetter);
-    const starOnScreen = intersectsViewport(starSc.col, starSc.row, Math.max(1.5, starRadCols));
+    // 4. Central Body: Black Hole (Schwarzschild geodesic ray-tracer) or Star (orthographic disc / '*')
     const isSelectedStar = this.selected?.type === 'star' && this.selected.star.id === star.id;
+    const starFg = isCentralBh ? VGA.WHITE : spectralColor(star.spectralLetter);
 
-    if (starOnScreen) {
-      if (starRadCols >= 1.2) {
-        renderBodyDiscAndRings(buf, this.surfaceCache, descriptorFromStar(star), {
-          cx: starSc.col,
-          cy: starSc.row,
-          radCols: starRadCols,
-          sunDirWorld: { x: 0, y: 0, z: 1 },
-          daysSinceJ2000: this.daysSinceJ2000,
-          clipX0: innerX,
-          clipY0: innerY,
-          clipX1: innerX + innerW,
-          clipY1: innerY + innerH,
+    if (isCentralBh) {
+      const rsM = this.getSchwarzschildRadiusM(star);
+      const viewSpanRs = (innerW * this.metersPerCell) / rsM;
+      const shadowDiamCells = (5.2 * rsM) / this.metersPerCell;
+      const starOnScreen = intersectsViewport(starSc.col, starSc.row, Math.max(2, shadowDiamCells * 1.6));
+
+      if (
+        shadowDiamCells >= BLACK_HOLE_CONFIG.subCellDiameterThresholdCells &&
+        viewSpanRs <= BLACK_HOLE_CONFIG.maxRenderViewportRs &&
+        starOnScreen
+      ) {
+        const isInteracting = this.rightDragActive || this.dragActive || this.view3dAnimating;
+        const timeSinceInt =
+          this.raymarchHalfResTimer > 0
+            ? Math.max(0, BLACK_HOLE_CONFIG.halfResHoldSec - this.raymarchHalfResTimer)
+            : BLACK_HOLE_CONFIG.halfResHoldSec;
+
+        renderBlackHole(buf, this.blackHoleCache, {
+          bhId: star.id,
+          cols: innerW,
+          rows: innerH,
+          originCol: innerX,
+          originRow: innerY,
+          centerCol: starSc.col - innerX,
+          centerRow: starSc.row - innerY,
+          viewSpanRs,
+          cellAspect,
+          is3D: false,
+          perspective: false,
+          focalCells: Math.max(60, innerW * 1.45),
+          yawDeg: 0,
+          pitchDeg: 90,
+          basisR: { x: 1, y: 0, z: 0 },
+          basisU: { x: 0, y: -1, z: 0 },
+          basisE: { x: 0, y: 0, z: 1 },
+          inclinationDeg: star.discInclinationDeg ?? BLACK_HOLE_CONFIG.defaultInclinationDeg,
+          hasAccretionDisc: isBlackHoleAccreting(star),
+          showJets: this.isBhJetsEnabledFor(star),
           flatColorMode: this.flatColorMode,
-          showFeatures: false,
-          showCityLights: false,
-          isFocusedMoon: false,
+          discPhaseRad: this.discPhaseRad,
+          discSteadyBlend: this.discSteadyBlend,
+          isInteracting,
+          timeSinceInteractionSec: timeSinceInt,
         });
-      } else {
-        buf.putClipped(
-          Math.round(starSc.col),
-          Math.round(starSc.row),
-          star.isSgrAStar ? '@' : '*',
-          starFg,
-          VGA.BLACK,
-          innerX,
-          innerY,
-          innerX + innerW,
-          innerY + innerH
-        );
-      }
 
-      this.pickables.push({
-        target: { type: 'star', star },
-        col: Math.round(starSc.col),
-        row: Math.round(starSc.row),
-        radiusCols: Math.max(1.5, starRadCols),
-        priority: isSelectedStar ? 10 : 8,
-      });
-
-      if (this.showLabels && centerInViewport(starSc.col, starSc.row)) {
-        deferredLabels.push({
-          col: Math.round(starSc.col) + Math.max(2, Math.round(starRadCols) + 1),
+        const pickRad = Math.max(2, Math.min(20, shadowDiamCells * 0.5));
+        this.pickables.push({
+          target: { type: 'star', star },
+          col: Math.round(starSc.col),
           row: Math.round(starSc.row),
-          text: star.name,
-          fg: isSelectedStar ? VGA.WHITE : starFg,
-          prio: isSelectedStar ? 1000 : 50,
+          radiusCols: pickRad,
+          priority: isSelectedStar ? 10 : 8,
         });
+        if (this.showLabels && centerInViewport(starSc.col, starSc.row)) {
+          deferredLabels.push({
+            col: Math.round(starSc.col + pickRad + 2),
+            row: Math.round(starSc.row),
+            text: star.name,
+            fg: isSelectedStar ? VGA.WHITE : VGA.BRIGHT_MAGENTA,
+            prio: isSelectedStar ? 1000 : 50,
+          });
+        }
+      } else if (starOnScreen) {
+        const cx = Math.round(starSc.col);
+        const cy = Math.round(starSc.row);
+        buf.putClipped(cx - 1, cy, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+        buf.putClipped(cx, cy, '@', VGA.WHITE, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+        buf.putClipped(cx + 1, cy, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
+        this.pickables.push({
+          target: { type: 'star', star },
+          col: cx,
+          row: cy,
+          radiusCols: 2.0,
+          priority: isSelectedStar ? 10 : 8,
+        });
+        if (this.showLabels && centerInViewport(cx, cy)) {
+          deferredLabels.push({
+            col: cx + 3,
+            row: cy,
+            text: star.name,
+            fg: isSelectedStar ? VGA.WHITE : VGA.BRIGHT_MAGENTA,
+            prio: isSelectedStar ? 1000 : 50,
+          });
+        }
+      }
+    } else {
+      const starRadCols = (star.radiusM ?? 6.957e8) / this.metersPerCell;
+      const starOnScreen = intersectsViewport(starSc.col, starSc.row, Math.max(1.5, starRadCols));
+
+      if (starOnScreen) {
+        if (starRadCols >= 1.2) {
+          renderBodyDiscAndRings(buf, this.surfaceCache, descriptorFromStar(star), {
+            cx: starSc.col,
+            cy: starSc.row,
+            radCols: starRadCols,
+            sunDirWorld: { x: 0, y: 0, z: 1 },
+            daysSinceJ2000: this.daysSinceJ2000,
+            clipX0: innerX,
+            clipY0: innerY,
+            clipX1: innerX + innerW,
+            clipY1: innerY + innerH,
+            flatColorMode: this.flatColorMode,
+            showFeatures: false,
+            showCityLights: false,
+            isFocusedMoon: false,
+          });
+        } else {
+          buf.putClipped(
+            Math.round(starSc.col),
+            Math.round(starSc.row),
+            '*',
+            starFg,
+            VGA.BLACK,
+            innerX,
+            innerY,
+            innerX + innerW,
+            innerY + innerH
+          );
+        }
+
+        this.pickables.push({
+          target: { type: 'star', star },
+          col: Math.round(starSc.col),
+          row: Math.round(starSc.row),
+          radiusCols: Math.max(1.5, starRadCols),
+          priority: isSelectedStar ? 10 : 8,
+        });
+
+        if (this.showLabels && centerInViewport(starSc.col, starSc.row)) {
+          deferredLabels.push({
+            col: Math.round(starSc.col) + Math.max(2, Math.round(starRadCols) + 1),
+            row: Math.round(starSc.row),
+            text: star.name,
+            fg: isSelectedStar ? VGA.WHITE : starFg,
+            prio: isSelectedStar ? 1000 : 50,
+          });
+        }
       }
     }
 
-    // Companion stars in binary/multiple systems
+    // Companion stars in binary/multiple systems & S-stars around black holes
     if (star.companions) {
       for (const comp of star.companions) {
-        const csv = computeOrbitalState(comp.orbit, starMass, this.daysSinceJ2000);
+        const csv = computeOrbitalState(comp.orbit, starMass + (comp.massKg ?? 0), this.daysSinceJ2000);
         const csc = worldToScreen(csv.x, csv.y);
         const cr = (comp.radiusM ?? 3e8) / this.metersPerCell;
         if (!intersectsViewport(csc.col, csc.row, Math.max(1.5, cr))) continue;
         const cfg = spectralColor(comp.spectralLetter);
+        const isSelComp = this.selected?.type === 'companion' && this.selected.companion.id === comp.id;
         if (cr >= 1.2) {
           renderBodyDiscAndRings(
             buf,
@@ -2838,7 +3380,7 @@ export class AsciiGalaxyGame implements GameModule {
               axialTiltDeg: 5,
               tidalLocked: false,
               albedo: 1,
-              teqK: 5000,
+              teqK: comp.teffK ?? 5000,
               hasAtmosphere: false,
               atmospherePressureAtm: 0,
               rings: null,
@@ -2864,13 +3406,20 @@ export class AsciiGalaxyGame implements GameModule {
         } else {
           buf.putClipped(Math.round(csc.col), Math.round(csc.row), '*', cfg, VGA.BLACK, innerX, innerY, innerX + innerW, innerY + innerH);
         }
+        this.pickables.push({
+          target: { type: 'companion', star, companion: comp },
+          col: Math.round(csc.col),
+          row: Math.round(csc.row),
+          radiusCols: Math.max(1.5, cr),
+          priority: isSelComp ? 10 : 7,
+        });
         if (this.showLabels && centerInViewport(csc.col, csc.row)) {
           deferredLabels.push({
             col: Math.round(csc.col) + Math.max(2, Math.round(cr) + 1),
             row: Math.round(csc.row),
             text: comp.name,
-            fg: cfg,
-            prio: 30,
+            fg: isSelComp ? VGA.WHITE : cfg,
+            prio: isSelComp ? 1000 : 35,
           });
         }
       }
@@ -3113,6 +3662,9 @@ export class AsciiGalaxyGame implements GameModule {
         (this.selected.type === 'star' && p.target.type === 'star' && p.target.star.id === this.selected.star.id) ||
         (this.selected.type === 'planet' && p.target.type === 'planet' && p.target.planet.id === this.selected.planet.id) ||
         (this.selected.type === 'moon' && p.target.type === 'moon' && p.target.moon.id === this.selected.moon.id) ||
+        (this.selected.type === 'companion' &&
+          p.target.type === 'companion' &&
+          p.target.companion.id === this.selected.companion.id) ||
         (this.selected.type === 'region' && p.target.type === 'region' && p.target.region.id === this.selected.region.id)
       ) {
         scCol = p.col;
@@ -3127,6 +3679,7 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.selected.type === 'star') labelText = this.selected.star.name;
     else if (this.selected.type === 'planet') labelText = this.selected.planet.name;
     else if (this.selected.type === 'moon') labelText = this.selected.moon.name;
+    else if (this.selected.type === 'companion') labelText = this.selected.companion.name;
     else labelText = this.selected.region.name;
 
     const blink = Math.floor(this.clock * 3.0) % 2 === 0;
@@ -3327,6 +3880,7 @@ export class AsciiGalaxyGame implements GameModule {
       for (const ne of this.nearbyEntries) nearbyRankById.set(ne.star.id, ne.rank);
 
       for (const s of this.catalog.stars) {
+        if (s.isExtragalactic) continue;
         const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
         const inSlab = isProj || Math.abs(ev.zLy - this.slabCenterZLy) <= this.slabHalfThickLy;
         if (!inSlab && this.layerMode === 'SLICE') continue;
@@ -3337,12 +3891,17 @@ export class AsciiGalaxyGame implements GameModule {
         const row = Math.round(proj.row);
         if (col < innerX || col >= x1 || row < innerY || row >= y1) continue;
 
-        const baseFg = inSlab ? spectralColor(s.spectralLetter) : VGA.DARK_GRAY;
-        const baseGlyph = !inSlab ? '·' : s.absMag != null && s.absMag < -2 ? 'O' : '*';
+        const isBh = isBlackHoleRecord(s);
+        const baseFg = !inSlab ? VGA.DARK_GRAY : isBh ? VGA.WHITE : spectralColor(s.spectralLetter);
+        const baseGlyph = !inSlab ? '·' : isBh ? '@' : s.absMag != null && s.absMag < -2 ? 'O' : '*';
         const dimmed = applyDepthDimming(baseFg, baseGlyph, proj.depth, innerW * 0.55);
         const fg = ev.zLy < 0 && dimmed.fg !== VGA.DARK_GRAY ? dimVgaColor(dimmed.fg, 1) : dimmed.fg;
 
         db.put3D(col, row, proj.depth + 2.5, dimmed.glyph, fg, VGA.BLACK, innerX, innerY, x1, y1);
+        if (inSlab && isBh) {
+          db.put3D(col - 1, row, proj.depth + 2.4, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
+          db.put3D(col + 1, row, proj.depth + 2.4, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
+        }
         this.starsDrawn++;
         if (inSlab) {
           this.pickables.push({ target: { type: 'star', star: s }, col, row, radiusCols: 1.8, priority: 4, depth: proj.depth });
@@ -3488,6 +4047,7 @@ export class AsciiGalaxyGame implements GameModule {
     };
 
     for (const s of this.catalog.stars) {
+      if (s.isExtragalactic) continue;
       let xLy = s.xLy;
       let yLy = s.yLy;
       let zLy = s.zLy;
@@ -3498,6 +4058,23 @@ export class AsciiGalaxyGame implements GameModule {
         yLy += vyKms * dtLyPerKms;
         zLy += s.vzKms * dtLyPerKms;
       } else if (!nearEpoch) {
+        const ev = evolveGalacticStarPosition(s, days);
+        xLy = ev.xLy;
+        yLy = ev.yLy;
+        zLy = ev.zLy;
+        vxKms = ev.vxKms;
+        vyKms = ev.vyKms;
+      }
+      seenIds.add(s.id);
+      considerStar(s, xLy, yLy, zLy, vxKms, vyKms, true);
+    }
+    for (const s of this.clusterImbhs) {
+      let xLy = s.xLy;
+      let yLy = s.yLy;
+      let zLy = s.zLy;
+      let vxKms = s.vxKms;
+      let vyKms = s.vyKms;
+      if (!nearEpoch) {
         const ev = evolveGalacticStarPosition(s, days);
         xLy = ev.xLy;
         yLy = ev.yLy;
@@ -3582,34 +4159,46 @@ export class AsciiGalaxyGame implements GameModule {
         continue;
       }
 
+      const isBh = isBlackHoleRecord(c.star);
       const lumSol = (c.star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
       const appBrightness = lumSol / brightScale;
       let glyph = '.';
-      if (c.star.spectralLetter === 'D') glyph = 'o';
+      if (isBh) glyph = '@';
+      else if (c.star.spectralLetter === 'D') glyph = 'o';
       else if (c.star.spectralLetter === 'RG' || appBrightness > 18) glyph = 'O';
       else if (appBrightness > 2.2 || c.star.provenance === 'REAL') glyph = '*';
       else if (appBrightness > 0.25) glyph = '+';
 
-      const baseFg = spectralColor(c.star.spectralLetter);
-      const dimmed = applyDepthDimming(baseFg, glyph, c.depth, innerW * 0.55);
-      const fg = c.zLy < groundZLy - 0.5 && dimmed.fg !== VGA.DARK_GRAY ? dimVgaColor(dimmed.fg, 1) : dimmed.fg;
+      const baseFg = isBh ? VGA.WHITE : spectralColor(c.star.spectralLetter);
+      const dimmed = isBh
+        ? { fg: VGA.WHITE, glyph: '@' }
+        : applyDepthDimming(baseFg, glyph, c.depth, innerW * 0.55);
+      const fg =
+        !isBh && c.zLy < groundZLy - 0.5 && dimmed.fg !== VGA.DARK_GRAY ? dimVgaColor(dimmed.fg, 1) : dimmed.fg;
 
       if (db.put3D(c.col, c.row, c.depth, dimmed.glyph, fg, VGA.BLACK, innerX, innerY, x1, y1)) {
         this.starsDrawn++;
+      }
+      if (isBh) {
+        db.put3D(c.col - 1, c.row, c.depth - 0.02, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
+        db.put3D(c.col + 1, c.row, c.depth - 0.02, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
       }
 
       const rank = nearbyRankById.get(c.star.id);
       const isSel =
         this.selected &&
-        (this.selected.type === 'star' || this.selected.type === 'planet' || this.selected.type === 'moon') &&
+        (this.selected.type === 'star' ||
+          this.selected.type === 'planet' ||
+          this.selected.type === 'moon' ||
+          this.selected.type === 'companion') &&
         this.selected.star.id === c.star.id;
 
-      if (this.showDropLines && (isSel || c.isReal || rank !== undefined || dropLinesDrawn < 24)) {
+      if (this.showDropLines && (isSel || isBh || c.isReal || rank !== undefined || dropLinesDrawn < 24)) {
         renderDropLine3D(db, cam, c.dx, c.dy, c.dz, groundZLy - camLy.zLy, baseFg, innerX, innerY, x1, y1);
         dropLinesDrawn++;
       }
 
-      if (c.star.multiplicity > 1 && viewWidthLy < 25) {
+      if (!isBh && c.star.multiplicity > 1 && viewWidthLy < 25) {
         db.put3D(c.col + 1, c.row, c.depth - 0.05, '.', fg, VGA.BLACK, innerX, innerY, x1, y1);
       }
 
@@ -3629,19 +4218,19 @@ export class AsciiGalaxyGame implements GameModule {
         target: { type: 'star', star: c.star },
         col: c.col,
         row: c.row,
-        radiusCols: 1.5,
+        radiusCols: isBh ? 2.0 : 1.5,
         priority: c.isReal ? 5 : 1,
         depth: c.depth,
       });
 
-      if (this.showLabels && (isSel || c.isReal || rank !== undefined)) {
+      if (this.showLabels && (isSel || isBh || c.isReal || rank !== undefined)) {
         const tag = rank !== undefined ? `${rank}:${c.star.name}` : c.star.name;
         labelList.push({
-          col: c.col + 2,
+          col: c.col + (isBh ? 3 : 2),
           row: c.row,
           text: tag.slice(0, 16),
           fg: isSel ? VGA.WHITE : rank !== undefined ? VGA.BRIGHT_CYAN : fg,
-          prio: (isSel ? 1000 : rank !== undefined ? 60 - rank : 10) + c.depth * 0.05,
+          prio: (isSel ? 1000 : rank !== undefined ? 60 - rank : isBh ? 25 : 10) + c.depth * 0.05,
         });
       }
     }
@@ -3694,8 +4283,18 @@ export class AsciiGalaxyGame implements GameModule {
     const starRel = { x: -this.systemLocalM.x, y: -this.systemLocalM.y, z: -this.systemLocalM.z };
     const starProj = projectRelative3D(cam, starRel.x, starRel.y, starRel.z);
 
-    // 1. Ecliptic ground reference grid at SYSTEM scale
-    if (scale === 'SYSTEM') {
+    const isCentralBh = isBlackHoleRecord(star);
+    const bhRsM = isCentralBh ? this.getSchwarzschildRadiusM(star) : 0;
+    const bhShadowDiamCells = isCentralBh ? (5.2 * bhRsM) * starProj.scale : 0;
+    const bhViewSpanRs = isCentralBh ? (innerW / Math.max(1e-30, starProj.scale)) / bhRsM : Infinity;
+    const renderResolvedBh3D =
+      isCentralBh &&
+      starProj.visible &&
+      bhShadowDiamCells >= BLACK_HOLE_CONFIG.subCellDiameterThresholdCells &&
+      bhViewSpanRs <= BLACK_HOLE_CONFIG.maxRenderViewportRs;
+
+    // 1. Ecliptic ground reference grid at SYSTEM scale (skip when viewing resolved geodesic BH so it stays razor-sharp against space)
+    if (scale === 'SYSTEM' && !renderResolvedBh3D) {
       const spanAu = Math.max(0.2, (this.metersPerCell * innerW) / AU_M);
       const rawStepAu = spanAu / 5;
       const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(1e-4, rawStepAu))));
@@ -3744,8 +4343,8 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // 3. Habitable Zone & Frost Line rings in 3D on z = 0
-    if (this.showHabitableZone && !star.isSgrAStar && scale === 'SYSTEM') {
+    // 3. Habitable Zone & Frost Line rings in 3D on z = 0 (never on black holes)
+    if (this.showHabitableZone && !isCentralBh && !star.isSgrAStar && scale === 'SYSTEM') {
       const rings3d = [
         { rM: 0.95 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M, fg: VGA.GREEN, ch: '.', step: 2 },
         { rM: 1.37 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M, fg: VGA.GREEN, ch: '.', step: 2 },
@@ -3770,7 +4369,7 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // 4. Planet 3D Keplerian Orbits (back half dimmer than front half; selected highlighted)
+    // 4. Planet & Companion Star 3D Keplerian Orbits
     if (this.showOrbits) {
       for (const p of planets) {
         const isSelPlanet =
@@ -3800,6 +4399,34 @@ export class AsciiGalaxyGame implements GameModule {
           db.drawLine3D(p0, p1, ch, fg, innerX, innerY, x1, y1, isSelPlanet ? 1 : 2);
         }
       }
+      if (star.companions) {
+        for (const comp of star.companions) {
+          const isSelComp = this.selected?.type === 'companion' && this.selected.companion.id === comp.id;
+          const orbitCols = comp.orbit.aM / this.metersPerCell;
+          if (orbitCols < 2 || orbitCols > 4000) continue;
+
+          const pts = sampleOrbitPoints(comp.orbit, starMass + (comp.massKg ?? 0), this.daysSinceJ2000, 96);
+          const step = isSelComp ? 1 : 2;
+          for (let i = 0; i < pts.length; i += step) {
+            const pt0 = pts[i]!;
+            const pt1 = pts[(i + step) % pts.length]!;
+            const p0 = projectRelative3D(cam, starRel.x + pt0.x, starRel.y + pt0.y, starRel.z + pt0.z);
+            const p1 = projectRelative3D(cam, starRel.x + pt1.x, starRel.y + pt1.y, starRel.z + pt1.z);
+            if (!p0.visible || !p1.visible) continue;
+            const midDepth = (p0.depth + p1.depth) * 0.5;
+            const isBackHalf = midDepth < starProj.depth;
+            const fg = isSelComp
+              ? isBackHalf
+                ? VGA.CYAN
+                : VGA.BRIGHT_CYAN
+              : isBackHalf
+                ? VGA.DARK_GRAY
+                : VGA.LIGHT_GRAY;
+            const ch = isSelComp ? (isBackHalf ? '.' : '·') : '.';
+            db.drawLine3D(p0, p1, ch, fg, innerX, innerY, x1, y1, isSelComp ? 1 : 2);
+          }
+        }
+      }
     }
 
     const intersectsViewport = (col: number, row: number, radCols: number): boolean => {
@@ -3811,64 +4438,150 @@ export class AsciiGalaxyGame implements GameModule {
 
     const deferredLabels: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
 
-    // 5. Central Star
+    // 5. Central Body: Black Hole (3D Schwarzschild geodesic ray-tracer) or Star
     if (starProj.visible) {
-      const starRadCols = (star.radiusM ?? 6.957e8) * starProj.scale;
-      const starFg = spectralColor(star.spectralLetter);
-      if (intersectsViewport(starProj.col, starProj.row, Math.max(1.5, starRadCols))) {
-        const isSelectedStar = this.selected?.type === 'star' && this.selected.star.id === star.id;
-        if (starRadCols >= 1.2) {
-          renderBodyDiscAndRings(buf, this.surfaceCache, descriptorFromStar(star), {
-            cx: starProj.col,
-            cy: starProj.row,
-            radCols: starRadCols,
-            sunDirWorld: { x: 0, y: 0, z: 1 },
-            daysSinceJ2000: this.daysSinceJ2000,
-            clipX0: innerX,
-            clipY0: innerY,
-            clipX1: x1,
-            clipY1: y1,
+      const isSelectedStar = this.selected?.type === 'star' && this.selected.star.id === star.id;
+      const starFg = isCentralBh ? VGA.WHITE : spectralColor(star.spectralLetter);
+
+      if (isCentralBh) {
+        if (renderResolvedBh3D && intersectsViewport(starProj.col, starProj.row, Math.max(2, bhShadowDiamCells * 1.6))) {
+          const isInteracting = this.rightDragActive || this.dragActive || this.view3dAnimating;
+          const timeSinceInt =
+            this.raymarchHalfResTimer > 0
+              ? Math.max(0, BLACK_HOLE_CONFIG.halfResHoldSec - this.raymarchHalfResTimer)
+              : BLACK_HOLE_CONFIG.halfResHoldSec;
+
+          renderBlackHole(buf, this.blackHoleCache, {
+            bhId: star.id,
+            cols: innerW,
+            rows: innerH,
+            originCol: innerX,
+            originRow: innerY,
+            centerCol: starProj.col - innerX,
+            centerRow: starProj.row - innerY,
+            viewSpanRs: bhViewSpanRs,
+            cellAspect,
+            is3D: true,
+            perspective: cam.perspective,
+            focalCells: cam.focalCells,
+            yawDeg: cam.yawDeg,
+            pitchDeg: cam.pitchDeg,
+            basisR: cam.basis.R,
+            basisU: cam.basis.U,
+            basisE: cam.basis.E,
+            inclinationDeg: star.discInclinationDeg ?? BLACK_HOLE_CONFIG.defaultInclinationDeg,
+            hasAccretionDisc: isBlackHoleAccreting(star),
+            showJets: this.isBhJetsEnabledFor(star),
             flatColorMode: this.flatColorMode,
-            showFeatures: false,
-            showCityLights: false,
-            isFocusedMoon: false,
-            cameraBasis: camBasisForDisc,
-            depthBuf: { db, baseDepth: starProj.depth },
+            discPhaseRad: this.discPhaseRad,
+            discSteadyBlend: this.discSteadyBlend,
+            isInteracting,
+            timeSinceInteractionSec: timeSinceInt,
+            depthBuf: { db, baseDepth: starProj.depth, unitsPerRs: bhRsM / this.metersPerCell },
           });
-        } else {
-          db.put3D(starProj.col, starProj.row, starProj.depth, star.isSgrAStar ? '@' : '*', starFg, VGA.BLACK, innerX, innerY, x1, y1);
-        }
 
-        this.pickables.push({
-          target: { type: 'star', star },
-          col: Math.round(starProj.col),
-          row: Math.round(starProj.row),
-          radiusCols: Math.max(1.5, starRadCols),
-          priority: isSelectedStar ? 10 : 8,
-          depth: starProj.depth,
-        });
-
-        if (this.showLabels && centerInViewport(starProj.col, starProj.row)) {
-          deferredLabels.push({
-            col: Math.round(starProj.col) + Math.max(2, Math.round(starRadCols) + 1),
+          const pickRad = Math.max(2, Math.min(20, bhShadowDiamCells * 0.5));
+          this.pickables.push({
+            target: { type: 'star', star },
+            col: Math.round(starProj.col),
             row: Math.round(starProj.row),
-            text: star.name,
-            fg: isSelectedStar ? VGA.WHITE : starFg,
-            prio: isSelectedStar ? 1000 : 50,
+            radiusCols: pickRad,
+            priority: isSelectedStar ? 10 : 8,
+            depth: starProj.depth,
           });
+          if (this.showLabels && centerInViewport(starProj.col, starProj.row)) {
+            deferredLabels.push({
+              col: Math.round(starProj.col + pickRad + 2),
+              row: Math.round(starProj.row),
+              text: star.name,
+              fg: isSelectedStar ? VGA.WHITE : VGA.BRIGHT_MAGENTA,
+              prio: isSelectedStar ? 1000 : 50,
+            });
+          }
+        } else if (intersectsViewport(starProj.col, starProj.row, 2)) {
+          const cx = Math.round(starProj.col);
+          const cy = Math.round(starProj.row);
+          db.put3D(cx - 1, cy, starProj.depth - 0.02, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
+          db.put3D(cx, cy, starProj.depth, '@', VGA.WHITE, VGA.BLACK, innerX, innerY, x1, y1);
+          db.put3D(cx + 1, cy, starProj.depth - 0.02, 'o', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1);
+          this.pickables.push({
+            target: { type: 'star', star },
+            col: cx,
+            row: cy,
+            radiusCols: 2.0,
+            priority: isSelectedStar ? 10 : 8,
+            depth: starProj.depth,
+          });
+          if (this.showLabels && centerInViewport(cx, cy)) {
+            deferredLabels.push({
+              col: cx + 3,
+              row: cy,
+              text: star.name,
+              fg: isSelectedStar ? VGA.WHITE : VGA.BRIGHT_MAGENTA,
+              prio: isSelectedStar ? 1000 : 50,
+            });
+          }
+        }
+      } else {
+        const starRadCols = (star.radiusM ?? 6.957e8) * starProj.scale;
+        if (intersectsViewport(starProj.col, starProj.row, Math.max(1.5, starRadCols))) {
+          if (starRadCols >= 1.2) {
+            renderBodyDiscAndRings(buf, this.surfaceCache, descriptorFromStar(star), {
+              cx: starProj.col,
+              cy: starProj.row,
+              radCols: starRadCols,
+              sunDirWorld: { x: 0, y: 0, z: 1 },
+              daysSinceJ2000: this.daysSinceJ2000,
+              clipX0: innerX,
+              clipY0: innerY,
+              clipX1: x1,
+              clipY1: y1,
+              flatColorMode: this.flatColorMode,
+              showFeatures: false,
+              showCityLights: false,
+              isFocusedMoon: false,
+              cameraBasis: camBasisForDisc,
+              depthBuf: { db, baseDepth: starProj.depth },
+            });
+          } else {
+            db.put3D(starProj.col, starProj.row, starProj.depth, '*', starFg, VGA.BLACK, innerX, innerY, x1, y1);
+          }
+
+          this.pickables.push({
+            target: { type: 'star', star },
+            col: Math.round(starProj.col),
+            row: Math.round(starProj.row),
+            radiusCols: Math.max(1.5, starRadCols),
+            priority: isSelectedStar ? 10 : 8,
+            depth: starProj.depth,
+          });
+
+          if (this.showLabels && centerInViewport(starProj.col, starProj.row)) {
+            deferredLabels.push({
+              col: Math.round(starProj.col) + Math.max(2, Math.round(starRadCols) + 1),
+              row: Math.round(starProj.row),
+              text: star.name,
+              fg: isSelectedStar ? VGA.WHITE : starFg,
+              prio: isSelectedStar ? 1000 : 50,
+            });
+          }
         }
       }
     }
 
-    // Companion stars
+    // Companion stars (including S2..S55 around Sgr A* and HDE 226868 around Cyg X-1)
     if (star.companions) {
       for (const comp of star.companions) {
-        const csv = computeOrbitalState(comp.orbit, starMass, this.daysSinceJ2000);
+        const csv = computeOrbitalState(comp.orbit, starMass + (comp.massKg ?? 0), this.daysSinceJ2000);
         const cProj = projectRelative3D(cam, starRel.x + csv.x, starRel.y + csv.y, starRel.z + csv.z);
         if (!cProj.visible) continue;
         const cr = (comp.radiusM ?? 3e8) * cProj.scale;
         if (!intersectsViewport(cProj.col, cProj.row, Math.max(1.5, cr))) continue;
         const cfg = spectralColor(comp.spectralLetter);
+        const isSelComp = this.selected?.type === 'companion' && this.selected.companion.id === comp.id;
+        if (this.showDropLines && scale === 'SYSTEM') {
+          renderDropLine3D(db, cam, starRel.x + csv.x, starRel.y + csv.y, starRel.z + csv.z, starRel.z, cfg, innerX, innerY, x1, y1);
+        }
         if (cr >= 1.2) {
           renderBodyDiscAndRings(
             buf,
@@ -3883,7 +4596,7 @@ export class AsciiGalaxyGame implements GameModule {
               axialTiltDeg: 5,
               tidalLocked: false,
               albedo: 1,
-              teqK: 5000,
+              teqK: comp.teffK ?? 5000,
               hasAtmosphere: false,
               atmospherePressureAtm: 0,
               rings: null,
@@ -3911,13 +4624,21 @@ export class AsciiGalaxyGame implements GameModule {
         } else {
           db.put3D(cProj.col, cProj.row, cProj.depth, '*', cfg, VGA.BLACK, innerX, innerY, x1, y1);
         }
+        this.pickables.push({
+          target: { type: 'companion', star, companion: comp },
+          col: Math.round(cProj.col),
+          row: Math.round(cProj.row),
+          radiusCols: Math.max(1.5, cr),
+          priority: isSelComp ? 10 : 7,
+          depth: cProj.depth,
+        });
         if (this.showLabels && centerInViewport(cProj.col, cProj.row)) {
           deferredLabels.push({
             col: Math.round(cProj.col) + Math.max(2, Math.round(cr) + 1),
             row: Math.round(cProj.row),
             text: comp.name,
-            fg: cfg,
-            prio: 30 + cProj.depth * 0.05,
+            fg: isSelComp ? VGA.WHITE : cfg,
+            prio: (isSelComp ? 1000 : 35) + cProj.depth * 0.05,
           });
         }
       }

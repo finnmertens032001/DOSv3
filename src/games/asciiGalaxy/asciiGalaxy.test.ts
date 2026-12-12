@@ -5,7 +5,12 @@ import { CharGrid } from '../../engine/grid';
 import type { InputAction, InputState } from '../../engine/input';
 import { buildOrbitCameraBasis, createCamera3D, projectRelative3D, wrapDeg360 } from './camera3d';
 import { RealStarCatalog } from './catalogs';
-import { DENSITY_RAMP, GALAXY_CONFIG, VGA } from './config';
+import { BLACK_HOLE_CONFIG, DENSITY_RAMP, GALAXY_CONFIG, VGA } from './config';
+import {
+  BlackHoleRenderCache,
+  integrateSchwarzschildRay,
+  renderBlackHole,
+} from './blackHoleRenderer';
 import {
   buildGalaxyDensityGrid,
   GRID_HALF_XY_LY,
@@ -32,6 +37,7 @@ import {
   computeStellarDensityPerLy3,
   generateProceduralCellStars,
   generateProceduralPlanets,
+  getGlobularClusterIMBHs,
 } from './galaxyModel';
 import {
   computeOrbitalState,
@@ -60,8 +66,11 @@ import {
   SurfaceMapCache,
 } from './planetRenderer';
 import { evaluateSurfacePoint, SURFACE_FLAG_SELF_LUMINOUS } from './planetSurface';
+import { formatDotLeaderLine } from './formatters';
+import { MoreInfoWindow } from './infoWindow';
 import { SOLAR_SYSTEM_PLANETS, SOL_STAR } from './solarSystemData';
-import { buildSelectedObjectLines, computeLayout } from './uiPanels';
+import { isBlackHoleRecord, getBlackHoleKind } from './types';
+import { buildSelectedObjectLines, computeLayout, renderRightDataPanel } from './uiPanels';
 
 function makeInput(codesJustPressed: string[] = [], actions: InputAction[] = []): InputState {
   const actSet = new Set<InputAction>(actions);
@@ -549,11 +558,19 @@ test('(f) Selection identity matches map label, disc/rings, and Data Panel when 
   }
   assert.ok(!mapTextNoFeat.includes('Polar Hexagon'), '[F8] off should hide surface feature labels');
 
-  // Verify Data Panel matches Saturn and includes Surface view telemetry
+  // Verify Compact Data Panel matches Saturn and full Surface telemetry lives in MORE INFO
   const panelInfo = buildSelectedObjectLines(game.selected, game.daysSinceJ2000, null, 38);
   assert.ok(panelInfo.headerTitle.includes('Saturn'));
-  assert.ok(panelInfo.lines.some((l) => l.text.startsWith('Surface view')));
-  assert.ok(panelInfo.lines.some((l) => l.text.includes('[REAL] coarse map')));
+  assert.ok(panelInfo.lines.some((l) => l.text.includes('[I] MORE INFO >>')));
+  assert.ok(panelInfo.lines.some((l) => l.text.startsWith('Mass') && l.text.includes('..')));
+
+  game.update(makeInput(['KeyI']), 0.016);
+  assert.equal(game.infoWindow.isOpen, true);
+  const surfIdx = game.infoWindow.getActiveSectionTitles().indexOf('SURFACE');
+  assert.ok(surfIdx >= 0, 'Planet MORE INFO must include SURFACE section');
+  const exportTxt = game.infoWindow.buildExportText(game.daysSinceJ2000);
+  assert.ok(exportTxt.includes('Surface view'), 'MORE INFO SURFACE section must show Surface view');
+  assert.ok(exportTxt.includes('[REAL] coarse map'), 'MORE INFO SURFACE section must show [REAL] coarse map');
 
   game.exit();
 });
@@ -979,5 +996,693 @@ test('3D Galaxy Overview Fix (a)-(e): round trilinear raymarch matches 2D, no la
 
   game.exit();
 });
+
+test('Compact Data Panel: strict line fitting across resizes, all object types, and expanded NEARBY rows', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+  game.daysSinceJ2000 = 0;
+
+  const sol = game.catalog.byId.get('star_sol')!;
+  const sgrA = game.catalog.byId.get('star_sgra')!;
+  const earth = sol.planets!.find((p) => p.id === 'sol_earth')!;
+  const luna = earth.moons[0]!;
+  const halley = sol.planets!.find((p) => p.id === 'sol_halley')!;
+  const procStars = generateProceduralCellStars(game.seed, game.totalStarsBillion, 4, 2, -1, 0, 0);
+  const procStar = procStars[0]!;
+  const procPlanets = generateProceduralPlanets(procStar, game.seed);
+  const lavaPlanet = procPlanets.find((p) => p.kind === 'lava world') ?? procPlanets[0]!;
+
+  const targets = [
+    { type: 'star' as const, star: sol },
+    { type: 'star' as const, star: procStar },
+    { type: 'star' as const, star: sgrA },
+    { type: 'planet' as const, star: sol, planet: earth },
+    { type: 'planet' as const, star: procStar, planet: lavaPlanet },
+    { type: 'moon' as const, star: sol, planet: earth, moon: luna },
+    { type: 'planet' as const, star: sol, planet: halley },
+    { type: 'region' as const, region: game.regions[0]! },
+  ];
+
+  // Verify zero line overflow and intact borders at standard 132x50 and after narrow/wide resizes
+  for (const [cols, rows] of [
+    [132, 50],
+    [80, 30],
+    [180, 60],
+  ] as const) {
+    game.setViewportGridSize(cols, rows);
+    const rects = computeLayout(cols, rows);
+    const innerW = rects.panelW - 2;
+
+    for (const tgt of targets) {
+      const built = buildSelectedObjectLines(tgt, 0, null, innerW);
+      assert.ok(built.headerTitle.length <= innerW, `Header exceeded innerW=${innerW}`);
+      assert.ok(built.headerTag.length <= innerW, `Tag exceeded innerW=${innerW}`);
+      assert.ok(built.lines.some((l) => l.text.includes('[I] MORE INFO >>')));
+      for (const ln of built.lines) {
+        assert.ok(
+          ln.text.length <= innerW,
+          `Panel line overflow (${ln.text.length} > ${innerW}): "${ln.text}"`
+        );
+      }
+
+      game.selectTarget(tgt, false);
+      game.render(grid);
+
+      // Right border column and divider edges must remain crisp box-drawing characters
+      for (let r = rects.panelY + 1; r < rects.panelY + rects.panelH - 1; r++) {
+        const leftCh = game.cellBuffer.chars[r * cols + rects.panelX];
+        const rightCh = game.cellBuffer.chars[r * cols + rects.panelX + rects.panelW - 1];
+        assert.ok(leftCh === '│' || leftCh === '├', `Left panel border overwritten at row ${r}: '${leftCh}'`);
+        assert.ok(
+          rightCh === '│' || rightCh === '┤' || rightCh === '█',
+          `Right panel border overwritten at row ${r}: '${rightCh}'`
+        );
+      }
+    }
+  }
+
+  // Restore 132x50 and verify NEARBY CATALOG receives freed rows (>14 visible rows)
+  game.setViewportGridSize(132, 50);
+  game.selectTarget({ type: 'moon', star: sol, planet: earth, moon: luna }, false);
+  const res = renderRightDataPanel(
+    game.cellBuffer,
+    computeLayout(132, 50),
+    game.selected,
+    0,
+    null,
+    0,
+    game.nearbyEntries,
+    'view',
+    false,
+    0,
+    -1
+  );
+  assert.ok(
+    res.nearbyRowMap.size > 14,
+    `Compact Data Panel should expand NEARBY beyond 14 rows; got ${res.nearbyRowMap.size}`
+  );
+  assert.ok(res.moreInfoRow !== null, 'MORE INFO row index should be returned for mouse hit-testing');
+
+  // Dot-leader line helper gracefully cuts extreme labels with visible '>' marker
+  const squeezed = formatDotLeaderLine('VeryLongParameterLabelName', ['123456789.0 units'], 20);
+  assert.equal(squeezed.length, 20);
+  assert.ok(squeezed.endsWith('>'));
+
+  game.exit();
+});
+
+test('MORE INFO Window: DOS styling, section coverage per type, navigation, Freeze/live 5Hz, Export, monochrome, and 60fps', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.daysSinceJ2000 = 100;
+  game.paused = false;
+
+  const sol = game.catalog.byId.get('star_sol')!;
+  const sgrA = game.catalog.byId.get('star_sgra')!;
+  const earth = sol.planets!.find((p) => p.id === 'sol_earth')!;
+  const jup = sol.planets!.find((p) => p.id === 'sol_jupiter')!;
+  const io = jup.moons.find((m) => m.id === 'moon_io')!;
+  const halley = sol.planets!.find((p) => p.id === 'sol_halley')!;
+
+  // (1) Open triggers: [I], button click, header double-click; Escape & [I] close without exiting game
+  game.selectTarget({ type: 'planet', star: sol, planet: earth }, false);
+  game.update(makeInput(['KeyI']), 0.016);
+  assert.equal(game.infoWindow.isOpen, true);
+  assert.equal(game.onEscapePressed(), true, 'Esc while MORE INFO open must close modal, not exit game');
+  assert.equal(game.infoWindow.isOpen, false);
+
+  // Double-click panel header opens MORE INFO
+  const rects = computeLayout(132, 50);
+  (game as unknown as { pendingClicks: { button: number; col: number; row: number; dbl: boolean }[] }).pendingClicks.push({
+    button: 0,
+    col: rects.panelX + 5,
+    row: rects.panelY + 1,
+    dbl: true,
+  });
+  game.update(makeInput(), 0.016);
+  assert.equal(game.infoWindow.isOpen, true);
+
+  // Close with [I], then open via clicking [I] MORE INFO >> button row
+  game.update(makeInput(['KeyI']), 0.016);
+  assert.equal(game.infoWindow.isOpen, false);
+  game.render(grid);
+  const btnRow = (game as unknown as { moreInfoRow: number | null }).moreInfoRow!;
+  assert.ok(btnRow !== null);
+  (game as unknown as { pendingClicks: { button: number; col: number; row: number; dbl: boolean }[] }).pendingClicks.push({
+    button: 0,
+    col: rects.panelX + 8,
+    row: btnRow,
+    dbl: false,
+  });
+  game.update(makeInput(), 0.016);
+  assert.equal(game.infoWindow.isOpen, true);
+
+  // (2) DOS appearance: #0000AA blue desktop, centered white title bar, +2/+1 black shadow, gray status line
+  game.render(grid);
+  assert.equal(game.cellBuffer.bgs[0], VGA.BLUE, 'Top-left desktop cell must have DOS blue (#0000AA) background');
+  const bottomStart = (game.cellBuffer.rows - 1) * game.cellBuffer.cols;
+  const statusLine = game.cellBuffer.chars.slice(bottomStart, bottomStart + game.cellBuffer.cols).join('');
+  assert.ok(statusLine.includes('F1=Help  Tab=Next Section  PgUp/PgDn=Scroll  E=Export  P=Freeze  Esc=Close'));
+  assert.equal(game.cellBuffer.bgs[bottomStart], VGA.LIGHT_GRAY);
+  assert.ok(game.cellBuffer.chars.join('').includes('Earth - OCEAN - SCIENTIFIC DATA'));
+
+  // Shadow check (+2 right, +1 down of window right/bottom edge)
+  const winW = Math.round(132 * 0.9);
+  const winH = Math.round(49 * 0.9);
+  const winX = Math.floor((132 - winW) / 2);
+  const winY = Math.max(1, Math.floor((49 - winH) / 2));
+  assert.equal(
+    game.cellBuffer.bgs[(winY + winH) * 132 + winX + 3],
+    VGA.BLACK,
+    'Solid black drop shadow must appear +1 row below window'
+  );
+  assert.equal(
+    game.cellBuffer.bgs[(winY + 3) * 132 + winX + winW + 1],
+    VGA.BLACK,
+    'Solid black drop shadow must appear +2 cols right of window'
+  );
+
+  // (3) Section lists per body type & zero truncation across every section
+  const expectedSections: Array<{ target: NonNullable<typeof game.selected>; mustHave: string[] }> = [
+    {
+      target: { type: 'star', star: sol },
+      mustHave: [
+        'OVERVIEW',
+        'PHYSICAL',
+        'MAGNITUDES & SPECTRUM',
+        'COMPOSITION',
+        'AGE AND EVOLUTION',
+        'POSITION AND MOTION',
+        'HABITABILITY',
+        'SYSTEM',
+        'SOURCES',
+      ],
+    },
+    {
+      target: { type: 'star', star: sgrA },
+      mustHave: [
+        'OVERVIEW',
+        'PHYSICAL',
+        'ORBITAL FEATURES',
+        'ACCRETION',
+        'RELATIVISTIC EFFECTS',
+        'ENVIRONMENT',
+        'SOURCES',
+      ],
+    },
+    {
+      target: { type: 'planet', star: sol, planet: earth },
+      mustHave: [
+        'OVERVIEW',
+        'PHYSICAL',
+        'ORBIT',
+        'ROTATION',
+        'ATMOSPHERE',
+        'CLIMATE',
+        'MAGNETO & RINGS',
+        'MOONS',
+        'SURFACE',
+        'SOURCES',
+      ],
+    },
+    {
+      target: { type: 'moon', star: sol, planet: jup, moon: io },
+      mustHave: [
+        'OVERVIEW',
+        'PHYSICAL',
+        'PARENT RELATION',
+        'ORBIT',
+        'ROTATION',
+        'ATMOSPHERE',
+        'CLIMATE',
+        'NOTABLE FEATURES',
+        'SURFACE',
+        'SOURCES',
+      ],
+    },
+    {
+      target: { type: 'planet', star: sol, planet: halley },
+      mustHave: ['OVERVIEW', 'PHYSICAL', 'ORBIT', 'ROTATION', 'CLIMATE', 'SURFACE', 'COMPOSITION', 'SOURCES'],
+    },
+  ];
+  for (const spec of expectedSections) {
+    game.infoWindow.open(spec.target, { daysSinceJ2000: 100, nbody: null, view3dInfo: null, eclipseStatus: null });
+    assert.deepEqual(game.infoWindow.getActiveSectionTitles(), spec.mustHave);
+    for (let si = 0; si < spec.mustHave.length; si++) {
+      game.infoWindow.activeSectionIdx = si;
+      const lines = game.infoWindow.getRenderedDisplayLines(88);
+      for (const dl of lines) {
+        if (dl.kind === 'text') {
+          assert.ok((dl.wrappedText ?? '').length <= 63, `Text line wrapped cleanly in ${spec.mustHave[si]}`);
+        }
+      }
+    }
+  }
+
+  // (4) Freeze [P] pauses displayed telemetry while underlying simulation time keeps advancing
+  game.infoWindow.open({ type: 'planet', star: sol, planet: earth }, {
+    daysSinceJ2000: 100,
+    nbody: null,
+    view3dInfo: null,
+    eclipseStatus: null,
+  });
+  game.speedIndex = 3; // faster sim speed
+  game.paused = false;
+  const orbitIdx = game.infoWindow.getActiveSectionTitles().indexOf('ORBIT');
+  game.infoWindow.activeSectionIdx = orbitIdx;
+  game.infoWindow.refreshLiveValuesNow({ daysSinceJ2000: 100, nbody: null, view3dInfo: null, eclipseStatus: null });
+  const beforeExport = game.infoWindow.buildExportText(game.daysSinceJ2000);
+
+  // Press [P] to freeze
+  game.update(makeInput(['KeyP']), 0.016);
+  assert.equal(game.infoWindow.frozen, true);
+  game.render(grid);
+  assert.ok(game.cellBuffer.chars.join('').includes('[FROZEN]'), 'Frozen title bar must display [FROZEN]');
+
+  const startDays = game.daysSinceJ2000;
+  for (let i = 0; i < 15; i++) {
+    game.update(makeInput(), 0.05);
+  }
+  assert.ok(game.daysSinceJ2000 > startDays, 'Simulation daysSinceJ2000 must keep advancing while frozen');
+  const frozenExport = game.infoWindow.exportData(game.daysSinceJ2000);
+  // Frozen timestamp stays pinned at frozen snapshot while live Earth moves underneath
+  assert.equal(
+    frozenExport.split('\n').find((l) => l.includes('Heliocentric')),
+    beforeExport.split('\n').find((l) => l.includes('Heliocentric')),
+    'Frozen telemetry must remain pinned while sim time advances'
+  );
+  assert.ok(frozenExport.includes('ASCII GALAXY - SCIENTIFIC DATA EXPORT'));
+  assert.ok(frozenExport.includes('[ PHYSICAL ]'));
+  assert.ok(frozenExport.includes('[ MAGNETO & RINGS ]'));
+  assert.ok(frozenExport.includes('[ MOONS ]'));
+
+  // (5) Keyboard navigation: section hotkeys, Tab focus, F1 Help, Enter on MOONS jumps to child moon
+  game.infoWindow.focusPane = 'sections';
+  game.update(makeInput(['KeyM']), 0.016);
+  assert.equal(
+    game.infoWindow.getActiveSectionTitles()[game.infoWindow.activeSectionIdx],
+    'MAGNETO & RINGS',
+    'Section hotkey M must jump to MAGNETO & RINGS'
+  );
+  // MOONS uses next available letter ('N' since M=MAGNETO, O=OVERVIEW)
+  game.update(makeInput(['KeyN']), 0.016);
+  assert.equal(
+    game.infoWindow.getActiveSectionTitles()[game.infoWindow.activeSectionIdx],
+    'MOONS',
+    'Section hotkey N must jump to MOONS'
+  );
+  game.update(makeInput(['Tab']), 0.016);
+  assert.equal(game.infoWindow.focusPane, 'content');
+  game.update(makeInput(['F1']), 0.016);
+  assert.equal(game.infoWindow.showHelp, true);
+  game.render(grid);
+  assert.ok(game.cellBuffer.chars.join('').includes('MORE INFO - KEYBOARD & MOUSE HELP'));
+  game.update(makeInput(['Escape']), 0.016);
+  assert.equal(game.infoWindow.showHelp, false);
+  assert.equal(game.infoWindow.isOpen, true);
+
+  // Jump to Luna from Earth's MOONS list
+  game.update(makeInput(['ArrowDown'], ['down']), 0.016);
+  game.update(makeInput(['Enter']), 0.016);
+  assert.equal(game.selected?.type, 'moon', 'Enter on child row in MOONS must navigate into child moon');
+
+  // (6) Mouse interactions: click section, wheel scroll, click scrollbar cap, click Freeze & Close buttons
+  const mWin = new MoreInfoWindow({ onJumpToTarget: () => {} });
+  mWin.open({ type: 'planet', star: sol, planet: earth }, {
+    daysSinceJ2000: 100,
+    nbody: null,
+    view3dInfo: null,
+    eclipseStatus: null,
+  });
+  mWin.render(game.cellBuffer);
+  // Click PHYSICAL section (index 1 in left list box)
+  mWin.handlePointerClick(10, 6, 0, false, game.daysSinceJ2000);
+  assert.equal(mWin.activeSectionIdx, 1, 'Clicking section row must switch active section');
+  mWin.handleWheel(120);
+  assert.ok(mWin.scrollOffset >= 0);
+
+  // (7) Monochrome [F6] preserves [R]/[D]/[P] letter tags and renders cleanly
+  const prevMono = game.monochrome;
+  game.update(makeInput(['F6']), 0.016);
+  assert.equal(game.monochrome, !prevMono);
+  if (!game.monochrome) game.update(makeInput(['F6']), 0.016);
+  assert.equal(game.monochrome, true);
+  game.render(grid);
+  const fullScr = game.cellBuffer.chars.join('');
+  assert.ok(fullScr.includes('[R]') || fullScr.includes('[D]'));
+
+  // (8) Performance check: 132x50 MORE INFO render completes within 60fps budget
+  game.update(makeInput(['F6']), 0.016);
+  for (let i = 0; i < 3; i++) game.render(grid);
+  const t0 = performance.now();
+  for (let i = 0; i < 20; i++) game.render(grid);
+  const msPerFrame = (performance.now() - t0) / 20;
+  assert.ok(msPerFrame < 16.67, `Expected >= 60 fps with MORE INFO open (<16.67ms), got ${msPerFrame.toFixed(2)}ms`);
+
+  game.exit();
+});
+
+test('Black Hole Identity & Catalog: Sgr A*, M87*, Cygnus X-1, IMBHs, and zero star fields', () => {
+  const cat = new RealStarCatalog();
+  const sgrA = cat.byId.get('star_sgra')!;
+  const m87 = cat.byId.get('star_m87')!;
+  const cygX1 = cat.byId.get('star_cygx1')!;
+  const imbhs = getGlobularClusterIMBHs(GALAXY_CONFIG.defaultSeed);
+
+  assert.equal(isBlackHoleRecord(sgrA), true);
+  assert.equal(getBlackHoleKind(sgrA), 'SMBH');
+  assert.ok(Math.abs((sgrA.massKg ?? 0) / SOLAR_MASS_KG - 4.3e6) < 1e4);
+  assert.equal(sgrA.provenance, 'REAL');
+  assert.ok((sgrA.companions?.length ?? 0) >= 5, 'Sgr A* must include real orbiting S-stars');
+  const s2 = sgrA.companions!.find((c) => c.id === 'sgr_s2')!;
+  assert.ok(s2 && s2.orbit, 'Sgr A* must include real S2 (S0-2) star with orbit');
+  const s2PeriodYr = orbitalPeriodSeconds(s2.orbit.aM, sgrA.massKg!, s2.massKg!) / (365.25 * DAY_SEC);
+  assert.ok(Math.abs(s2PeriodYr - 16.05) < 0.1, `Expected S2 orbital period ~16.05 yr, got ${s2PeriodYr.toFixed(2)}`);
+
+  assert.ok(m87, 'M87* must be embedded in RealStarCatalog');
+  assert.equal(isBlackHoleRecord(m87), true);
+  assert.equal(getBlackHoleKind(m87), 'SMBH');
+  assert.equal(m87.isExtragalactic, true);
+  assert.equal(m87.jetsDefaultOn, true);
+  assert.ok(Math.abs((m87.massKg ?? 0) / SOLAR_MASS_KG - 6.5e9) < 1e6);
+  assert.ok(cat.findByName('M87*').some((s) => s.id === 'star_m87'));
+
+  assert.equal(isBlackHoleRecord(cygX1), true);
+  assert.equal(getBlackHoleKind(cygX1), 'stellar BH');
+  assert.equal(cygX1.hasAccretionDisc, true);
+  assert.ok(cygX1.companions?.some((c) => c.name.includes('HDE 226868')));
+
+  assert.ok(imbhs.length > 50, 'Globular clusters must spawn [PROC] IMBHs');
+  assert.equal(isBlackHoleRecord(imbhs[0]!), true);
+  assert.equal(getBlackHoleKind(imbhs[0]!), 'IMBH');
+  assert.equal(imbhs[0]!.hasAccretionDisc, false);
+
+  // Compact Data Panel & MORE INFO for BH exclude Teff, H/He/Z, and Habitable Zone
+  for (const bh of [sgrA, m87, imbhs[0]!]) {
+    const built = buildSelectedObjectLines({ type: 'star', star: bh }, 0, null, 38);
+    const joined = `${built.headerTitle}\n${built.headerTag}\n${built.lines.map((l) => l.text).join('\n')}`;
+    assert.ok(joined.includes(getBlackHoleKind(bh)), `Header must show ${getBlackHoleKind(bh)}`);
+    assert.ok(!joined.includes('Teff'));
+    assert.ok(!joined.includes('Habitable'));
+    assert.ok(!joined.includes('H / He / Z'));
+
+    const mWin = new MoreInfoWindow({ onJumpToTarget: () => {} });
+    mWin.open({ type: 'star', star: bh }, { daysSinceJ2000: 0, nbody: null, view3dInfo: null, eclipseStatus: null });
+    const exp = mWin.buildExportText(0);
+    assert.ok(exp.includes('Hawking'));
+    assert.ok(exp.includes('Bekenstein'));
+    assert.ok(exp.includes('100.0 Rs'));
+    assert.ok(!exp.includes('HABITABILITY'));
+    assert.ok(!exp.includes('H / He / Z'));
+  }
+});
+
+test('Schwarzschild Geodesic Ray-Tracer: exact horizon shadow (~2.6 Rs), face-on 2D disc, 3D lensed arches & photon ring, Doppler D^3, Einstein arcs, jets, and palette hygiene', () => {
+  const pole = { x: 0, y: -Math.sin((75 * Math.PI) / 180), z: Math.cos((75 * Math.PI) / 180) };
+  const du = { x: 1, y: 0, z: 0 };
+  const dv = { x: 0, y: Math.cos((75 * Math.PI) / 180), z: Math.sin((75 * Math.PI) / 180) };
+  const dir = { x: 0, y: 0, z: -1 };
+
+  // Critical impact parameter for Schwarzschild is b_crit = 3*sqrt(3)/2 * Rs ≈ 2.598 Rs
+  assert.equal(integrateSchwarzschildRay({ x: 0.5, y: 0, z: 60 }, dir, pole, du, dv, 3, 16).captured, true);
+  assert.equal(integrateSchwarzschildRay({ x: 2.45, y: 0, z: 60 }, dir, pole, du, dv, 3, 16).captured, true);
+  assert.equal(integrateSchwarzschildRay({ x: 2.75, y: 0, z: 60 }, dir, pole, du, dv, 3, 16).captured, false);
+
+  // Near-critical ray bends around BH and collects secondary lensed disc crossing (hitCount >= 2)
+  const nearCrit = integrateSchwarzschildRay({ x: 0, y: 2.599, z: 60 }, dir, pole, du, dv, 3, 16);
+  assert.equal(nearCrit.captured, false);
+  assert.ok(nearCrit.hitCount >= 2, `Near-critical ray should cross disc >= 2 times, got ${nearCrit.hitCount}`);
+
+  // Direct renderer test: 2D face-on Sgr A* shows black shadow surrounded by 4-color accretion ring
+  const buf = new AsciiCellBuffer();
+  buf.resize(100, 46);
+  const cache = new BlackHoleRenderCache();
+  buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
+  renderBlackHole(buf, cache, {
+    bhId: 'star_sgra',
+    cols: 92,
+    rows: 44,
+    originCol: 1,
+    originRow: 1,
+    centerCol: 46,
+    centerRow: 22,
+    viewSpanRs: 36,
+    cellAspect: 2.0,
+    is3D: false,
+    perspective: false,
+    focalCells: 133,
+    yawDeg: 0,
+    pitchDeg: 90,
+    basisR: { x: 1, y: 0, z: 0 },
+    basisU: { x: 0, y: -1, z: 0 },
+    basisE: { x: 0, y: 0, z: 1 },
+    inclinationDeg: 75,
+    hasAccretionDisc: true,
+    showJets: false,
+    flatColorMode: false,
+    discPhaseRad: 0,
+    discSteadyBlend: 0,
+    isInteracting: false,
+    timeSinceInteractionSec: 1.0,
+  });
+
+  // Center of BH must be true black empty shadow
+  assert.equal(buf.chars[23 * 100 + 47], ' ');
+  assert.equal(buf.bgs[23 * 100 + 47], VGA.BLACK);
+
+  // Measure shadow width along center row and check palette purity (only 4 disc colors + bg/star colors)
+  let discCells = 0;
+  const allowedDiscColors = new Set<number>(BLACK_HOLE_CONFIG.discPalette);
+  const allowedAnyColors = new Set<number>([
+    ...BLACK_HOLE_CONFIG.discPalette,
+    VGA.BLACK,
+    VGA.DARK_GRAY,
+    VGA.LIGHT_GRAY,
+    VGA.WHITE,
+  ]);
+  for (let r = 1; r <= 44; r++) {
+    for (let c = 1; c <= 92; c++) {
+      const idx = r * 100 + c;
+      const ch = buf.chars[idx]!;
+      const fg = buf.fgs[idx]!;
+      assert.ok(allowedAnyColors.has(fg), `Unexpected VGA color ${fg} on BH canvas`);
+      if (ch !== ' ' && allowedDiscColors.has(fg)) discCells++;
+    }
+  }
+  assert.ok(discCells > 200, `Expected substantial face-on disc area, got ${discCells}`);
+
+  // 3D inclined view (pitch=90 looks at 75 deg tilted BH): Doppler beaming makes approaching side brighter than receding side
+  buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
+  renderBlackHole(buf, cache, {
+    bhId: 'star_sgra',
+    cols: 92,
+    rows: 44,
+    originCol: 1,
+    originRow: 1,
+    centerCol: 46,
+    centerRow: 22,
+    viewSpanRs: 36,
+    cellAspect: 2.0,
+    is3D: true,
+    perspective: true,
+    focalCells: 133,
+    yawDeg: 0,
+    pitchDeg: 90,
+    basisR: { x: 1, y: 0, z: 0 },
+    basisU: { x: 0, y: -1, z: 0 },
+    basisE: { x: 0, y: 0, z: 1 },
+    inclinationDeg: 75,
+    hasAccretionDisc: true,
+    showJets: true,
+    flatColorMode: false,
+    discPhaseRad: 0,
+    discSteadyBlend: 0,
+    isInteracting: false,
+    timeSinceInteractionSec: 1.0,
+  });
+
+  const glyphScore = (ch: string) => Math.max(0, DENSITY_RAMP.indexOf(ch));
+  let leftBrightness = 0;
+  let rightBrightness = 0;
+  let upperArchNonEmpty = 0;
+  let lowerArchNonEmpty = 0;
+  let jetCells = 0;
+  let photonRingCells = 0;
+  for (let r = 1; r <= 44; r++) {
+    for (let c = 1; c <= 92; c++) {
+      const idx = r * 100 + c;
+      const ch = buf.chars[idx]!;
+      const fg = buf.fgs[idx]!;
+      if (ch === '@' && fg === VGA.WHITE) photonRingCells++;
+      if (fg === BLACK_HOLE_CONFIG.jetColor && (ch === '.' || ch === ':' || ch === '·')) {
+        jetCells++;
+      }
+      if (allowedDiscColors.has(fg)) {
+        if (c < 47) leftBrightness += glyphScore(ch);
+        else if (c > 47) rightBrightness += glyphScore(ch);
+        if (Math.abs(c - 47) <= 6 && r < 23 && ch !== ' ') upperArchNonEmpty++;
+        if (Math.abs(c - 47) <= 6 && r > 23 && ch !== ' ') lowerArchNonEmpty++;
+      }
+    }
+  }
+  assert.notEqual(leftBrightness, rightBrightness, 'Doppler D^3 beaming must create left/right brightness asymmetry');
+  assert.ok(Math.max(leftBrightness, rightBrightness) > Math.min(leftBrightness, rightBrightness) * 1.25);
+  assert.ok(upperArchNonEmpty > 0 && lowerArchNonEmpty > 0, '3D lensed back disc must bend over & under the shadow');
+  assert.ok(photonRingCells >= 4, `Expected thin white '@' photon ring around shadow edge, got ${photonRingCells}`);
+  assert.ok(jetCells > 6, `[K] jets must draw dim cyan dotted cones, got ${jetCells} cells`);
+
+  // Dormant BH (no accretion disc) renders zero orange/yellow/red disc cells, only black shadow + lensed background star arcs
+  buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
+  renderBlackHole(buf, cache, {
+    bhId: 'imbh_dormant',
+    cols: 92,
+    rows: 44,
+    originCol: 1,
+    originRow: 1,
+    centerCol: 46,
+    centerRow: 22,
+    viewSpanRs: 26,
+    cellAspect: 2.0,
+    is3D: true,
+    perspective: false,
+    focalCells: 133,
+    yawDeg: 0,
+    pitchDeg: 90,
+    basisR: { x: 1, y: 0, z: 0 },
+    basisU: { x: 0, y: -1, z: 0 },
+    basisE: { x: 0, y: 0, z: 1 },
+    inclinationDeg: 75,
+    hasAccretionDisc: false,
+    showJets: false,
+    flatColorMode: false,
+    discPhaseRad: 0,
+    discSteadyBlend: 0,
+    isInteracting: false,
+    timeSinceInteractionSec: 1.0,
+  });
+  let dormantDiscWarmColors = 0;
+  let lensedArcCells = 0;
+  for (let r = 1; r <= 44; r++) {
+    for (let c = 1; c <= 92; c++) {
+      const idx = r * 100 + c;
+      const ch = buf.chars[idx]!;
+      const fg = buf.fgs[idx]!;
+      if (fg === VGA.YELLOW || fg === VGA.BROWN || fg === VGA.RED) dormantDiscWarmColors++;
+      if (ch === ':' || ch === '\'') lensedArcCells++;
+    }
+  }
+  assert.equal(dormantDiscWarmColors, 0, 'Dormant BH must have zero accretion disc colors');
+  assert.ok(lensedArcCells >= 2, `Dormant BH must produce lensed background star arcs/ring, got ${lensedArcCells}`);
+  cache.dispose();
+});
+
+test('AsciiGalaxyGame Black Hole Integration: S2 orbit, M87* zoom & [K] jets, sub-cell markers, 10Hz anim cap, and 60/30+ fps', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = false;
+  game.daysSinceJ2000 = 0;
+
+  // (1) Search M87*, select, zoom from ~1000 Rs down to ~3 Rs floor, verify jets default ON and [K] toggles
+  const m87 = game.catalog.byId.get('star_m87')!;
+  game.flyToTarget({ type: 'star', star: m87 }, true);
+  assert.equal(game.selected?.type, 'star');
+  assert.equal(game.isBhJetsEnabledFor(m87), true, 'M87* relativistic jets must default ON');
+  game.update(makeInput(['KeyK']), 0.016);
+  assert.equal(game.isBhJetsEnabledFor(m87), false, '[K] must toggle BH jets OFF');
+  game.update(makeInput(['KeyK']), 0.016);
+  assert.equal(game.isBhJetsEnabledFor(m87), true, '[K] must toggle BH jets back ON');
+
+  // Extreme zoom in stops safely near minZoomViewportRs (~3 Rs across viewport)
+  for (let i = 0; i < 60; i++) {
+    game.update(makeInput(['Equal']), 0.016);
+    game.metersPerCell = game.targetMetersPerCell;
+  }
+  const m87RsM = (game as unknown as { getSchwarzschildRadiusM(s: typeof m87): number }).getSchwarzschildRadiusM(m87);
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  const viewSpanRs = (game.metersPerCell * rects.innerW) / m87RsM;
+  assert.ok(viewSpanRs >= BLACK_HOLE_CONFIG.minZoomViewportRs - 0.1, `M87* zoom must floor around 3 Rs, got ${viewSpanRs}`);
+
+  // (2) Sgr A* jets default OFF, S2 (S0-2) selectable/flyable and moves along its 16.05-year orbit
+  const sgrA = game.catalog.byId.get('star_sgra')!;
+  const s2 = sgrA.companions!.find((c) => c.id === 'sgr_s2')!;
+  assert.equal(game.isBhJetsEnabledFor(sgrA), false, 'Sgr A* jets default OFF');
+  game.flyToTarget({ type: 'companion', star: sgrA, companion: s2 }, true);
+  assert.equal(game.selected?.type, 'companion');
+  const s2Panel0 = buildSelectedObjectLines(game.selected!, 0, null, 38).lines.map((l) => l.text).join('\n');
+  assert.ok(s2Panel0.includes('Sgr A*'));
+  const s2Info0 = computeOrbitalState(s2.orbit!, sgrA.massKg!, 0);
+  const s2Info4yr = computeOrbitalState(s2.orbit!, sgrA.massKg!, 4 * 365.25 * DAY_SEC);
+  const movedAu = Math.hypot(s2Info4yr.x - s2Info0.x, s2Info4yr.y - s2Info0.y, s2Info4yr.z - s2Info0.z) / AU_M;
+  assert.ok(movedAu > 100, `S2 must move significantly across 4 years (~16.05 yr orbit), moved ${movedAu.toFixed(1)} AU`);
+
+  // Sub-cell BH marker (<3 cells shadow diameter) draws white '@' + flanking 'o', and Legend documents it
+  game.flyToTarget({ type: 'star', star: sgrA }, true);
+  game.view3d = false;
+  const sgrRsM = (game as unknown as { getSchwarzschildRadiusM(s: typeof sgrA): number }).getSchwarzschildRadiusM(sgrA);
+  // Span ~600 Rs => shadow ~5.2 Rs => ~0.8 cells (< 3 cells)
+  game.metersPerCell = (sgrRsM * 600) / rects.innerW;
+  game.targetMetersPerCell = game.metersPerCell;
+  game.render(grid);
+  const subCellChars = game.cellBuffer.chars.join('');
+  assert.ok(subCellChars.includes('o@o'), 'Sub-cell black hole marker must draw o@o when shadow < 3 cells');
+
+  game.update(makeInput(['Slash']), 0.016); // [?] Legend
+  game.render(grid);
+  const legendText = game.cellBuffer.chars.join('');
+  assert.ok(legendText.includes('[K]') && legendText.includes('BH'), 'Legend must document BH marker and [K] Jets');
+  game.update(makeInput(['Escape']), 0.016);
+
+  // (3) Frame rate & 10 Hz animation cadence check for up-close 3D Sgr A*
+  game.flyToTarget({ type: 'star', star: sgrA }, true);
+  game.view3d = true;
+  game.camYawDeg = 18;
+  game.camPitchDeg = 76;
+  game.metersPerCell = (sgrRsM * 38) / rects.innerW;
+  game.targetMetersPerCell = game.metersPerCell;
+  game.update(makeInput(), 0.25); // advance > 0.1s (10Hz tick)
+  const phase1 = (game as unknown as { discPhaseRad: number }).discPhaseRad;
+  assert.ok(phase1 > 0, 'Accretion disc phase should advance under ~10 Hz simulation cadence');
+
+  // Extreme time warp activates smooth steady radial profile blend (cap anti-strobing)
+  game.speedIndex = TIME_SPEED_STEPS_LEN_MAX();
+  game.update(makeInput(), 0.2);
+  const steadyBlend = (game as unknown as { discSteadyBlend: number }).discSteadyBlend;
+  assert.ok(steadyBlend > 0.2, `High time-warp must fade disc turbulence toward steady radial profile (got ${steadyBlend})`);
+  game.speedIndex = 0;
+  game.paused = true;
+  (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 0;
+
+  // Idle FPS (>= 60 fps => < 16.67 ms)
+  for (let i = 0; i < 4; i++) game.render(grid);
+  const tIdle = performance.now();
+  for (let i = 0; i < 20; i++) game.render(grid);
+  const idleMs = (performance.now() - tIdle) / 20;
+  assert.ok(idleMs < 16.67, `Expected >= 60 fps idle BH render (<16.67ms), got ${idleMs.toFixed(2)}ms`);
+
+  // Rotating half-res FPS (>= 30 fps => < 33.33 ms)
+  const tDrag = performance.now();
+  for (let i = 0; i < 10; i++) {
+    game.camYawDeg = (game.camYawDeg + 7) % 360;
+    (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 0.14;
+    game.render(grid);
+  }
+  const dragMs = (performance.now() - tDrag) / 10;
+  assert.ok(dragMs < 33.33, `Expected >= 30 fps rotating BH render (<33.33ms), got ${dragMs.toFixed(2)}ms`);
+
+  game.exit();
+});
+
+function TIME_SPEED_STEPS_LEN_MAX(): number {
+  return 11;
+}
+
+
 
 

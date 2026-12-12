@@ -1,8 +1,10 @@
 import { GALAXY_CONFIG, VGA, type VgaColor } from './config';
 import {
   AU_M,
+  C_LIGHT,
   EARTH_MASS_KG,
   EARTH_RADIUS_M,
+  G_CONST,
   J2000_JD,
   JUPITER_MASS_KG,
   JUPITER_RADIUS_M,
@@ -846,6 +848,7 @@ export function generateProceduralCellStars(
     const hPct = Math.max(0.65, 0.74 - zPct * 0.5);
     const hePct = Math.max(0.2, 1 - hPct - zPct);
 
+    const isProcBh = props.spectralLetter === 'BH';
     out.push({
       id: `proc_${tierLy}_${cx}_${cy}_${cz}_${i}`,
       name: desig,
@@ -866,20 +869,26 @@ export function generateProceduralCellStars(
       massKg: props.massSolar * SOLAR_MASS_KG,
       radiusM: props.radSolar * SOLAR_RADIUS_M,
       luminosityW: props.lumSolar * SOLAR_LUM_W,
-      teffK: props.teffK,
+      teffK: isProcBh ? null : props.teffK,
       absMag,
       appMag,
       ageGyr: props.ageGyr,
       metallicityFeH: props.feH,
-      rotationPeriodDays: rng.range(1.5, 45),
-      composition: {
-        h: Number((hPct * 100).toFixed(2)),
-        he: Number((hePct * 100).toFixed(2)),
-        metals: Number((zPct * 100).toFixed(3)),
-      },
+      rotationPeriodDays: isProcBh ? null : rng.range(1.5, 45),
+      composition: isProcBh
+        ? null
+        : {
+            h: Number((hPct * 100).toFixed(2)),
+            he: Number((hePct * 100).toFixed(2)),
+            metals: Number((zPct * 100).toFixed(3)),
+          },
       stage: props.stage,
       multiplicity,
       companions: companions.length > 0 ? companions : undefined,
+      isBlackHole: isProcBh || undefined,
+      bhKind: isProcBh ? 'stellar BH' : undefined,
+      jetsDefaultOn: false,
+      hasAccretionDisc: isProcBh ? companions.length > 0 : undefined,
     });
   }
 
@@ -1141,3 +1150,67 @@ export function generateProceduralPlanets(star: StarRecord, seed: number): Plane
 
   return planets;
 }
+
+const imbhCache = new Map<number, StarRecord[]>();
+
+/**
+ * Generates [PROC] intermediate-mass black holes (IMBHs, ~1e3..4e4 M_sun)
+ * residing inside the dense cores of Milky Way globular clusters.
+ */
+export function getGlobularClusterIMBHs(seed: number): StarRecord[] {
+  const cached = imbhCache.get(seed);
+  if (cached) return cached;
+
+  const clusters = getGlobularClusters(seed);
+  const out: StarRecord[] = [];
+  for (let i = 0; i < clusters.length; i++) {
+    const gc = clusters[i]!;
+    const rng = new Xoshiro128ss(seed + 7711, i + 17, Math.round(gc.xLy), Math.round(gc.yLy));
+    const massSol = Math.round(1200 * Math.pow(35, rng.next()));
+    const massKg = massSol * SOLAR_MASS_KG;
+    const rsM = (2 * G_CONST * massKg) / (C_LIGHT * C_LIGHT);
+    out.push({
+      id: `imbh_${gc.id}`,
+      name: `${gc.name} Core IMBH`,
+      designations: [`${gc.name} IMBH`, `PROC-IMBH-${i + 1}`],
+      provenance: 'PROC',
+      approx: true,
+      xLy: gc.xLy,
+      yLy: gc.yLy,
+      zLy: gc.zLy,
+      vxKms: 0,
+      vyKms: 0,
+      vzKms: 0,
+      pmRaMasYr: null,
+      pmDecMasYr: null,
+      rvKms: null,
+      spectralType: 'IMBH',
+      spectralLetter: 'BH',
+      luminosityClass: 'Intermediate-Mass Black Hole',
+      massKg,
+      radiusM: rsM,
+      luminosityW: 1e24,
+      teffK: null,
+      absMag: null,
+      appMag: null,
+      ageGyr: gc.ageGyr ?? 12.2,
+      metallicityFeH: null,
+      rotationPeriodDays: null,
+      composition: null,
+      stage: 'Intermediate-Mass Black Hole',
+      multiplicity: 1,
+      planets: [],
+      planetsGenerated: true,
+      isBlackHole: true,
+      bhKind: 'IMBH',
+      jetsDefaultOn: false,
+      hasAccretionDisc: false,
+      discInclinationDeg: 75,
+      specialNote: `Procedural ~${massSol.toLocaleString()} M_sun intermediate-mass black hole at the dynamical center of ${gc.name}.`,
+    });
+  }
+
+  imbhCache.set(seed, out);
+  return out;
+}
+

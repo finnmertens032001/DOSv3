@@ -328,7 +328,7 @@ export function evolveGalacticStarPosition(
   star: StarRecord,
   daysSinceJ2000: number
 ): { xLy: number; yLy: number; zLy: number; vxKms: number; vyKms: number; vzKms: number } {
-  if (star.isSgrAStar || Math.abs(daysSinceJ2000) < 1e-6) {
+  if (star.isSgrAStar || star.isExtragalactic || Math.abs(daysSinceJ2000) < 1e-6) {
     return {
       xLy: star.xLy,
       yLy: star.yLy,

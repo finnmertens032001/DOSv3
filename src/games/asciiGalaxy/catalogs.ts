@@ -125,6 +125,9 @@ function buildStarFromSeed(s: CompactStarSeed): StarRecord {
     else if (spLetter === 'RG') teff = 4100;
   }
 
+  const isBh = spLetter === 'BH';
+  const massKg = s.massSol != null ? s.massSol * SOLAR_MASS_KG : null;
+  const rsM = isBh && massKg != null ? (2 * G_CONST * massKg) / (C_LIGHT * C_LIGHT) : null;
   return {
     id: s.id,
     name: s.name,
@@ -140,7 +143,7 @@ function buildStarFromSeed(s: CompactStarSeed): StarRecord {
     pmRaMasYr: s.pmRa ?? null,
     pmDecMasYr: s.pmDec ?? null,
     rvKms: s.rv ?? null,
-    spectralType: s.sp,
+    spectralType: isBh ? 'stellar BH' : s.sp,
     spectralLetter: spLetter,
     luminosityClass: s.sp.includes('III')
       ? 'III (Giant)'
@@ -148,17 +151,17 @@ function buildStarFromSeed(s: CompactStarSeed): StarRecord {
         ? 'I (Supergiant)'
         : spLetter === 'D'
           ? 'VII (White Dwarf)'
-          : spLetter === 'PSR' || spLetter === 'BH'
-            ? 'Remnant'
+          : spLetter === 'PSR' || isBh
+            ? 'Compact Remnant'
             : 'V (Main Sequence)',
-    massKg: s.massSol != null ? s.massSol * SOLAR_MASS_KG : null,
-    radiusM: s.radSol != null ? s.radSol * SOLAR_RADIUS_M : null,
+    massKg,
+    radiusM: isBh && rsM != null ? rsM : s.radSol != null ? s.radSol * SOLAR_RADIUS_M : null,
     luminosityW: lumSol != null ? lumSol * SOLAR_LUM_W : null,
-    teffK: teff,
-    absMag: s.absMag,
+    teffK: isBh ? null : teff,
+    absMag: isBh ? null : s.absMag,
     appMag: s.appMag,
     ageGyr: s.ageGyr ?? null,
-    metallicityFeH: s.feH ?? null,
+    metallicityFeH: isBh ? null : (s.feH ?? null),
     rotationPeriodDays: null,
     composition: null,
     stage:
@@ -166,8 +169,8 @@ function buildStarFromSeed(s: CompactStarSeed): StarRecord {
         ? 'White Dwarf'
         : spLetter === 'PSR'
           ? 'Neutron Star / Pulsar'
-          : spLetter === 'BH'
-            ? 'Black Hole'
+          : isBh
+            ? 'Stellar Black Hole'
             : spLetter === 'RG'
               ? 'Giant / Supergiant'
               : spLetter === 'L' || spLetter === 'T'
@@ -175,6 +178,11 @@ function buildStarFromSeed(s: CompactStarSeed): StarRecord {
                 : 'Main Sequence',
     multiplicity: s.mult ?? 1,
     specialNote: s.note,
+    isBlackHole: isBh || undefined,
+    bhKind: isBh ? 'stellar BH' : undefined,
+    jetsDefaultOn: false,
+    hasAccretionDisc: isBh ? (s.mult ?? 1) > 1 : undefined,
+    discInclinationDeg: isBh ? 75 : undefined,
   };
 }
 
@@ -222,6 +230,11 @@ function buildPlanetFromSeed(p: CompactPlanetSeed, idx: number): PlanetRecord {
 
 const SGR_A_MASS_SOL = 4.297e6;
 const SGR_A_SCHWARZSCHILD_M = (2 * G_CONST * SGR_A_MASS_SOL * SOLAR_MASS_KG) / (C_LIGHT * C_LIGHT);
+const DEG_TO_RAD = Math.PI / 180;
+
+const M87_MASS_SOL = 6.5e9;
+const M87_SCHWARZSCHILD_M = (2 * G_CONST * M87_MASS_SOL * SOLAR_MASS_KG) / (C_LIGHT * C_LIGHT);
+const M87_POS = raDecDistToGalacticLy(187.70593, 12.39112, 55_000_000);
 
 export const SGR_A_STAR: StarRecord = {
   id: 'star_sgra',
@@ -255,7 +268,191 @@ export const SGR_A_STAR: StarRecord = {
   planets: [],
   planetsGenerated: true,
   isSgrAStar: true,
-  specialNote: `Milky Way central SMBH (~4.297M M_sun); Schwarzschild radius ~${(SGR_A_SCHWARZSCHILD_M / 1e9).toFixed(2)}M km.`,
+  isBlackHole: true,
+  bhKind: 'SMBH',
+  jetsDefaultOn: false,
+  hasAccretionDisc: true,
+  discInclinationDeg: 75,
+  specialNote: `Milky Way central SMBH (~4.30e6 M_sun); Schwarzschild radius ~${(SGR_A_SCHWARZSCHILD_M / 1e3).toExponential(2)} km (~0.085 AU).`,
+  companions: [
+    {
+      id: 'sgr_s2',
+      name: 'S2 (S0-2)',
+      spectralType: 'B0-2V',
+      spectralLetter: 'B',
+      massKg: 14.0 * SOLAR_MASS_KG,
+      radiusM: 6.5 * SOLAR_RADIUS_M,
+      luminosityW: 15_000 * SOLAR_LUM_W,
+      teffK: 28_500,
+      orbit: {
+        aM: 1034.5 * AU_M, // P = 16.05 yr around 4.297e6 M_sun; pericentre ~119.4 AU (~120 AU)
+        e: 0.88466,
+        iRad: 134.57 * DEG_TO_RAD,
+        omegaNodeRad: 228.17 * DEG_TO_RAD,
+        argPeriRad: 66.26 * DEG_TO_RAD,
+        m0Rad: 0,
+        epochJd: 2458257.5, // 2018-05-19 pericentre passage
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      specialNote: 'Bright B-type S-star orbiting Sgr A* every 16.05 yr; ~120 AU pericentre at ~7,650 km/s (GRAVITY/Keck).',
+    },
+    {
+      id: 'sgr_s1',
+      name: 'S1 (S0-1)',
+      spectralType: 'B0-2V',
+      spectralLetter: 'B',
+      massKg: 15.0 * SOLAR_MASS_KG,
+      radiusM: 7.0 * SOLAR_RADIUS_M,
+      luminosityW: 18_000 * SOLAR_LUM_W,
+      teffK: 29_000,
+      orbit: {
+        aM: 3300 * AU_M,
+        e: 0.556,
+        iRad: 119.1 * DEG_TO_RAD,
+        omegaNodeRad: 342.0 * DEG_TO_RAD,
+        argPeriRad: 122.3 * DEG_TO_RAD,
+        m0Rad: 1.4,
+        epochJd: J2000_JD,
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      approx: true,
+      specialNote: 'Bright early B-star in S-cluster orbiting Sgr A* (~94 yr period, approx orbital elements).',
+    },
+    {
+      id: 'sgr_s14',
+      name: 'S14 (S0-16)',
+      spectralType: 'B4-6V',
+      spectralLetter: 'B',
+      massKg: 8.0 * SOLAR_MASS_KG,
+      radiusM: 4.0 * SOLAR_RADIUS_M,
+      luminosityW: 2_500 * SOLAR_LUM_W,
+      teffK: 16_000,
+      orbit: {
+        aM: 2280 * AU_M,
+        e: 0.976,
+        iRad: 100.6 * DEG_TO_RAD,
+        omegaNodeRad: 226.4 * DEG_TO_RAD,
+        argPeriRad: 334.6 * DEG_TO_RAD,
+        m0Rad: 2.9,
+        epochJd: J2000_JD,
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      approx: true,
+      specialNote: 'Extreme-eccentricity (e~0.976) S-star plunging within ~55 AU of Sgr A* (approx elements).',
+    },
+    {
+      id: 'sgr_s38',
+      name: 'S38',
+      spectralType: 'B6V',
+      spectralLetter: 'B',
+      massKg: 6.5 * SOLAR_MASS_KG,
+      radiusM: 3.4 * SOLAR_RADIUS_M,
+      luminosityW: 1_200 * SOLAR_LUM_W,
+      teffK: 14_000,
+      orbit: {
+        aM: 1160 * AU_M,
+        e: 0.820,
+        iRad: 171.1 * DEG_TO_RAD,
+        omegaNodeRad: 101.1 * DEG_TO_RAD,
+        argPeriRad: 18.0 * DEG_TO_RAD,
+        m0Rad: 4.1,
+        epochJd: J2000_JD,
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      approx: true,
+      specialNote: 'Short-period S-star (~19.2 yr orbit) used for Galactic Centre potential tests (approx).',
+    },
+    {
+      id: 'sgr_s55',
+      name: 'S55 (S0-102)',
+      spectralType: 'B8V',
+      spectralLetter: 'B',
+      massKg: 4.5 * SOLAR_MASS_KG,
+      radiusM: 2.8 * SOLAR_RADIUS_M,
+      luminosityW: 600 * SOLAR_LUM_W,
+      teffK: 12_000,
+      orbit: {
+        aM: 880 * AU_M,
+        e: 0.721,
+        iRad: 150.1 * DEG_TO_RAD,
+        omegaNodeRad: 325.5 * DEG_TO_RAD,
+        argPeriRad: 331.5 * DEG_TO_RAD,
+        m0Rad: 0.8,
+        epochJd: J2000_JD,
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      approx: true,
+      specialNote: 'Compact ~12.8 yr period S-star in the central arcsecond around Sgr A* (approx).',
+    },
+    {
+      id: 'sgr_s4711',
+      name: 'S4711',
+      spectralType: 'B8-9V',
+      spectralLetter: 'B',
+      massKg: 2.2 * SOLAR_MASS_KG,
+      radiusM: 2.0 * SOLAR_RADIUS_M,
+      luminosityW: 90 * SOLAR_LUM_W,
+      teffK: 10_500,
+      orbit: {
+        aM: 615 * AU_M,
+        e: 0.768,
+        iRad: 114.7 * DEG_TO_RAD,
+        omegaNodeRad: 20.1 * DEG_TO_RAD,
+        argPeriRad: 131.6 * DEG_TO_RAD,
+        m0Rad: 5.1,
+        epochJd: J2000_JD,
+        provenance: 'REAL',
+      },
+      provenance: 'REAL',
+      approx: true,
+      specialNote: 'Sub-8-year S-star (P ~ 7.6 yr) deep inside Sgr A* nuclear potential (approx).',
+    },
+  ],
+};
+
+export const M87_STAR: StarRecord = {
+  id: 'star_m87',
+  name: 'M87* (Powehi)',
+  designations: ['M87*', 'Virgo A*', 'Powehi', 'NGC 4486 Core'],
+  provenance: 'REAL',
+  xLy: M87_POS.xLy,
+  yLy: M87_POS.yLy,
+  zLy: M87_POS.zLy,
+  vxKms: 0,
+  vyKms: 0,
+  vzKms: 0,
+  pmRaMasYr: null,
+  pmDecMasYr: null,
+  rvKms: 1284,
+  spectralType: 'SMBH',
+  spectralLetter: 'BH',
+  luminosityClass: 'Supermassive Black Hole',
+  massKg: M87_MASS_SOL * SOLAR_MASS_KG,
+  radiusM: M87_SCHWARZSCHILD_M,
+  luminosityW: 2.7e35,
+  teffK: null,
+  absMag: null,
+  appMag: null,
+  ageGyr: 13.0,
+  metallicityFeH: null,
+  rotationPeriodDays: null,
+  composition: null,
+  stage: 'Supermassive Black Hole',
+  multiplicity: 1,
+  planets: [],
+  planetsGenerated: true,
+  isBlackHole: true,
+  bhKind: 'SMBH',
+  isExtragalactic: true,
+  jetsDefaultOn: true,
+  hasAccretionDisc: true,
+  discInclinationDeg: 73,
+  specialNote: 'First black hole shadow directly imaged by EHT (~6.5e9 M_sun in M87, ~55 Mly, 5,000 ly relativistic jet).',
 };
 
 // Known stars within ~25 ly + brightest named stars + famous exoplanet hosts
@@ -346,7 +543,7 @@ const REAL_STAR_SEEDS: readonly CompactStarSeed[] = [
   { id: 'star_deneb', name: 'Deneb', desig: ['Alpha Cygni', 'HD 197345', 'HIP 102098'], raDeg: 310.358, decDeg: 45.28, distLy: 2615, sp: 'A2Ia', massSol: 19.0, radSol: 203, lumSol: 196000, teffK: 8525, absMag: -8.38, appMag: 1.25, approx: true },
   { id: 'star_crab_psr', name: 'Crab Pulsar', desig: ['PSR B0531+21', 'PSR J0534+2200'], raDeg: 83.633, decDeg: 22.014, distLy: 6500, sp: 'PSR', massSol: 1.4, radSol: 0.000014, lumSol: 75000, teffK: 1600000, absMag: 2.0, appMag: 16.5, ageGyr: 0.000001, note: '30.2 Hz young neutron star in the Crab Nebula (SN 1054).' },
   { id: 'star_vela_psr', name: 'Vela Pulsar', desig: ['PSR B0833-45', 'PSR J0835-4510'], raDeg: 128.836, decDeg: -45.176, distLy: 936, sp: 'PSR', massSol: 1.4, radSol: 0.000014, lumSol: 0.05, teffK: 650000, absMag: 15.0, appMag: 23.6, note: '11.2 Hz pulsar inside the Vela Supernova Remnant.' },
-  { id: 'star_cygx1', name: 'Cygnus X-1', desig: ['HDE 226868', 'V1357 Cyg'], raDeg: 299.59, decDeg: 35.202, distLy: 7200, sp: 'BH', massSol: 21.2, radSol: 0.00009, lumSol: 350000, teffK: 31000, absMag: -6.5, appMag: 8.95, mult: 2, note: '21.2 M_sun stellar black hole accreting from O9.7Iab supergiant.' },
+  { id: 'star_cygx1', name: 'Cygnus X-1', desig: ['V1357 Cyg', 'Cyg X-1', 'HDE 226868 System'], raDeg: 299.59, decDeg: 35.202, distLy: 7200, sp: 'BH', massSol: 21.2, radSol: null, lumSol: 1e4, teffK: null, absMag: null, appMag: 8.95, mult: 2, note: '21.2 M_sun stellar black hole fed by Roche-lobe overflow from O9.7Iab supergiant HDE 226868 (5.6 d orbit).' },
   { id: 'star_eta_car', name: 'Eta Carinae', desig: ['HD 93308', 'HR 4210'], raDeg: 161.265, decDeg: -59.685, distLy: 7500, sp: 'O3Ia', massSol: 100.0, radSol: 240, lumSol: 5000000, teffK: 37000, absMag: -10.5, appMag: 4.3, mult: 2, approx: true, note: 'Luminous Blue Variable hypergiant in the Carina Nebula.' },
   { id: 'star_vy_cma', name: 'VY Canis Majoris', desig: ['HD 58061'], raDeg: 110.743, decDeg: -25.767, distLy: 3900, sp: 'M3Ia', massSol: 17.0, radSol: 1420, lumSol: 270000, teffK: 3490, absMag: -7.5, appMag: 7.96, approx: true, note: 'One of the largest known red hypergiants.' },
   { id: 'star_pistol', name: 'Pistol Star', desig: ['V4647 Sgr'], raDeg: 266.563, decDeg: -28.834, distLy: 25000, sp: 'O3Ia', massSol: 27.5, radSol: 306, lumSol: 1600000, teffK: 11800, absMag: -10.7, appMag: 28, approx: true, note: 'Luminous blue hypergiant in the Quintuplet Cluster near Galactic Centre.' },
@@ -490,6 +687,7 @@ export class RealStarCatalog {
     const sol = createSolarSystemStar();
     this.stars.push(sol);
     this.stars.push(SGR_A_STAR);
+    this.stars.push(M87_STAR);
 
     const hostPlanets = new Map<string, PlanetRecord[]>();
     REAL_EXOPLANET_SEEDS.forEach((p, idx) => {
@@ -505,6 +703,34 @@ export class RealStarCatalog {
         rec.planets = planets;
         rec.planetsGenerated = true;
       }
+      if (rec.id === 'star_cygx1') {
+        rec.hasAccretionDisc = true;
+        rec.discInclinationDeg = 75;
+        rec.companions = [
+          {
+            id: 'cygx1_hde226868',
+            name: 'HDE 226868',
+            spectralType: 'O9.7Iab',
+            spectralLetter: 'O',
+            massKg: 40.6 * SOLAR_MASS_KG,
+            radiusM: 22.3 * SOLAR_RADIUS_M,
+            luminosityW: 250_000 * SOLAR_LUM_W,
+            teffK: 31_000,
+            orbit: {
+              aM: 0.244 * AU_M,
+              e: 0.019,
+              iRad: 27.5 * DEG_TO_RAD,
+              omegaNodeRad: 1.2,
+              argPeriRad: 2.1,
+              m0Rad: 0.5,
+              epochJd: J2000_JD,
+              provenance: 'REAL',
+            },
+            provenance: 'REAL',
+            specialNote: 'Blue O9.7Iab supergiant donor feeding Cygnus X-1 accretion disc on a 5.60-day orbit.',
+          },
+        ];
+      }
       this.stars.push(rec);
     }
 
@@ -517,6 +743,7 @@ export class RealStarCatalog {
   public rebuildCellIndex(): void {
     this.cellIndex.clear();
     for (const star of this.stars) {
+      if (star.isExtragalactic) continue;
       for (const tier of GALAXY_CONFIG.starCellTiersLy) {
         const cx = Math.floor(star.xLy / tier);
         const cy = Math.floor(star.yLy / tier);

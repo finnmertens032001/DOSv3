@@ -128,3 +128,39 @@ export const VGA_MONO_MAP: readonly number[] = [
 ];
 
 export const DENSITY_RAMP = ' .:-=+*#%@';
+
+export const BLACK_HOLE_CONFIG = {
+  // Accretion disc geometry in units of Schwarzschild radius Rs = 2GM/c^2
+  discInnerRs: 3.0, // ISCO for non-rotating Schwarzschild black hole
+  discOuterRs: 16.0, // Within 12..20 Rs range
+  defaultInclinationDeg: 75.0, // Default tilt angle from BH spin pole (deg)
+
+  // Geodesic RK4 null-orbit integrator (u'' + u = 1.5*u^2, u = Rs/r)
+  rk4StepRad: 0.01, // Fixed integration step (~0.01 rad)
+  maxIntegrationSteps: 800,
+  rayStartRadiusRs: 60.0,
+  rayEscapeRadiusRs: 68.0,
+  maxDiscCrossings: 3,
+
+  // Strict 4-entry VGA palette for accretion disc (hot inner -> cool outer)
+  discPalette: [
+    VGA.WHITE,  // #FFFFFF innermost
+    VGA.YELLOW, // #FFFF55 hot inner-mid
+    VGA.BROWN,  // #AA5500 warm orange/brown
+    VGA.RED,    // #AA0000 cool outer edge
+  ] as readonly VgaColor[],
+
+  // Visual / relativistic jet & animation timing
+  jetMaxRadiusRs: 34.0,
+  jetHalfAngleDeg: 5.5,
+  jetColor: VGA.CYAN,
+  discNoiseUpdateHz: 10,
+  maxAnimOmegaRadPerSec: 1.2,
+  halfResHoldSec: 0.15,
+
+  // Scale & marker thresholds
+  subCellDiameterThresholdCells: 3.0, // Below ~3 cells diameter draw '@' + dim 'o'
+  minZoomViewportRs: 3.0,
+  maxRenderViewportRs: 1000.0,
+} as const;
+

@@ -1,41 +1,55 @@
 import type { AsciiCellBuffer } from './cellRenderer';
-import { GALAXY_CONFIG, TIME_SPEED_STEPS, VGA, type VgaColor } from './config';
+import { BLACK_HOLE_CONFIG, GALAXY_CONFIG, TIME_SPEED_STEPS, VGA, type VgaColor } from './config';
 import {
   AU_M,
+  C_LIGHT,
   DAY_SEC,
   EARTH_MASS_KG,
-  EARTH_RADIUS_M,
   formatDistanceMeters,
   formatSci,
   formatUtcFromJ2000Days,
   G_CONST,
-  JULIAN_YEAR_SEC,
-  JUPITER_MASS_KG,
   LY_M,
   SOL_X_LY,
   SOL_Y_LY,
   SOLAR_LUM_W,
   SOLAR_MASS_KG,
-  SOLAR_RADIUS_M,
   toGalacticLB,
 } from './coordinates';
-import { computeGravityMetrics, computeOrbitalState, orbitalPeriodSeconds } from './physics';
 import {
-  computeBodyViewMetrics,
-  descriptorFromMoon,
-  descriptorFromPlanet,
-  descriptorFromStar,
-  type EclipseStatus,
-} from './planetRenderer';
-import type {
-  LayerMode,
-  NBodySimState,
-  ProvenanceTag,
-  ScaleLevel,
-  SelectionTarget,
-  SpectralLetter,
-  StarRecord,
+  fitTextWithMarker,
+  formatDayLength,
+  formatDistanceLyCandidates,
+  formatDotLeaderLine,
+  formatGravityCandidates,
+  formatLuminosityCandidates,
+  formatPeriodCandidates,
+  formatPlanetMassCandidates,
+  formatPlanetRadiusCandidates,
+  formatStarMassCandidates,
+  formatStarRadiusCandidates,
+  formatTempRangeCandidates,
+  formatTimeDurationCompact,
+  formatTimeDurationSec,
+  provenanceBadge,
+  provenanceShort,
+} from './formatters';
+import { computeGravityMetrics, computeOrbitalState, orbitalPeriodSeconds } from './physics';
+import type { EclipseStatus } from './planetRenderer';
+import {
+  getBlackHoleKind,
+  isBlackHoleAccreting,
+  isBlackHoleRecord,
+  type LayerMode,
+  type NBodySimState,
+  type ProvenanceTag,
+  type ScaleLevel,
+  type SelectionTarget,
+  type SpectralLetter,
+  type StarRecord,
 } from './types';
+
+export { formatTimeDurationSec, provenanceBadge, provenanceShort };
 
 /**
  * ============================================================================
@@ -49,6 +63,7 @@ export interface PanelLine {
   bg?: VgaColor;
   childIndex?: number; // clickable/selectable child index
   provTag?: ProvenanceTag;
+  isMoreInfoButton?: boolean;
 }
 
 export interface NearbyEntry {
@@ -151,23 +166,46 @@ export function spectralColor(letter: SpectralLetter): VgaColor {
   }
 }
 
-export function provenanceBadge(tag: ProvenanceTag, approx?: boolean): string {
-  const base = tag === 'REAL' ? '[REAL]' : tag === 'DERIVED' ? '[DERIVED]' : '[PROC]';
-  return approx ? `${base} approx` : base;
-}
+function buildViewOrEclipseLine(
+  maxWidth: number,
+  view3dInfo?: View3DPanelInfo | null,
+  eclipseStatus?: EclipseStatus | null
+): { text: string; fg: VgaColor } | null {
+  const eclipseParts: string[] = [];
+  if (eclipseStatus) {
+    if (eclipseStatus.inShadowOf.length > 0) {
+      eclipseParts.push(`ECLIPSE: in shadow of ${eclipseStatus.inShadowOf.join(',')}`);
+    } else if (eclipseStatus.castingShadowOn.length > 0) {
+      eclipseParts.push(`ECLIPSE: shadow on ${eclipseStatus.castingShadowOn.join(',')}`);
+    }
+  }
+  const viewPart = view3dInfo?.enabled
+    ? `3D ${Math.round(view3dInfo.yawDeg)}°/${Math.round(view3dInfo.pitchDeg)}° ${view3dInfo.perspective ? 'P' : 'O'}`
+    : '';
 
-export function provenanceShort(tag: ProvenanceTag): string {
-  return tag === 'REAL' ? '[R]' : tag === 'DERIVED' ? '[D]' : '[P]';
-}
-
-export function formatTimeDurationSec(sec: number): string {
-  if (!Number.isFinite(sec)) return '-';
-  const abs = Math.abs(sec);
-  if (abs < 120) return `${sec.toFixed(1)} s`;
-  if (abs < 7200) return `${(sec / 60).toFixed(1)} min`;
-  if (abs < DAY_SEC * 2.5) return `${(sec / 3600).toFixed(2)} hr`;
-  if (abs < JULIAN_YEAR_SEC * 1.5) return `${(sec / DAY_SEC).toFixed(2)} d`;
-  return `${(sec / JULIAN_YEAR_SEC).toFixed(2)} yr`;
+  if (eclipseParts.length > 0 && viewPart) {
+    const combined = `${eclipseParts[0]} | ${viewPart}`;
+    if (combined.length <= maxWidth) {
+      return { text: combined, fg: eclipseStatus!.inShadowOf.length > 0 ? VGA.BRIGHT_RED : VGA.YELLOW };
+    }
+    return {
+      text: fitTextWithMarker(eclipseParts[0]!, maxWidth),
+      fg: eclipseStatus!.inShadowOf.length > 0 ? VGA.BRIGHT_RED : VGA.YELLOW,
+    };
+  }
+  if (eclipseParts.length > 0) {
+    return {
+      text: fitTextWithMarker(eclipseParts[0]!, maxWidth),
+      fg: eclipseStatus!.inShadowOf.length > 0 ? VGA.BRIGHT_RED : VGA.YELLOW,
+    };
+  }
+  if (viewPart) {
+    return {
+      text: formatDotLeaderLine('View', [viewPart], maxWidth),
+      fg: VGA.BRIGHT_CYAN,
+    };
+  }
+  return null;
 }
 
 export function buildSelectedObjectLines(
@@ -176,257 +214,224 @@ export function buildSelectedObjectLines(
   nbody: NBodySimState | null,
   maxWidth: number,
   view3dInfo?: View3DPanelInfo | null,
-  eclipseStatus?: EclipseStatus | null
-): { headerTitle: string; headerTag: string; lines: PanelLine[] } {
+  eclipseStatus?: EclipseStatus | null,
+  bhJetsActive?: boolean
+): { headerTitle: string; headerTag: string; keyFactCount: number; lines: PanelLine[] } {
+  const w = Math.max(12, maxWidth);
   const lines: PanelLine[] = [];
-  const push = (text: string, fg: VgaColor = VGA.LIGHT_GRAY, childIndex?: number): void => {
-    lines.push({ text: text.slice(0, maxWidth), fg, childIndex });
+  const pushFitted = (text: string, fg: VgaColor = VGA.LIGHT_GRAY, childIndex?: number, bg?: VgaColor): void => {
+    lines.push({ text: fitTextWithMarker(text, w), fg, bg, childIndex });
   };
-  const kv = (k: string, v: string, tag?: ProvenanceTag, fg: VgaColor = VGA.LIGHT_GRAY): void => {
-    const tStr = tag ? ` ${provenanceShort(tag)}` : '';
-    const left = k.padEnd(13, ' ');
-    push(`${left} ${v}${tStr}`, fg);
+  const kvDot = (
+    label: string,
+    candidates: string[],
+    fg: VgaColor = VGA.LIGHT_GRAY,
+    shortLabel?: string
+  ): void => {
+    lines.push({
+      text: formatDotLeaderLine(label, candidates, w, shortLabel),
+      fg,
+    });
   };
-  const appendEclipseLines = (): void => {
-    if (!eclipseStatus) return;
-    if (eclipseStatus.inShadowOf.length > 0) {
-      push(`ECLIPSE: In shadow of ${eclipseStatus.inShadowOf.join(', ')}`, VGA.BRIGHT_RED);
-    }
-    if (eclipseStatus.castingShadowOn.length > 0) {
-      push(`ECLIPSE: Shadow on ${eclipseStatus.castingShadowOn.join(', ')}`, VGA.YELLOW);
-    }
-  };
-  const appendView3DSection = (phaseDeg?: number, phasePct?: number): void => {
-    if (!view3dInfo?.enabled) return;
-    push('--- 3D VIEW [DERIVED] ---', VGA.BRIGHT_CYAN);
-    kv(
-      'VIEW Yaw/Pit',
-      `${Math.round(view3dInfo.yawDeg)}° / ${Math.round(view3dInfo.pitchDeg)}° (${view3dInfo.perspective ? 'PERSP' : 'ORTHO'})`,
-      'DERIVED'
-    );
-    if (phaseDeg !== undefined && phasePct !== undefined) {
-      kv('VIEW Phase', `${phaseDeg.toFixed(1)}° (${phasePct}% lit)`, 'DERIVED');
-    }
-    kv('VIEW CamDist', view3dInfo.camDistanceText, 'DERIVED');
+  const pushMoreInfoButton = (): void => {
+    const lbl = '[I] MORE INFO >>';
+    lines.push({
+      text: fitTextWithMarker(lbl, w),
+      fg: VGA.WHITE,
+      bg: VGA.BLUE,
+      isMoreInfoButton: true,
+    });
   };
 
   if (!target) {
-    push('No object selected.', VGA.DARK_GRAY);
-    push('Left-click an object on map,', VGA.DARK_GRAY);
-    push('or press [/] to search by name.', VGA.DARK_GRAY);
-    push('Press [HOME] to fly to Sol.', VGA.CYAN);
+    pushFitted('No object selected.', VGA.DARK_GRAY);
+    pushFitted('Left-click an object on map,', VGA.DARK_GRAY);
+    pushFitted('or press [/] to search.', VGA.DARK_GRAY);
+    pushFitted('Press [HOME] to fly to Sol.', VGA.CYAN);
     return {
-      headerTitle: 'GALACTIC VIEW',
-      headerTag: '[MILKY WAY]',
+      headerTitle: fitTextWithMarker('GALACTIC VIEW', w),
+      headerTag: fitTextWithMarker('[MILKY WAY]', w),
+      keyFactCount: lines.length,
       lines,
     };
   }
 
+  // REGION (core, arm, nebula, cluster) — 7 key facts + optional 3D view + button
   if (target.type === 'region') {
     const r = target.region;
     const lb = toGalacticLB(r.xLy, r.yLy, r.zLy);
-    push(`Type: ${r.kind.toUpperCase()}`, VGA.BRIGHT_CYAN);
-    kv('Galactic l,b', `${lb.lDeg.toFixed(1)}°, ${lb.bDeg.toFixed(1)}°`, r.provenance);
-    kv('Dist Sol', `${formatSci(lb.distFromSolLy, 'ly')}`, r.provenance);
-    kv('Dist Core', `${formatSci(lb.distFromCoreLy, 'ly')}`, r.provenance);
-    kv('Z height', `${r.zLy >= 0 ? '+' : ''}${r.zLy.toFixed(0)} ly`, r.provenance);
-    kv('Radius', `${formatSci(r.radiusLy, 'ly')}`, r.provenance);
-    kv('Stars est', r.starCountEst ? formatSci(r.starCountEst, '') : '-', r.provenance);
-    kv('Age', r.ageGyr != null ? `${r.ageGyr.toFixed(2)} Gyr` : '-', r.provenance);
-    appendView3DSection();
-    push('--- DESCRIPTION ---', VGA.YELLOW);
-    // Word wrap description
-    const words = r.description.split(' ');
-    let cur = '';
-    for (const w of words) {
-      if ((cur + ' ' + w).trim().length > maxWidth) {
-        push(cur.trim(), VGA.LIGHT_GRAY);
-        cur = w;
-      } else {
-        cur = (cur + ' ' + w).trim();
-      }
-    }
-    if (cur) push(cur, VGA.LIGHT_GRAY);
+    kvDot('Type', [r.kind.toUpperCase()], VGA.BRIGHT_CYAN);
+    kvDot('Dist Sol', formatDistanceLyCandidates(lb.distFromSolLy), VGA.LIGHT_GRAY, 'SolDist');
+    kvDot('Dist Core', formatDistanceLyCandidates(lb.distFromCoreLy), VGA.LIGHT_GRAY, 'CoreDst');
+    kvDot('Gal l / b', [`${lb.lDeg.toFixed(1)}° / ${lb.bDeg.toFixed(1)}°`, `${Math.round(lb.lDeg)}/${Math.round(lb.bDeg)}`]);
+    kvDot('Z height', [`${r.zLy >= 0 ? '+' : ''}${Math.round(r.zLy)} ly`]);
+    kvDot('Radius', formatDistanceLyCandidates(r.radiusLy));
+    kvDot('Stars est', [r.starCountEst != null ? formatSci(r.starCountEst, '', 2) : '-'], VGA.LIGHT_GRAY, 'Stars');
+    kvDot('Age', [r.ageGyr != null ? `${r.ageGyr.toFixed(2)} Gyr` : '-']);
+
+    const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+    if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+    pushMoreInfoButton();
+
     return {
-      headerTitle: r.name,
-      headerTag: provenanceBadge(r.provenance),
+      headerTitle: fitTextWithMarker(`${r.kind.toUpperCase()}: ${r.name}`, w),
+      headerTag: fitTextWithMarker(provenanceBadge(r.provenance), w),
+      keyFactCount: lines.length,
       lines,
     };
   }
 
+  // BLACK HOLE OR STAR
   if (target.type === 'star') {
     const s = target.star;
     const pTag = s.provenance;
     const lb = toGalacticLB(s.xLy, s.yLy, s.zLy);
-    const speedKms = Math.hypot(s.vxKms, s.vyKms, s.vzKms);
-
-    push(`Desig: ${s.designations.slice(0, 3).join(', ')}`, VGA.DARK_GRAY);
-    kv('Class', `${s.spectralType} (${s.stage})`, pTag, spectralColor(s.spectralLetter));
-
-    const massStr =
-      s.massKg != null
-        ? `${(s.massKg / SOLAR_MASS_KG).toFixed(3)} Msun (${formatSci(s.massKg, 'kg', 2)})`
-        : '-';
-    kv('Mass', massStr, pTag);
-
-    const radStr =
-      s.radiusM != null
-        ? s.isSgrAStar
-          ? `${formatSci(s.radiusM / 1000, 'km', 3)} (R_s)`
-          : `${(s.radiusM / SOLAR_RADIUS_M).toFixed(3)} Rsun (${formatSci(s.radiusM / 1000, 'km', 2)})`
-        : '-';
-    kv(s.isSgrAStar ? 'Schwarz. R' : 'Radius', radStr, pTag);
-
-    const lumStr =
-      s.luminosityW != null
-        ? `${formatSci(s.luminosityW / SOLAR_LUM_W, 'Lsun', 3)}`
-        : '-';
-    kv('Luminosity', lumStr, pTag);
-    kv('Teff', s.teffK != null ? `${Math.round(s.teffK)} K` : '-', pTag);
-    kv('Abs / App M', `${s.absMag != null ? s.absMag.toFixed(2) : '-'} / ${s.appMag != null ? s.appMag.toFixed(2) : '-'}`, pTag);
-    kv('Age / [Fe/H]', `${s.ageGyr != null ? s.ageGyr.toFixed(2) + ' Gyr' : '-'} / ${s.metallicityFeH != null ? s.metallicityFeH.toFixed(2) : '-'}`, pTag);
-    kv('Rot period', s.rotationPeriodDays != null ? `${s.rotationPeriodDays.toFixed(2)} d` : '-', pTag);
-
-    const grav =
-      s.massKg && s.radiusM && s.radiusM > 0
-        ? (G_CONST * s.massKg) / (s.radiusM * s.radiusM)
-        : null;
-    kv('Surf grav', grav != null ? formatSci(grav, 'm/s^2', 2) : '-', 'DERIVED');
-
-    if (s.composition) {
-      kv('Comp H/He/Z', `${s.composition.h}/${s.composition.he}/${s.composition.metals}%`, pTag);
-    } else {
-      kv('Comp H/He/Z', '-', pTag);
-    }
-
-    const starVm = computeBodyViewMetrics(
-      descriptorFromStar(s),
-      daysSinceJ2000,
-      { x: 0, y: 0, z: 1 },
-      false,
-      undefined,
-      view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
-    );
-    kv('Surface view', `${starVm.rotationLabel}`, pTag);
-    kv('Surface map', starVm.sourceLabel, pTag);
-    appendView3DSection();
-
-    push('--- POSITION & KINEMATICS ---', VGA.YELLOW);
-    kv('Dist Sol', `${formatSci(lb.distFromSolLy, 'ly', 3)} (${formatSci(lb.distFromSolLy / 3.26156, 'pc', 2)})`, pTag);
-    kv('Dist Core', `${formatSci(lb.distFromCoreLy, 'ly', 3)}`, pTag);
-    kv('Gal l,b,Z', `${lb.lDeg.toFixed(1)}°, ${lb.bDeg.toFixed(1)}°, ${s.zLy.toFixed(0)}ly`, pTag);
-    kv('Gal Vel', `${speedKms.toFixed(1)} km/s (${s.vxKms.toFixed(0)},${s.vyKms.toFixed(0)},${s.vzKms.toFixed(0)})`, pTag);
-    kv('PM / RV', `${s.pmRaMasYr != null ? s.pmRaMasYr.toFixed(0) : '-'}/${s.pmDecMasYr != null ? s.pmDecMasYr.toFixed(0) : '-'} mas  ${s.rvKms != null ? s.rvKms.toFixed(1) + ' km/s' : '-'}`, pTag);
-
-    push('--- SYSTEM & EVOLUTION ---', VGA.YELLOW);
-    const lumSol = s.luminosityW != null ? s.luminosityW / SOLAR_LUM_W : null;
-    if (lumSol != null && !s.isSgrAStar) {
-      const hzIn = 0.95 * Math.sqrt(Math.max(1e-6, lumSol));
-      const hzOut = 1.37 * Math.sqrt(Math.max(1e-6, lumSol));
-      const frost = 2.7 * Math.sqrt(Math.max(1e-6, lumSol));
-      kv('Habitable Z', `${hzIn.toFixed(2)} - ${hzOut.toFixed(2)} AU`, 'DERIVED', VGA.BRIGHT_GREEN);
-      kv('Frost line', `${frost.toFixed(2)} AU`, 'DERIVED', VGA.BRIGHT_CYAN);
-    } else {
-      kv('Habitable Z', '-', 'DERIVED');
-      kv('Frost line', '-', 'DERIVED');
-    }
-
     const planets = s.planets ?? [];
-    kv('Multiplicity', `${s.multiplicity} star${s.multiplicity > 1 ? 's' : ''} | ${planets.length} bodies`, pTag);
+    const comps = s.companions ?? [];
 
-    if (s.massKg && s.stage === 'Main Sequence') {
-      const mSol = s.massKg / SOLAR_MASS_KG;
-      const lifeGyr = 10 * Math.pow(mSol, -2.5);
-      const remGyr = s.ageGyr != null ? Math.max(0, lifeGyr - s.ageGyr) : null;
-      kv('MS life/rem', `${formatSci(lifeGyr, 'Gyr', 2)} / ${remGyr != null ? formatSci(remGyr, 'Gyr', 2) : '-'}`, 'DERIVED');
+    if (isBlackHoleRecord(s)) {
+      const bhKind = getBlackHoleKind(s);
+      const rsM = s.radiusM ?? (s.massKg != null ? (2 * G_CONST * s.massKg) / (C_LIGHT * C_LIGHT) : 2953);
+      const shadowDiaM = 2 * Math.sqrt(27) * rsM;
+      const accreting = isBlackHoleAccreting(s);
+      const inclDeg = s.discInclinationDeg ?? BLACK_HOLE_CONFIG.defaultInclinationDeg;
+
+      kvDot('Type', [`BLACK HOLE (${bhKind})`, bhKind], VGA.BRIGHT_MAGENTA);
+      kvDot('Mass', formatStarMassCandidates(s.massKg));
+      kvDot('Schwarz R', formatStarRadiusCandidates(rsM, true), VGA.LIGHT_GRAY, 'R_s');
+      kvDot('Shadow D', [`5.2 Rs (${formatStarRadiusCandidates(shadowDiaM, true)[0]})`, '~5.2 Rs'], VGA.LIGHT_GRAY, 'Shadow');
+      kvDot('Phot/ISCO', ['1.5 / 3.0 Rs', '1.5/3 Rs'], VGA.LIGHT_GRAY, 'Ph/ISCO');
+      kvDot('Dist Sol', formatDistanceLyCandidates(lb.distFromSolLy), VGA.LIGHT_GRAY, 'SolDist');
+      kvDot('Disc', accreting ? [`Active (${Math.round(inclDeg)}° inc)`, 'Active'] : ['Dormant (unfed)', 'Dormant'], accreting ? VGA.YELLOW : VGA.DARK_GRAY);
+      kvDot('Model', ['Schwarzschild (a=0)', 'Schwarz.'], VGA.BRIGHT_CYAN);
+      if (bhJetsActive !== undefined) {
+        kvDot('[K] Jets', [bhJetsActive ? 'ON (polar cyan)' : 'OFF', bhJetsActive ? 'ON' : 'OFF'], bhJetsActive ? VGA.BRIGHT_CYAN : VGA.DARK_GRAY, 'Jets [K]');
+      }
+
+      const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+      if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+      pushMoreInfoButton();
+      const keyFactCount = lines.length;
+
+      pushFitted(`── CHILDREN (${comps.length}) ──`, VGA.WHITE);
+      if (comps.length === 0) {
+        pushFitted('  (no resolved companions)', VGA.DARK_GRAY);
+      } else {
+        const bhMass = s.massKg ?? SOLAR_MASS_KG;
+        comps.forEach((c, idx) => {
+          const pSec = orbitalPeriodSeconds(c.orbit.aM, bhMass, c.massKg ?? 0);
+          const pCompact = formatTimeDurationCompact(pSec);
+          const rowLeft = ` ${String(idx + 1).padStart(2, ' ')}. ${c.name}`;
+          lines.push({
+            text: formatDotLeaderLine(rowLeft, [`${c.spectralType} ${pCompact}`, pCompact], w),
+            fg: VGA.LIGHT_GRAY,
+            childIndex: idx,
+          });
+        });
+      }
+
+      const hdrPrefix = bhKind === 'SMBH' ? 'SMBH' : bhKind === 'IMBH' ? 'IMBH' : 'STELLAR BH';
+      const bhTag =
+        pTag === 'REAL'
+          ? (s.approx ? '[REAL]/[DERIVED] (~)' : '[REAL] / [DERIVED]')
+          : `${provenanceBadge(pTag, s.approx)} / [DERIVED]`;
+
+      return {
+        headerTitle: fitTextWithMarker(`${hdrPrefix}: ${s.name}`, w),
+        headerTag: fitTextWithMarker(bhTag, w),
+        keyFactCount,
+        lines,
+      };
     }
+
+    // STAR: spectral class, mass, radius, luminosity, temperature, age, distance from Sol, planet count, multiplicity (9 lines)
+    kvDot('Class', [`${s.spectralType} (${s.stage})`, s.spectralType], spectralColor(s.spectralLetter));
+    kvDot('Mass', formatStarMassCandidates(s.massKg));
+    kvDot('Radius', formatStarRadiusCandidates(s.radiusM, false));
+    kvDot('Luminosity', formatLuminosityCandidates(s.luminosityW), VGA.LIGHT_GRAY, 'Lum');
+    kvDot('Temp Teff', [s.teffK != null ? `${Math.round(s.teffK)} K` : '-'], VGA.LIGHT_GRAY, 'Teff');
+    kvDot('Age', [s.ageGyr != null ? `${s.ageGyr.toFixed(2)} Gyr` : '-']);
+    kvDot('Dist Sol', formatDistanceLyCandidates(lb.distFromSolLy), VGA.LIGHT_GRAY, 'SolDist');
+    kvDot('Planets', [`${planets.length}`, String(planets.length)]);
+    kvDot('Multipl.', [`${s.multiplicity} star${s.multiplicity > 1 ? 's' : ''}`, `${s.multiplicity}x`], VGA.LIGHT_GRAY, 'Mult');
 
     if (nbody && nbody.active && nbody.starId === s.id) {
-      push('--- N-BODY INTEGRATOR ---', VGA.BRIGHT_MAGENTA);
-      kv('Status', `ACTIVE (${nbody.bodies.length} bodies, ${nbody.stepCount} steps)`, 'DERIVED', VGA.BRIGHT_MAGENTA);
-      kv('Energy drift', `${(nbody.energyDriftRel * 100).toExponential(2)} %`, 'DERIVED', VGA.BRIGHT_CYAN);
+      kvDot('N-Body', [`ON (${nbody.bodies.length})`], VGA.BRIGHT_MAGENTA);
     }
 
-    if (s.specialNote) {
-      push(s.specialNote, VGA.CYAN);
-    }
+    const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+    if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+    pushMoreInfoButton();
+    const keyFactCount = lines.length;
 
-    // CHILDREN LIST
-    push(`--- CHILDREN (${planets.length}) [ENTER] ---`, VGA.WHITE);
+    const childHdr = `── CHILDREN (${planets.length}) ──`;
+    pushFitted(childHdr, VGA.WHITE);
     if (planets.length === 0) {
-      push('  (none)', VGA.DARK_GRAY);
+      pushFitted('  (none)', VGA.DARK_GRAY);
     } else {
       planets.forEach((p, idx) => {
         const aAu = (p.orbit.aM / AU_M).toFixed(p.orbit.aM < 0.5 * AU_M ? 3 : 2);
-        const mE = p.massKg != null ? `${(p.massKg / EARTH_MASS_KG).toFixed(1)}Me` : '?Me';
-        push(
-          ` ${String(idx + 1).padStart(2, ' ')}. ${p.name} (${p.kind}, ${aAu}AU, ${mE})`,
-          VGA.LIGHT_GRAY,
-          idx
-        );
+        const mPart = p.massKg != null ? `${(p.massKg / EARTH_MASS_KG).toFixed(1)}Me` : '-';
+        const rowLeft = ` ${String(idx + 1).padStart(2, ' ')}. ${p.name}`;
+        const rightVals = [`${aAu}AU ${mPart}`, `${aAu}AU`];
+        lines.push({
+          text: formatDotLeaderLine(rowLeft, rightVals, w),
+          fg: VGA.LIGHT_GRAY,
+          childIndex: idx,
+        });
       });
     }
 
     return {
-      headerTitle: `STAR: ${s.name}`,
-      headerTag: provenanceBadge(pTag, s.approx),
+      headerTitle: fitTextWithMarker(`STAR: ${s.name}`, w),
+      headerTag: fitTextWithMarker(provenanceBadge(pTag, s.approx), w),
+      keyFactCount,
       lines,
     };
   }
 
+  // COMPANION STAR (e.g. S2 around Sgr A*, HDE 226868 around Cygnus X-1)
+  if (target.type === 'companion') {
+    const { star, companion: c } = target;
+    const pTag = c.provenance;
+    const hostMass = star.massKg ?? SOLAR_MASS_KG;
+    const sv = computeOrbitalState(c.orbit, hostMass + (c.massKg ?? 0), daysSinceJ2000);
+    const rAu = Math.hypot(sv.x, sv.y, sv.z) / AU_M;
+    const vKms = Math.hypot(sv.vx, sv.vy, sv.vz) / 1000;
+    const pSec = orbitalPeriodSeconds(c.orbit.aM, hostMass, c.massKg ?? 0);
+
+    kvDot('Host', [star.name], VGA.BRIGHT_CYAN);
+    kvDot('Class', [c.spectralType], spectralColor(c.spectralLetter));
+    kvDot('Mass', formatStarMassCandidates(c.massKg));
+    kvDot('Radius', formatStarRadiusCandidates(c.radiusM, false));
+    kvDot('Temp Teff', [c.teffK != null ? `${Math.round(c.teffK)} K` : '-'], VGA.LIGHT_GRAY, 'Teff');
+    kvDot('Orb period', formatPeriodCandidates(pSec), VGA.LIGHT_GRAY, 'Period');
+    kvDot('Semi-maj a', [`${(c.orbit.aM / AU_M).toFixed(1)} AU`], VGA.LIGHT_GRAY, 'a');
+    kvDot('Live r / v', [`${rAu.toFixed(1)}AU ${Math.round(vKms)}km/s`, `${rAu.toFixed(0)}AU`], VGA.BRIGHT_GREEN, 'r / v');
+
+    const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+    if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+    pushMoreInfoButton();
+
+    return {
+      headerTitle: fitTextWithMarker(`STAR (COMP): ${c.name}`, w),
+      headerTag: fitTextWithMarker(provenanceBadge(pTag, c.approx), w),
+      keyFactCount: lines.length,
+      lines,
+    };
+  }
+
+  // PLANET OR ASTEROID/COMET
   if (target.type === 'planet') {
     const { star, planet: p } = target;
     const pTag = p.provenance;
     const starMass = star.massKg ?? SOLAR_MASS_KG;
     const sv = computeOrbitalState(p.orbit, starMass, daysSinceJ2000);
-    const speedKms = Math.hypot(sv.vx, sv.vy, sv.vz) / 1000;
     const distAu = Math.hypot(sv.x, sv.y, sv.z) / AU_M;
-
-    const grav = computeGravityMetrics(
-      p.massKg,
-      p.radiusM,
-      starMass,
-      star.radiusM,
-      p.orbit.aM,
-      p.orbit.e
-    );
-
-    const vol = p.radiusM ? (4 / 3) * Math.PI * Math.pow(p.radiusM, 3) : null;
-    const densityKgM3 = p.massKg && vol ? p.massKg / vol : null;
+    const grav = computeGravityMetrics(p.massKg, p.radiusM, starMass, star.radiusM, p.orbit.aM, p.orbit.e);
     const periodSec = orbitalPeriodSeconds(p.orbit.aM, starMass, p.massKg ?? 0);
-
-    push(`Desig: ${p.designation} | ${p.kind}`, VGA.BRIGHT_CYAN);
-    appendEclipseLines();
-    kv('Mass', p.massKg != null ? `${(p.massKg / EARTH_MASS_KG).toFixed(3)} Me (${(p.massKg / JUPITER_MASS_KG).toFixed(3)} MJ)` : '-', pTag);
-    kv('Radius', p.radiusM != null ? `${(p.radiusM / EARTH_RADIUS_M).toFixed(3)} Re (${(p.radiusM / 1000).toFixed(0)} km)` : '-', pTag);
-    kv('Density', densityKgM3 != null ? `${(densityKgM3 / 1000).toFixed(2)} g/cm^3` : '-', 'DERIVED');
-    kv('Surf grav', grav.surfaceGravityMs2 != null ? `${grav.surfaceGravityMs2.toFixed(2)} m/s^2 (${(grav.surfaceGravityMs2 / 9.80665).toFixed(2)} g)` : '-', 'DERIVED');
-    kv('Escape vel', grav.escapeVelocityMs != null ? `${(grav.escapeVelocityMs / 1000).toFixed(2)} km/s` : '-', 'DERIVED');
-
-    push('--- ORBIT & ROTATION ---', VGA.YELLOW);
-    kv('Semi-major a', `${(p.orbit.aM / AU_M).toFixed(4)} AU`, pTag);
-    kv('Ecc / Incl', `${p.orbit.e.toFixed(4)} / ${((p.orbit.iRad * 180) / Math.PI).toFixed(2)}°`, pTag);
-    kv('Orb period', formatTimeDurationSec(periodSec), 'DERIVED');
-    kv('Live r / v', `${distAu.toFixed(4)} AU / ${speedKms.toFixed(2)} km/s`, 'DERIVED', VGA.BRIGHT_GREEN);
-    kv('Day / Tilt', `${p.rotationPeriodHr != null ? p.rotationPeriodHr.toFixed(2) + ' h' : '-'} / ${p.axialTiltDeg != null ? p.axialTiltDeg.toFixed(1) + '°' : '-'}`, pTag);
-
-    const pVm = computeBodyViewMetrics(
-      descriptorFromPlanet(p, star.luminosityW ?? SOLAR_LUM_W),
-      daysSinceJ2000,
-      { x: -sv.x, y: -sv.y, z: -sv.z },
-      false,
-      undefined,
-      view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
-    );
-    kv('Surface view', `${pVm.rotationLabel}`, pTag);
-    kv('Sub-sol / Ph', `${pVm.subSolarLatDeg.toFixed(0)}°/${pVm.subSolarLonDeg.toFixed(0)}° | ${pVm.phasePct}%`, 'DERIVED', VGA.BRIGHT_CYAN);
-    kv('Surface map', pVm.sourceLabel, pTag);
-    appendView3DSection(pVm.phaseAngleDeg, pVm.phasePct);
-
-    push('--- CLIMATE & STRUCTURE ---', VGA.YELLOW);
     const lumSol = (star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
     const aAu = p.orbit.aM / AU_M;
-    const insolation = lumSol / Math.max(1e-6, aAu * aAu);
     const teqK =
       278.5 *
       Math.pow((1 - p.albedo) / 0.7, 0.25) *
@@ -435,93 +440,84 @@ export function buildSelectedObjectLines(
     const hzIn = 0.95 * Math.sqrt(Math.max(1e-6, lumSol));
     const hzOut = 1.37 * Math.sqrt(Math.max(1e-6, lumSol));
     const inHz = aAu >= hzIn && aAu <= hzOut;
+    const isMinor = p.kind === 'asteroid' || p.kind === 'comet';
 
-    kv('Teq / Surf T', `${Math.round(teqK)} K / ${p.surfaceTempK ? `${p.surfaceTempK[0]}..${p.surfaceTempK[1]} K` : '-'}`, 'DERIVED');
-    kv('Insolation', `${formatSci(insolation, 'Se', 2)} | HZ: ${inHz ? 'YES' : 'NO'}`, 'DERIVED', inHz ? VGA.BRIGHT_GREEN : VGA.LIGHT_GRAY);
-    if (p.atmosphere) {
-      const gases = p.atmosphere.gases.map((g) => `${g.formula} ${g.pct}%`).join(', ');
-      kv('Atm press', `${formatSci(p.atmosphere.pressureAtm ?? 0, 'atm', 2)}`, pTag);
-      push(` Gases: ${gases}`, VGA.LIGHT_GRAY);
+    if (isMinor) {
+      // OTHER (asteroid / comet): 6-8 most relevant fields
+      kvDot('Type', [p.kind.toUpperCase()], VGA.BRIGHT_CYAN);
+      kvDot('Radius', formatPlanetRadiusCandidates(p.radiusM));
+      kvDot('Semi-maj a', [`${aAu.toFixed(3)} AU`, `${aAu.toFixed(1)}AU`], VGA.LIGHT_GRAY, 'a');
+      kvDot('Eccent.', [p.orbit.e.toFixed(4), p.orbit.e.toFixed(2)], VGA.LIGHT_GRAY, 'Ecc');
+      kvDot('Orb period', formatPeriodCandidates(periodSec), VGA.LIGHT_GRAY, 'Period');
+      kvDot('Temp', formatTempRangeCandidates(p.surfaceTempK, teqK));
+      kvDot('Live dist', [`${distAu.toFixed(3)} AU`, `${distAu.toFixed(1)}AU`], VGA.BRIGHT_GREEN, 'Dist r');
+      kvDot('Day len', formatDayLength(p.rotationPeriodHr), VGA.LIGHT_GRAY, 'Day');
     } else {
-      kv('Atmosphere', '-', pTag);
+      // PLANET: type, mass, radius, surface gravity, orbital period, day length, surface/eq temp, moon count, in-HZ flag (9 lines)
+      kvDot('Type', [p.kind], VGA.BRIGHT_CYAN);
+      kvDot('Mass', formatPlanetMassCandidates(p.massKg));
+      kvDot('Radius', formatPlanetRadiusCandidates(p.radiusM));
+      kvDot('Surf grav', formatGravityCandidates(grav.surfaceGravityMs2), VGA.LIGHT_GRAY, 'Gravity');
+      kvDot('Orb period', formatPeriodCandidates(periodSec), VGA.LIGHT_GRAY, 'Period');
+      kvDot('Day length', formatDayLength(p.rotationPeriodHr), VGA.LIGHT_GRAY, 'Day');
+      kvDot('Temp', formatTempRangeCandidates(p.surfaceTempK, teqK));
+      kvDot('Moons', [`${p.totalMoonCount}`, String(p.totalMoonCount)]);
+      kvDot('Habit. Z', [inHz ? 'YES (In HZ)' : 'NO', inHz ? 'YES' : 'NO'], inHz ? VGA.BRIGHT_GREEN : VGA.LIGHT_GRAY, 'In HZ');
     }
-    kv('Composition', p.composition, pTag);
-    kv('Mag field', p.magneticField, pTag);
-    kv('Rings / Moon', `${p.rings ? 'YES' : 'NO'} / ${p.totalMoonCount}`, pTag);
-    if (p.irregularMoonNote) push(` (${p.irregularMoonNote})`, VGA.DARK_GRAY);
-    kv('Hill / Roche', `${grav.hillSphereM ? formatDistanceMeters(grav.hillSphereM) : '-'} / ${grav.rocheLimitM ? formatDistanceMeters(grav.rocheLimitM) : '-'}`, 'DERIVED');
-    if (p.notableFeatures) push(p.notableFeatures, VGA.CYAN);
 
-    push(`--- MOONS (${p.moons.length} modeled / ${p.totalMoonCount} total) ---`, VGA.WHITE);
-    if (p.moons.length === 0) {
-      push('  (no modeled moons)', VGA.DARK_GRAY);
-    } else {
-      p.moons.forEach((m, idx) => {
-        const rKm = Math.round(m.orbit.aM / 1000);
-        push(` ${idx + 1}. ${m.name} (${rKm.toLocaleString()} km)`, VGA.LIGHT_GRAY, idx);
-      });
+    const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+    if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+    pushMoreInfoButton();
+    const keyFactCount = lines.length;
+
+    if (!isMinor || p.moons.length > 0) {
+      pushFitted(`── CHILDREN (${p.moons.length}/${p.totalMoonCount}) ──`, VGA.WHITE);
+      if (p.moons.length === 0) {
+        pushFitted('  (no modeled moons)', VGA.DARK_GRAY);
+      } else {
+        p.moons.forEach((m, idx) => {
+          const rKm = Math.round(m.orbit.aM / 1000);
+          const rowLeft = ` ${String(idx + 1).padStart(2, ' ')}. ${m.name}`;
+          const rightVals = [`${rKm.toLocaleString()}km`, `${rKm}km`];
+          lines.push({
+            text: formatDotLeaderLine(rowLeft, rightVals, w),
+            fg: VGA.LIGHT_GRAY,
+            childIndex: idx,
+          });
+        });
+      }
     }
 
     return {
-      headerTitle: `${p.kind.toUpperCase()}: ${p.name}`,
-      headerTag: provenanceBadge(pTag, p.approx),
+      headerTitle: fitTextWithMarker(`${p.kind.toUpperCase()}: ${p.name}`, w),
+      headerTag: fitTextWithMarker(provenanceBadge(pTag, p.approx), w),
+      keyFactCount,
       lines,
     };
   }
 
-  // Moon
-  const { star, planet, moon: m } = target;
+  // MOON: parent, radius, orbital period, surface gravity, temperature, tidal lock (6 lines)
+  const { planet, moon: m } = target;
   const pTag = m.provenance;
   const pMass = planet.massKg ?? EARTH_MASS_KG;
-  const starMassM = star.massKg ?? SOLAR_MASS_KG;
-  const pSv = computeOrbitalState(planet.orbit, starMassM, daysSinceJ2000);
-  const sv = computeOrbitalState(m.orbit, pMass, daysSinceJ2000);
-  const speedKms = Math.hypot(sv.vx, sv.vy, sv.vz) / 1000;
-  const grav = computeGravityMetrics(
-    m.massKg,
-    m.radiusM,
-    pMass,
-    planet.radiusM,
-    m.orbit.aM,
-    m.orbit.e
-  );
+  const grav = computeGravityMetrics(m.massKg, m.radiusM, pMass, planet.radiusM, m.orbit.aM, m.orbit.e);
   const periodSec = orbitalPeriodSeconds(m.orbit.aM, pMass, m.massKg ?? 0);
 
-  push(`Parent: ${planet.name}`, VGA.BRIGHT_CYAN);
-  appendEclipseLines();
-  kv('Mass', m.massKg != null ? `${formatSci(m.massKg, 'kg', 3)} (${(m.massKg / EARTH_MASS_KG).toExponential(2)} Me)` : '-', pTag);
-  kv('Radius', m.radiusM != null ? `${(m.radiusM / 1000).toFixed(1)} km` : '-', pTag);
-  kv('Surf grav', grav.surfaceGravityMs2 != null ? `${grav.surfaceGravityMs2.toFixed(3)} m/s^2` : '-', 'DERIVED');
-  kv('Escape vel', grav.escapeVelocityMs != null ? `${(grav.escapeVelocityMs / 1000).toFixed(2)} km/s` : '-', 'DERIVED');
-  kv('Orbit a / e', `${Math.round(m.orbit.aM / 1000).toLocaleString()} km / ${m.orbit.e.toFixed(4)}`, pTag);
-  kv('Orb period', formatTimeDurationSec(periodSec), 'DERIVED');
-  kv('Live speed', `${speedKms.toFixed(2)} km/s`, 'DERIVED', VGA.BRIGHT_GREEN);
-  kv('Tidal lock', m.tidalLocked ? 'YES (synchronous)' : 'NO', pTag);
+  kvDot('Parent', [planet.name], VGA.BRIGHT_CYAN);
+  kvDot('Radius', formatPlanetRadiusCandidates(m.radiusM));
+  kvDot('Orb period', formatPeriodCandidates(periodSec), VGA.LIGHT_GRAY, 'Period');
+  kvDot('Surf grav', formatGravityCandidates(grav.surfaceGravityMs2), VGA.LIGHT_GRAY, 'Gravity');
+  kvDot('Temp', formatTempRangeCandidates(m.surfaceTempK, null));
+  kvDot('Tidal lock', [m.tidalLocked ? 'YES (sync)' : 'NO', m.tidalLocked ? 'YES' : 'NO'], VGA.LIGHT_GRAY, 'Locked');
 
-  const mVm = computeBodyViewMetrics(
-    descriptorFromMoon(m, planet, star.luminosityW ?? SOLAR_LUM_W),
-    daysSinceJ2000,
-    { x: -(pSv.x + sv.x), y: -(pSv.y + sv.y), z: -(pSv.z + sv.z) },
-    true,
-    { x: -sv.x, y: -sv.y, z: -sv.z },
-    view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
-  );
-  kv('Surface view', `${mVm.rotationLabel}`, pTag);
-  kv('Sub-sol / Ph', `${mVm.subSolarLatDeg.toFixed(0)}°/${mVm.subSolarLonDeg.toFixed(0)}° | ${mVm.phasePct}%`, 'DERIVED', VGA.BRIGHT_CYAN);
-  kv('Surface map', mVm.sourceLabel, pTag);
-  appendView3DSection(mVm.phaseAngleDeg, mVm.phasePct);
-
-  kv('Temp range', m.surfaceTempK ? `${m.surfaceTempK[0]}..${m.surfaceTempK[1]} K` : '-', pTag);
-  kv('Atmosphere', m.atmosphere ? m.atmosphere.gases.map((g) => `${g.formula} ${g.pct}%`).join(' ') : 'None / trace', pTag);
-  kv('Composition', m.composition, pTag);
-  kv('Mag field', m.magneticField, pTag);
-  kv('Hill sphere', grav.hillSphereM ? formatDistanceMeters(grav.hillSphereM) : '-', 'DERIVED');
-  push('--- NOTABLE FEATURES ---', VGA.YELLOW);
-  push(m.notableFeatures, VGA.CYAN);
+  const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
+  if (viewLine) pushFitted(viewLine.text, viewLine.fg);
+  pushMoreInfoButton();
 
   return {
-    headerTitle: `MOON: ${m.name}`,
-    headerTag: provenanceBadge(pTag, m.approx),
+    headerTitle: fitTextWithMarker(`MOON: ${m.name}`, w),
+    headerTag: fitTextWithMarker(provenanceBadge(pTag, m.approx), w),
+    keyFactCount: lines.length,
     lines,
   };
 }
@@ -721,16 +717,17 @@ export function renderRightDataPanel(
   nearbyCursor: number,
   nearbyHoverIdx: number,
   view3dInfo?: View3DPanelInfo | null,
-  eclipseStatus?: EclipseStatus | null
+  eclipseStatus?: EclipseStatus | null,
+  moreInfoHover = false,
+  bhJetsActive?: boolean
 ): {
   childRowMap: Map<number, number>;
   nearbyRowMap: Map<number, number>;
+  moreInfoRow: number | null;
   maxScroll: number;
 } {
   const { panelX, panelY, panelW, panelH } = rects;
-  const innerW = panelW - 2;
-  const nearbyBlockH = Math.min(17, Math.max(8, Math.floor(panelH * 0.34)));
-  const infoH = Math.max(8, panelH - nearbyBlockH);
+  const innerW = Math.max(10, panelW - 2);
 
   buf.box(panelX, panelY, panelW, panelH, {
     fg: VGA.LIGHT_GRAY,
@@ -740,29 +737,38 @@ export function renderRightDataPanel(
     titleFg: VGA.WHITE,
   });
 
-  const { headerTitle, headerTag, lines } = buildSelectedObjectLines(
+  const { headerTitle, headerTag, keyFactCount, lines } = buildSelectedObjectLines(
     selected,
     daysSinceJ2000,
     nbody,
     innerW,
     view3dInfo,
-    eclipseStatus
+    eclipseStatus,
+    bhJetsActive
   );
 
-  // Selected object header (2 rows inside top of panel)
-  buf.text(panelX + 1, panelY + 1, headerTitle.slice(0, innerW), VGA.WHITE, VGA.BLACK);
+  // Dynamic split: give top box only what it needs (compact key facts + compact scrollable children),
+  // freeing all remaining rows for the NEARBY CATALOG!
+  const desiredChildrenShown = lines.length > keyFactCount ? Math.min(lines.length - keyFactCount, 6) : 0;
+  const desiredScrollRows = Math.max(4, keyFactCount + desiredChildrenShown);
+  const maxAllowedInfoH = Math.max(8, panelH - 10);
+  const infoH = Math.min(maxAllowedInfoH, 4 + desiredScrollRows);
+
+  // Selected object header (2 rows inside top of panel, strictly fitted to innerW)
+  buf.text(panelX + 1, panelY + 1, fitTextWithMarker(headerTitle, innerW), VGA.WHITE, VGA.BLACK, innerW);
   buf.text(
     panelX + 1,
     panelY + 2,
-    headerTag.slice(0, innerW),
+    fitTextWithMarker(headerTag, innerW),
     headerTag.includes('REAL')
       ? VGA.BRIGHT_GREEN
       : headerTag.includes('DERIVED')
         ? VGA.BRIGHT_CYAN
         : VGA.YELLOW,
-    VGA.BLACK
+    VGA.BLACK,
+    innerW
   );
-  buf.text(panelX + 1, panelY + 3, '─'.repeat(innerW), VGA.DARK_GRAY, VGA.BLACK);
+  buf.text(panelX + 1, panelY + 3, '─'.repeat(innerW), VGA.DARK_GRAY, VGA.BLACK, innerW);
 
   const scrollAreaTop = panelY + 4;
   const scrollAreaH = Math.max(1, infoH - 4);
@@ -770,13 +776,30 @@ export function renderRightDataPanel(
   const clampedScroll = Math.max(0, Math.min(maxScroll, panelScroll));
 
   const childRowMap = new Map<number, number>();
+  let moreInfoRow: number | null = null;
   for (let i = 0; i < scrollAreaH; i++) {
     const lineIdx = clampedScroll + i;
     if (lineIdx >= lines.length) break;
     const ln = lines[lineIdx]!;
-    buf.text(panelX + 1, scrollAreaTop + i, ln.text, ln.fg, ln.bg ?? VGA.BLACK, innerW);
+    const rY = scrollAreaTop + i;
+
+    if (ln.isMoreInfoButton) {
+      moreInfoRow = rY;
+      const btnBg: VgaColor = moreInfoHover ? VGA.BRIGHT_CYAN : VGA.BLUE;
+      const btnFg: VgaColor = moreInfoHover ? VGA.BLACK : VGA.WHITE;
+      buf.fill(panelX + 1, rY, innerW, 1, ' ', btnFg, btnBg);
+      const padLeft = Math.max(0, Math.floor((innerW - ln.text.length) / 2));
+      buf.text(panelX + 1 + padLeft, rY, ln.text, btnFg, btnBg, innerW - padLeft);
+      if (!moreInfoHover && ln.text.startsWith('[I]')) {
+        buf.text(panelX + 1 + padLeft, rY, '[I]', VGA.YELLOW, btnBg, Math.max(0, innerW - padLeft));
+      }
+      continue;
+    }
+
+    const rowBg = ln.bg ?? VGA.BLACK;
+    buf.text(panelX + 1, rY, fitTextWithMarker(ln.text, innerW), ln.fg, rowBg, innerW);
     if (ln.childIndex !== undefined) {
-      childRowMap.set(scrollAreaTop + i, ln.childIndex);
+      childRowMap.set(rY, ln.childIndex);
     }
   }
 
@@ -787,7 +810,7 @@ export function renderRightDataPanel(
     buf.put(panelX + panelW - 1, thumbRow, '█', VGA.BRIGHT_CYAN, VGA.BLACK);
   }
 
-  // Nearby catalog section divider
+  // Nearby catalog section divider (receives all rows freed by compact panel!)
   const nearbyY = panelY + infoH;
   buf.put(panelX, nearbyY, '├', VGA.LIGHT_GRAY, VGA.BLACK);
   buf.text(panelX + 1, nearbyY, '─'.repeat(innerW), VGA.LIGHT_GRAY, VGA.BLACK);
@@ -796,22 +819,29 @@ export function renderRightDataPanel(
   buf.text(
     panelX + 2,
     nearbyY,
-    nbTitle.slice(0, innerW - 2),
+    fitTextWithMarker(nbTitle, Math.max(4, innerW - 2)),
     nearbyFocused ? VGA.BRIGHT_GREEN : VGA.BRIGHT_CYAN,
     VGA.BLACK
   );
 
-  // Column header
+  // Column widths adapted strictly to innerW
+  const compact = innerW < 34;
+  const distW = compact ? 6 : 7;
+  const tailW = 3 + 1 + distW + 1 + 4 + 1 + 2 + 1 + 1; // SP + sp + dist + sp + mag + sp + P + sp + T
+  const nameW = Math.max(6, innerW - 3 - tailW - 1);
+
+  const hdrStr = `${'#'.padStart(2, ' ')} ${'NAME'.padEnd(nameW, ' ')} ${'SP'.padEnd(3, ' ')} ${'DIST'.padStart(distW, ' ')} ${'mV'.padStart(4, ' ')} ${'P'.padStart(2, ' ')} T`;
   buf.text(
     panelX + 1,
     nearbyY + 1,
-    '#  NAME         SP   DIST    mV  P T'.slice(0, innerW),
+    fitTextWithMarker(hdrStr, innerW),
     VGA.DARK_GRAY,
-    VGA.BLACK
+    VGA.BLACK,
+    innerW
   );
 
   const nearbyRowMap = new Map<number, number>();
-  const rowsAvail = Math.max(0, panelH - infoH - 2);
+  const rowsAvail = Math.max(0, panelH - infoH - 3);
   for (let i = 0; i < rowsAvail && i < nearbyEntries.length; i++) {
     const entry = nearbyEntries[i]!;
     const rowY = nearbyY + 2 + i;
@@ -825,7 +855,7 @@ export function renderRightDataPanel(
     }
 
     const rankStr = String(entry.rank).padStart(2, ' ');
-    const nameStr = s.name.slice(0, 12).padEnd(12, ' ');
+    const nameStr = fitTextWithMarker(s.name, nameW).padEnd(nameW, ' ');
     const spStr = s.spectralType.slice(0, 3).padEnd(3, ' ');
     const distRaw =
       entry.distLy < 0.01
@@ -835,17 +865,26 @@ export function renderRightDataPanel(
           : entry.distLy < 1000
             ? `${entry.distLy.toFixed(1)}ly`
             : `${(entry.distLy / 1000).toFixed(1)}kly`;
-    const distStr = distRaw.slice(0, 7).padStart(7, ' ');
+    const distStr = fitTextWithMarker(distRaw, distW).padStart(distW, ' ');
     const magStr = s.appMag != null ? s.appMag.toFixed(1).padStart(4, ' ') : '   -';
     const pCount = String(s.planets?.length ?? 0).padStart(2, ' ');
     const prov = s.provenance === 'REAL' ? 'R' : 'P';
 
-    buf.text(panelX + 1, rowY, `${rankStr} ${nameStr}`, isActive ? VGA.WHITE : VGA.LIGHT_GRAY, bg);
-    buf.text(panelX + 17, rowY, spStr, spectralColor(s.spectralLetter), bg);
-    buf.text(panelX + 21, rowY, `${distStr} ${magStr} ${pCount} ${prov}`.slice(0, innerW - 20), isActive ? VGA.WHITE : VGA.LIGHT_GRAY, bg);
+    const leftPart = `${rankStr} ${nameStr} `;
+    const rightPart = ` ${distStr} ${magStr} ${pCount} ${prov}`;
+    buf.text(panelX + 1, rowY, leftPart, isActive ? VGA.WHITE : VGA.LIGHT_GRAY, bg, innerW);
+    const spX = panelX + 1 + leftPart.length;
+    if (spX + 3 <= panelX + 1 + innerW) {
+      buf.text(spX, rowY, spStr, spectralColor(s.spectralLetter), bg);
+    }
+    const rightX = spX + 3;
+    const rightAvail = panelX + 1 + innerW - rightX;
+    if (rightAvail > 0) {
+      buf.text(rightX, rowY, fitTextWithMarker(rightPart, rightAvail), isActive ? VGA.WHITE : VGA.LIGHT_GRAY, bg, rightAvail);
+    }
   }
 
-  return { childRowMap, nearbyRowMap, maxScroll };
+  return { childRowMap, nearbyRowMap, moreInfoRow, maxScroll };
 }
 
 export function renderBottomStatusBar(
@@ -872,8 +911,8 @@ export function renderBottomStatusBar(
   const modeTag = view3dActive ? ' | 3D' : '';
   const left = ` ${dateStr} | ${spdText}${warn} | ${lMode} Z:${Math.round(slabZLy)}ly${relZ}${modeTag}`;
   const hints = view3dActive
-    ? ` [V]2D [X]Top [Sh+X]Side [P]Persp [D]Drop [J]Cone [Ctrl+Arw/RDrag]Rot [?]Help`
-    : ` [SPACE]Pause [,/.]Spd [R]Rev [=]1x [/]Find [F]Follow [F7]Flat [F8]Feat [?]Help [ESC]DOS`;
+    ? ` [I]Info [V]2D [X]Top [Sh+X]Side [P]Persp [Ctrl+Arw/RDrag]Rot [?]Help`
+    : ` [I]Info [SPACE]Pause [,/.]Spd [R]Rev [/]Find [F]Follow [?]Help [ESC]DOS`;
 
   buf.text(0, y, left, blurWarning && !paused ? VGA.YELLOW : VGA.BRIGHT_CYAN, VGA.BLACK);
   const remain = buf.cols - left.length;
@@ -896,7 +935,7 @@ export function renderLegendOverlay(
   showGridBox3D = false
 ): void {
   const w = Math.min(86, buf.cols - 4);
-  const h = Math.min(36, buf.rows - 4);
+  const h = Math.min(38, buf.rows - 4);
   const x = Math.floor((buf.cols - w) / 2);
   const y = Math.floor((buf.rows - h) / 2);
 
@@ -914,13 +953,15 @@ export function renderLegendOverlay(
     ['  O/B: Blue (#5555FF)  A: White  F/G: Yellow  K: Brown  M: Red  D: Cyan  PSR/BH: Mag', VGA.LIGHT_GRAY],
     ['  Brightness glyphs: . (faint)  + (medium)  * (bright)  O (giant)  o (white dwarf)', VGA.LIGHT_GRAY],
     ['  Ghost stars (out of Z-slab in SLICE+GHOST mode): dim dark-gray ·', VGA.DARK_GRAY],
-    ['  Sub-cell marker: objects smaller than 1 cell draw as a single marker glyph.', VGA.CYAN],
-    ['  Zoomed in: 3D tilted rotating discs (true phase/limb/rings/shadows/eclipses).', VGA.CYAN],
-    ['  [ ] Blinking brackets = Selected   F = Followed   1..14 = Nearby Catalog rank', VGA.BRIGHT_GREEN],
+    ['  Sub-cell marker: stars < 1 cell draw as glyph; BH sub-cell = @ (white) + o ring.', VGA.CYAN],
+    ['  Zoomed in: 3D tilted discs; Black Holes render Schwarzschild shadow + lensing.', VGA.CYAN],
+    ['  [ ] Blinking brackets = Selected   F = Followed   1..N = Nearby Catalog rank', VGA.BRIGHT_GREEN],
     ['  System rings: green dotted = Habitable Zone, cyan dotted = Frost Line', VGA.GREEN],
     ['  Provenance tags: [REAL] catalog  [DERIVED] physics from real  [PROC] procedural', VGA.WHITE],
     ['', VGA.BLACK],
     ['CONTROLS', VGA.YELLOW],
+    ['  [I] / DblClick Panel Header / "[I] MORE INFO >>": Full-Screen Scientific Data', VGA.BRIGHT_GREEN],
+    ['    Inside MORE INFO: [Tab] Pane  [PgUp/Dn] Scroll  [P] Freeze  [E] Export TXT', VGA.GREEN],
     ['  Mouse: Wheel=Zoom at cursor | LDrag=Pan | Click=Select | DblClick=Dive | RClick=Up', VGA.LIGHT_GRAY],
     ['  3D View (' + (view3d ? 'ON' : 'OFF') + '): [V] Toggle 3D  |  Right-Drag / Ctrl+Arrows = Orbit camera', VGA.BRIGHT_CYAN],
     ['  3D Keys: [X] Top  [Sh+X] Side  [P] Persp(' + (perspective3d ? 'ON' : 'OFF') + ')  [D] Drops(' + (showDropLines ? 'ON' : 'OFF') + ')  [J] Cones(' + (showLightShadowGuides ? 'ON' : 'OFF') + ')  [F9] Box(' + (showGridBox3D ? 'ON' : 'OFF') + ')', VGA.BRIGHT_CYAN],
@@ -929,7 +970,7 @@ export function renderLegendOverlay(
     ['  [SPACE] Pause  [,/.] Time speed  [R] Reverse  [=] 1x Real Time  [T] Jump to Date', VGA.LIGHT_GRAY],
     ['  [F] Follow  [ENTER] Dive in  [BACKSPACE] Parent level  [HOME] Sol  [F1] Galaxy', VGA.LIGHT_GRAY],
     ['  [/] Search  [TAB] Nearby Catalog  [C] Near Sel/View  [M] Minimap  [N] N-Body', VGA.LIGHT_GRAY],
-    ['  [O] Orbits  [H] Habitable  [G] Labels  [F7] FlatColor  [F8] Features(' + (showSurfaceFeatures ? 'ON' : 'OFF') + ')  [B] Cities', VGA.LIGHT_GRAY],
+    ['  [O] Orbits  [H] Habitable  [G] Labels  [K] BH Jets  [F7] FlatColor  [F8] Feats(' + (showSurfaceFeatures ? 'ON' : 'OFF') + ')  [B] City', VGA.LIGHT_GRAY],
     ['  [F3] Debug  [F5] Load CSV  [F6] Monochrome  [F4] Stars: ' + totalStarsBillion + 'B  Seed: ' + seed, VGA.BRIGHT_CYAN],
   ];
 
