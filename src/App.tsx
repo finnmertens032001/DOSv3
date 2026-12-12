@@ -1,16 +1,30 @@
 import { useEffect, useRef, useState } from 'react';
 import { CRT_CONFIG, type PhosphorMode } from './config';
+import {
+  createAgingSimulationState,
+  evaluateAgingUniforms,
+  loadSystemSettings,
+  saveSystemSettings,
+  stepAgingSimulation,
+  triggerDegaussState,
+  triggerModeResyncState,
+  triggerWarmupState,
+  type DosSystemSettings,
+} from './crt/agingUniforms';
+import { computeOsdShaderParams, CrtOsdController } from './crt/crtOsd';
 import { CrtShell } from './crt/crtShell';
+import { DosSystemOptionsWindow } from './crt/dosSystemOptions';
 import { RetroAudio } from './engine/audio';
 import { CharGrid } from './engine/grid';
 import { InputManager } from './engine/input';
 import { DosLauncher, type ShellMode } from './engine/launcher';
 import { CryptOfEchoesGame } from './games/cryptOfEchoes/game';
+import { CryptOfEchoes2Game } from './games/cryptOfEchoes2/game';
 import { NesPlayerGame } from './games/nesPlayer/game';
 import { UniverseSim1989Game } from './games/universeSim1989/game';
 import { Chess3dGame } from './games/chess3d/game';
 import { FlashPlayerGame } from './games/flashPlayer/game';
-import { DeepDigGame } from './games/deepDig/game';
+import { AsciiAquariumGame } from './games/asciiAquarium/game';
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -29,31 +43,108 @@ export default function App() {
       autoParam === 'universe' ||
       autoParam === 'chess3d' ||
       autoParam === 'flash' ||
-      autoParam === 'deepdig';
+      autoParam === 'aquarium';
 
     let currentPhosphor: PhosphorMode = CRT_CONFIG.defaultPhosphor;
+    let systemSettings: DosSystemSettings = loadSystemSettings();
+    const agingState = createAgingSimulationState(systemSettings.age);
+
     const grid = new CharGrid(CRT_CONFIG.gridCols, CRT_CONFIG.gridRows);
     const audio = new RetroAudio();
+    audio.setMuted(!systemSettings.soundEnabled);
     audio.initOnStartup();
     const detachAudioUnlock = audio.attachUnlockListeners();
 
     const input = new InputManager();
 
     const cryptGame = new CryptOfEchoesGame();
+    const crypt2Game = new CryptOfEchoes2Game();
     const nesGame = new NesPlayerGame();
     const universeGame = new UniverseSim1989Game();
     const chessGame = new Chess3dGame();
     const flashGame = new FlashPlayerGame();
-    const deepDigGame = new DeepDigGame();
-    const games = [cryptGame, nesGame, universeGame, chessGame, flashGame, deepDigGame];
+    const aquariumGame = new AsciiAquariumGame();
+    const games = [cryptGame, crypt2Game, nesGame, universeGame, chessGame, flashGame, aquariumGame];
 
     let shell: CrtShell | null = null;
     let launcher: DosLauncher;
+
+    const setPhosphorModeDirect = (next: PhosphorMode): void => {
+      currentPhosphor = next;
+      shell?.setPhosphorMode(currentPhosphor);
+      setPhosphor(currentPhosphor);
+      document.body.dataset.phosphor = currentPhosphor;
+    };
+
+    const togglePhosphor = (): void => {
+      setPhosphorModeDirect(currentPhosphor === 'green' ? 'amber' : 'green');
+    };
+    togglePhosphorRef.current = togglePhosphor;
+
+    const dosOptions = new DosSystemOptionsWindow({
+      getSettings: () => systemSettings,
+      applyLiveSettings: (s) => {
+        systemSettings = { ...s };
+        audio.setMuted(!s.soundEnabled);
+        agingState.age = s.age;
+      },
+      saveAndClose: (s) => {
+        systemSettings = { ...s };
+        audio.setMuted(!s.soundEnabled);
+        agingState.age = s.age;
+        saveSystemSettings(systemSettings);
+        triggerModeResyncState(agingState);
+        audio.playModeRelayClick();
+      },
+      cancelAndClose: (restored, restoredPhosphor) => {
+        systemSettings = { ...restored };
+        audio.setMuted(!restored.soundEnabled);
+        agingState.age = restored.age;
+        if (restoredPhosphor !== currentPhosphor) {
+          setPhosphorModeDirect(restoredPhosphor);
+        }
+        triggerModeResyncState(agingState);
+        audio.playModeRelayClick();
+      },
+      getPhosphorMode: () => currentPhosphor,
+      setPhosphorMode: (mode) => setPhosphorModeDirect(mode),
+      onBlip: () => {
+        if (systemSettings.keyClickEnabled) {
+          audio.playOsdBlip();
+        }
+      },
+    });
+
+    const isCurrentMode640x480 = (): boolean => {
+      if (dosOptions.isOpen) return false;
+      if (launcher?.mode !== 'game' || !launcher.activeGame) return false;
+      const dyn = launcher.activeGame.getDynamicCanvas?.();
+      if (dyn && dyn.height >= 480) return true;
+      const fb = launcher.activeGame.getFramebuffer?.();
+      if (fb && fb.height >= 480) return true;
+      return false;
+    };
+
+    const osd = new CrtOsdController({
+      onDegauss: () => {
+        triggerDegaussState(agingState);
+        audio.playDegaussThunk();
+      },
+      onOpenDosOptions: () => {
+        triggerModeResyncState(agingState);
+        audio.playModeRelayClick();
+        dosOptions.open();
+      },
+      onBlip: () => audio.playOsdBlip(),
+    });
 
     const syncDataset = (mode: ShellMode, gameId?: string | null): void => {
       const ds = document.body.dataset;
       ds.phosphor = currentPhosphor;
       ds.mode = mode;
+      ds.age = String(Math.round(systemSettings.age * 100));
+      ds.osd = osd.isOpen ? 'open' : 'closed';
+      ds.dosOptions = dosOptions.isOpen ? 'open' : 'closed';
 
       if (mode === 'standby' || mode === 'boot' || mode === 'launcher') {
         ds.state = mode === 'standby' ? 'standby' : 'title';
@@ -70,6 +161,15 @@ export default function App() {
             cryptGame.core.phase === 'gameover' || cryptGame.core.phase === 'victory'
               ? 'gameover'
               : 'playing';
+        } else if (activeId === 'crypt2') {
+          ds.floor = String(crypt2Game.core.currentFloor);
+          ds.phase = crypt2Game.core.screen;
+          ds.state =
+            crypt2Game.core.screen === 'deathScreen'
+              ? 'gameover'
+              : crypt2Game.core.screen === 'title'
+                ? 'title'
+                : 'playing';
         } else if (activeId === 'nes') {
           ds.floor = nesGame.state === 'library' ? String(nesGame.romList.length) : '';
           ds.phase = nesGame.state;
@@ -91,22 +191,13 @@ export default function App() {
           ds.floor = flashGame.state === 'library' ? String(flashGame.swfList.length) : '';
           ds.phase = flashGame.state;
           ds.state = flashGame.state === 'playing' ? 'playing' : 'title';
-        } else if (activeId === 'deepdig') {
-          const dSim = deepDigGame.sim;
-          ds.floor = dSim ? `D${Math.floor(dSim.worldTimeSec / 720) + 1}` : 'TITLE';
-          ds.phase = deepDigGame.getScreenPhase();
-          ds.state = deepDigGame.getDatasetState();
+        } else if (activeId === 'aquarium') {
+          ds.floor = String(aquariumGame.core.save.fish.length);
+          ds.phase = aquariumGame.core.screen;
+          ds.state = aquariumGame.core.screen === 'setup' ? 'title' : 'playing';
         }
       }
     };
-
-    const togglePhosphor = (): void => {
-      currentPhosphor = currentPhosphor === 'green' ? 'amber' : 'green';
-      shell?.setPhosphorMode(currentPhosphor);
-      setPhosphor(currentPhosphor);
-      document.body.dataset.phosphor = currentPhosphor;
-    };
-    togglePhosphorRef.current = togglePhosphor;
 
     launcher = new DosLauncher(
       games,
@@ -115,24 +206,38 @@ export default function App() {
         onPhosphorToggle: togglePhosphor,
         getPhosphorMode: () => currentPhosphor,
         onModeChange: (mode, gameId) => syncDataset(mode, gameId),
-        triggerPowerOn: () => shell?.triggerPowerOn(),
+        triggerPowerOn: () => {
+          triggerWarmupState(agingState);
+          shell?.triggerPowerOn();
+        },
         triggerPowerOff: (onComplete) => shell?.triggerPowerOff(onComplete),
         clientToScreenUV: (x, y) => shell?.clientToScreenUV(x, y) ?? null,
+        onOsdToggle: () => {
+          osd.toggle();
+          if (osd.isOpen) {
+            osd.renderPixels(isCurrentMode640x480());
+          }
+          syncDataset(launcher.mode, launcher.activeGame?.id ?? null);
+        },
+        getSystemSettings: () => systemSettings,
       },
       autoParam === '1'
     );
 
     if (autoParam === 'universe') {
-      launcher.selectedIndex = 2;
+      launcher.selectedIndex = games.indexOf(universeGame);
       launcher.launchSelected(true);
     } else if (autoParam === 'chess3d') {
-      launcher.selectedIndex = 3;
+      launcher.selectedIndex = games.indexOf(chessGame);
       launcher.launchSelected(true);
     } else if (autoParam === 'flash') {
-      launcher.selectedIndex = 4;
+      launcher.selectedIndex = games.indexOf(flashGame);
       launcher.launchSelected(true);
-    } else if (autoParam === 'deepdig') {
-      launcher.selectedIndex = 5;
+    } else if (autoParam === 'crypt2') {
+      launcher.selectedIndex = games.indexOf(crypt2Game);
+      launcher.launchSelected(true);
+    } else if (autoParam === 'aquarium') {
+      launcher.selectedIndex = games.indexOf(aquariumGame);
       launcher.launchSelected(true);
     }
 
@@ -142,7 +247,9 @@ export default function App() {
       if (e.code === 'F2' && launcher.mode !== 'standby') {
         e.preventDefault();
         togglePhosphor();
-        audio.playKeyClick();
+        if (systemSettings.keyClickEnabled) {
+          audio.playKeyClick();
+        }
       }
     };
 
@@ -153,14 +260,32 @@ export default function App() {
       launcher.powerOnFromStandby();
     };
 
+    const handleDosMouseMove = (e: MouseEvent): void => {
+      if (!dosOptions.isOpen || osd.isOpen) return;
+      const uv = shell?.clientToScreenUV(e.clientX, e.clientY);
+      if (uv) dosOptions.handlePointerMove(uv.u, uv.v);
+    };
+
+    const handleDosMouseClick = (e: MouseEvent): void => {
+      if (!dosOptions.isOpen || osd.isOpen) return;
+      const uv = shell?.clientToScreenUV(e.clientX, e.clientY);
+      if (uv) dosOptions.handlePointerClick(uv.u, uv.v);
+    };
+
     window.addEventListener('keydown', handleGlobalKey);
     window.addEventListener('click', handleStandbyWakePointer);
     window.addEventListener('touchstart', handleStandbyWakePointer, { passive: true });
+    container.addEventListener('mousemove', handleDosMouseMove);
+    container.addEventListener('click', handleDosMouseClick);
 
     input.attach();
 
     let lastFloor = '';
     let lastPhase = '';
+    let lastOsdOpen = false;
+    let lastDosOpen = false;
+    let lastAgePct = -1;
+    let simElapsed = 0;
 
     try {
       shell = new CrtShell({
@@ -170,13 +295,62 @@ export default function App() {
         skipPowerOn: true,
         onContextLost: () => setWebglError(true),
         onFrame: (dt: number) => {
+          simElapsed += dt;
           const frameInput = input.consumeFrame();
-          launcher.update(frameInput, dt);
 
-          const dynamicCanvas = launcher.activeGame?.getDynamicCanvas?.() ?? null;
-          const framebuffer = dynamicCanvas ? null : (launcher.activeGame?.getFramebuffer?.() ?? null);
+          // Step aging curves, degauss decay, mode resync, warmup, and rare edge sparks
+          const { sparkFired } = stepAgingSimulation(agingState, systemSettings.age, dt);
+          if (sparkFired && launcher.mode !== 'standby') {
+            audio.playStaticCrackle();
+          }
+
+          // Input priority: Standby -> OSD -> DOS System Options -> Launcher / Active Game
+          if (launcher.mode === 'standby') {
+            launcher.update(frameInput, dt);
+          } else if (osd.isOpen) {
+            osd.update(frameInput, dt, isCurrentMode640x480());
+          } else if (dosOptions.isOpen) {
+            if (frameInput.has('toggleOsd')) {
+              osd.open();
+              osd.renderPixels(false);
+            } else {
+              dosOptions.update(frameInput, dt);
+            }
+          } else {
+            launcher.update(frameInput, dt);
+          }
+
+          const dosFb = dosOptions.isOpen ? dosOptions.getFramebuffer() : null;
+          const dynamicCanvas = dosFb
+            ? null
+            : (launcher.activeGame?.getDynamicCanvas?.() ?? null);
+          const framebuffer = dosFb
+            ? dosFb
+            : dynamicCanvas
+              ? null
+              : (launcher.activeGame?.getFramebuffer?.() ?? null);
           if (!framebuffer && !dynamicCanvas) {
             launcher.render(grid);
+          }
+
+          if (osd.isOpen && osd.dirty) {
+            osd.renderPixels(isCurrentMode640x480());
+          }
+
+          const avgBright = shell?.getAvgBrightness() ?? 0;
+          const aging = evaluateAgingUniforms(agingState, simElapsed, avgBright);
+          audio.updateFlybackHum(aging.flybackAudioLevel, launcher.mode !== 'standby');
+
+          const agePct = Math.round(systemSettings.age * 100);
+          if (
+            osd.isOpen !== lastOsdOpen ||
+            dosOptions.isOpen !== lastDosOpen ||
+            agePct !== lastAgePct
+          ) {
+            lastOsdOpen = osd.isOpen;
+            lastDosOpen = dosOptions.isOpen;
+            lastAgePct = agePct;
+            syncDataset(launcher.mode, launcher.activeGame?.id ?? null);
           }
 
           if (launcher.mode === 'game') {
@@ -184,44 +358,62 @@ export default function App() {
             const fStr =
               active?.id === 'crypt'
                 ? String(cryptGame.core.floor)
-                : active?.id === 'nes'
-                  ? nesGame.state === 'library'
-                    ? String(nesGame.romList.length)
-                    : ''
-                  : active?.id === 'universe'
-                    ? universeGame.currentSystem.summary.name
-                    : active?.id === 'chess3d'
-                      ? String(Math.ceil(chessGame.moveHistory.length / 2))
-                      : active?.id === 'flash'
-                        ? flashGame.state === 'library'
-                          ? String(flashGame.swfList.length)
-                          : ''
-                        : active?.id === 'deepdig'
-                          ? deepDigGame.sim
-                            ? `D${Math.floor(deepDigGame.sim.worldTimeSec / 720) + 1}`
-                            : 'TITLE'
-                          : '';
+                : active?.id === 'crypt2'
+                  ? String(crypt2Game.core.currentFloor)
+                  : active?.id === 'nes'
+                    ? nesGame.state === 'library'
+                      ? String(nesGame.romList.length)
+                      : ''
+                    : active?.id === 'universe'
+                      ? universeGame.currentSystem.summary.name
+                      : active?.id === 'chess3d'
+                        ? String(Math.ceil(chessGame.moveHistory.length / 2))
+                        : active?.id === 'flash'
+                          ? flashGame.state === 'library'
+                            ? String(flashGame.swfList.length)
+                            : ''
+                            : active?.id === 'aquarium'
+                              ? String(aquariumGame.core.save.fish.length)
+                              : '';
             const pStr =
               active?.id === 'crypt'
                 ? cryptGame.core.phase
-                : active?.id === 'nes'
-                  ? nesGame.state
-                  : active?.id === 'universe'
-                    ? universeGame.uiMode
-                    : active?.id === 'chess3d'
-                      ? chessGame.phase
-                      : active?.id === 'flash'
-                        ? flashGame.state
-                        : active?.id === 'deepdig'
-                          ? deepDigGame.getScreenPhase()
-                          : '';
+                : active?.id === 'crypt2'
+                  ? crypt2Game.core.screen
+                  : active?.id === 'nes'
+                    ? nesGame.state
+                    : active?.id === 'universe'
+                      ? universeGame.uiMode
+                      : active?.id === 'chess3d'
+                        ? chessGame.phase
+                        : active?.id === 'flash'
+                          ? flashGame.state
+                          : active?.id === 'aquarium'
+                            ? aquariumGame.core.screen
+                            : '';
             if (fStr !== lastFloor || pStr !== lastPhase) {
               lastFloor = fStr;
               lastPhase = pStr;
               syncDataset('game');
             }
           }
-          return { grid, framebuffer, dynamicCanvas };
+
+          const wasDirty = osd.gpuDirty;
+          osd.gpuDirty = false;
+
+          return {
+            grid,
+            framebuffer,
+            dynamicCanvas,
+            osd: {
+              visible: osd.isOpen,
+              pixels: osd.pixels,
+              canvas: osd.scaledCanvas,
+              dirty: wasDirty,
+              params: computeOsdShaderParams(osd.settings),
+            },
+            aging,
+          };
         },
       });
       if (isAutostart) {
@@ -235,6 +427,8 @@ export default function App() {
       window.removeEventListener('keydown', handleGlobalKey);
       window.removeEventListener('click', handleStandbyWakePointer);
       window.removeEventListener('touchstart', handleStandbyWakePointer);
+      container.removeEventListener('mousemove', handleDosMouseMove);
+      container.removeEventListener('click', handleDosMouseClick);
       detachAudioUnlock();
       input.detach();
       launcher.activeGame?.exit();

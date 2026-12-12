@@ -2,12 +2,15 @@ import * as THREE from 'three';
 import { CRT_CONFIG, PHOSPHOR_PALETTES, type PhosphorMode } from '../config';
 import type { DynamicCanvasFrame, DynamicFitMode, FramebufferFrame } from '../engine/gameInterface';
 import { SCREEN_HEIGHT, SCREEN_WIDTH } from './crtBezel';
+import { createGlassWearMap, type ComputedAgingUniforms } from './agingUniforms';
+import { OSD_BUF_HEIGHT, OSD_BUF_WIDTH, type OsdShaderParams } from './crtOsd';
 
 /**
- * LAYER 1: CRT SCREEN GLASS, PERSISTENCE & POST-PROCESSING SHADER
+ * LAYER 1: CRT SCREEN GLASS, PERSISTENCE, BURN-IN, OSD & AGING SHADER
  * Supports 640x400 character-grid canvas mode, fixed-size RGBA framebuffer
- * mode (e.g. 256x240 NES / 320x200 VGA), and arbitrary-size dynamic canvas mode
- * with 4:3 fit/stretch aspect mapping and fixed screen-space scanlines.
+ * mode (e.g. 256x240 NES / 320x200 VGA / 720x400 VGA text), and dynamic canvas mode,
+ * plus crisp microcontroller OSD overlay, offscreen phosphor burn-in accumulation,
+ * OSD geometry/color controls, and realistic 35-year CRT aging.
  */
 
 export function computeContentBounds(
@@ -36,8 +39,16 @@ export function computeContentBounds(
 export interface CrtPowerRenderState {
   apertureX: number; // 0.004 .. 0.52
   apertureY: number; // 0.004 .. 0.52
-  beamGlow: number;  // Horizontal line / dot glow intensity 0..1
-  tubeLit: number;   // Overall tube glow 0..1
+  beamGlow: number; // Horizontal line / dot glow intensity 0..1
+  tubeLit: number; // Overall tube glow 0..1
+}
+
+export interface CrtOsdRenderInput {
+  visible: boolean;
+  pixels: Uint8Array;
+  canvas?: HTMLCanvasElement | null;
+  dirty: boolean;
+  params: OsdShaderParams;
 }
 
 export interface CrtScreenObject {
@@ -50,7 +61,10 @@ export interface CrtScreenObject {
     phosphorMode: PhosphorMode,
     flashIntensity: number,
     framebuffer: FramebufferFrame | null,
-    dynamicCanvas?: DynamicCanvasFrame | null
+    dynamicCanvas?: DynamicCanvasFrame | null,
+    osd?: CrtOsdRenderInput | null,
+    aging?: ComputedAgingUniforms | null,
+    avgBrightness?: number
   ) => void;
   dispose: () => void;
 }
@@ -65,7 +79,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
   rawTexture.generateMipmaps = false;
   rawTexture.colorSpace = THREE.NoColorSpace;
 
-  // 2. Dedicated DataTexture (framebuffer mode, resized dynamically to 256x240 or 320x200) with LINEAR filtering
+  // 2. Dedicated DataTexture (framebuffer mode)
   let fbWidth = CRT_CONFIG.framebufferWidth;
   let fbHeight = CRT_CONFIG.framebufferHeight;
   let fbBytes = new Uint8Array(fbWidth * fbHeight * 4);
@@ -82,6 +96,31 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
   };
   let fbTexture = makeFbTexture(fbBytes, fbWidth, fbHeight);
 
+  // 2c. Dedicated crisp texture for monitor OSD (NearestFilter, no mipmaps, no anisotropy)
+  const osdBytes = new Uint8Array(OSD_BUF_WIDTH * OSD_BUF_HEIGHT * 4);
+  const osdTexture = new THREE.DataTexture(
+    osdBytes,
+    OSD_BUF_WIDTH,
+    OSD_BUF_HEIGHT,
+    THREE.RGBAFormat,
+    THREE.UnsignedByteType
+  );
+  osdTexture.minFilter = THREE.NearestFilter;
+  osdTexture.magFilter = THREE.NearestFilter;
+  osdTexture.wrapS = THREE.ClampToEdgeWrapping;
+  osdTexture.wrapT = THREE.ClampToEdgeWrapping;
+  osdTexture.generateMipmaps = false;
+  osdTexture.anisotropy = 1;
+  osdTexture.flipY = true;
+  osdTexture.colorSpace = THREE.NoColorSpace;
+  osdTexture.needsUpdate = true;
+
+  let osdCanvasRef: HTMLCanvasElement | null = null;
+  let osdCanvasTexture: THREE.CanvasTexture | null = null;
+
+  // 2d. Deterministic glass surface wear map (dust, scratches, smudges, anti-glare wear)
+  const glassWearMap = createGlassWearMap();
+
   // 3. Ping-pong render targets for subtle phosphor persistence/ghosting
   const rtOpts: THREE.RenderTargetOptions = {
     minFilter: THREE.LinearFilter,
@@ -95,6 +134,63 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
 
   let fbRtA = new THREE.WebGLRenderTarget(fbWidth, fbHeight, rtOpts);
   let fbRtB = new THREE.WebGLRenderTarget(fbWidth, fbHeight, rtOpts);
+
+  // 3b. Offscreen phosphor burn-in accumulation buffer (never cleared on age=0)
+  const burnW = 256;
+  const burnH = 192;
+  let burnInRtA = new THREE.WebGLRenderTarget(burnW, burnH, rtOpts);
+  let burnInRtB = new THREE.WebGLRenderTarget(burnW, burnH, rtOpts);
+  let firstBurnFrame = true;
+
+  const burnInScene = new THREE.Scene();
+  const burnInCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+  const burnInMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uSignalTex: { value: rawTexture },
+      uPrevBurnTex: { value: burnInRtA.texture },
+      uBounds: { value: new THREE.Vector4(0, 0, 1, 1) },
+      uPhosphorColor: { value: new THREE.Color(...PHOSPHOR_PALETTES.green.rgb) },
+      uPhosphorTintStrength: { value: 0.0 },
+      uRate: { value: 0.0 },
+      uDecay: { value: 0.0005 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = vec4(position.xy, 0.0, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uSignalTex;
+      uniform sampler2D uPrevBurnTex;
+      uniform vec4 uBounds;
+      uniform vec3 uPhosphorColor;
+      uniform float uPhosphorTintStrength;
+      uniform float uRate;
+      uniform float uDecay;
+      varying vec2 vUv;
+
+      void main() {
+        vec2 prev = texture2D(uPrevBurnTex, vUv).rg; // r = accum exposure, g = fast EMA
+        vec2 bSize = max(vec2(0.0001), uBounds.zw - uBounds.xy);
+        vec2 sigUv = (vUv - uBounds.xy) / bSize;
+        float inside = step(uBounds.x, vUv.x) * step(vUv.x, uBounds.z) *
+                       step(uBounds.y, vUv.y) * step(vUv.y, uBounds.w);
+        vec3 s = texture2D(uSignalTex, clamp(sigUv, 0.0, 1.0)).rgb * inside;
+        float lum = dot(s, vec3(0.299, 0.587, 0.114));
+        // Only static high-contrast bright elements burn in strongly; moving content averages down
+        float fastEma = mix(prev.g, lum, min(1.0, uRate * 4.5));
+        float staticMatch = 1.0 - smoothstep(0.05, 0.35, abs(lum - fastEma));
+        float accum = clamp(prev.r * (1.0 - uDecay) + lum * staticMatch * uRate, 0.0, 1.0);
+        gl_FragColor = vec4(accum, fastEma, 0.0, 1.0);
+      }
+    `,
+    depthTest: false,
+    depthWrite: false,
+  });
+  const burnInQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), burnInMat);
+  burnInScene.add(burnInQuad);
 
   // 2b. Dedicated dynamic CanvasTexture & persistence buffers (Flash / variable-size canvases)
   let dynCanvasRef: HTMLCanvasElement | null = null;
@@ -139,7 +235,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
   const persistQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), persistMat);
   persistScene.add(persistQuad);
 
-  // 4. Curved CRT glass mesh tucked slightly behind the bezel's inner lip
+  // 4. Curved CRT glass mesh tucked slightly behind the bezel's inner lip (GEOMETRY UNTOUCHED)
   const screenGeo = new THREE.PlaneGeometry(SCREEN_WIDTH * 1.012, SCREEN_HEIGHT * 1.012, 36, 28);
   const posAttr = screenGeo.attributes.position;
   for (let i = 0; i < posAttr.count; i++) {
@@ -156,6 +252,11 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
   const screenMat = new THREE.ShaderMaterial({
     uniforms: {
       uScreenTex: { value: gridRtB.texture },
+      uOsdTex: { value: osdTexture },
+      uBurnInTex: { value: burnInRtA.texture },
+      uGlassWearMap: { value: glassWearMap },
+      uOsdVisible: { value: 0.0 },
+
       uTime: { value: 0 },
       uAperture: { value: new THREE.Vector2(0.52, 0.52) },
       uBeamGlow: { value: 0 },
@@ -175,6 +276,46 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uResolution: { value: new THREE.Vector2(CRT_CONFIG.canvasWidth, CRT_CONFIG.canvasHeight) },
       uContentBounds: { value: new THREE.Vector4(0, 0, 1, 1) },
       uScanlineCount: { value: 0 },
+
+      // OSD raster & color controls (neutral at factory default)
+      uOsdBrightness: { value: 0.0 },
+      uOsdContrast: { value: 1.0 },
+      uOsdPos: { value: new THREE.Vector2(0.0, 0.0) },
+      uOsdSize: { value: new THREE.Vector2(1.0, 1.0) },
+      uOsdPincushion: { value: 0.0 },
+      uOsdPinBalance: { value: 0.0 },
+      uOsdTrapezoid: { value: 0.0 },
+      uOsdParallelogram: { value: 0.0 },
+      uOsdRotation: { value: 0.0 },
+      uOsdColorGain: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+      uOsdMoire: { value: 0.0 },
+
+      // Aging uniforms (all strictly neutral when age === 0)
+      uAge: { value: 0.0 },
+      uCathodeBrightness: { value: 1.0 },
+      uCathodeContrast: { value: 1.0 },
+      uCathodeGamma: { value: 1.0 },
+      uGunBalance: { value: new THREE.Vector3(1.0, 1.0, 1.0) },
+      uFocusSoftness: { value: 0.0 },
+      uExtraHalation: { value: 0.0 },
+      uBurnInStrength: { value: 0.0 },
+      uConvergencePx: { value: 0.0 },
+      uPurityStrength: { value: 0.0 },
+      uHvSagAmount: { value: 0.0 },
+      uAvgBrightness: { value: 0.0 },
+      uCapWobble: { value: 0.0 },
+      uHumBarStrength: { value: 0.0 },
+      uSyncHiccup: { value: 0.0 },
+      uGeoDrift: { value: 0.0 },
+      uSparkStrength: { value: 0.0 },
+      uGlassWear: { value: 0.0 },
+      uWarmupDim: { value: 1.0 },
+      uWarmupShrink: { value: 0.0 },
+      uWarmupSoftness: { value: 0.0 },
+      uDegaussEnv: { value: 0.0 },
+      uDegaussPhase: { value: 0.0 },
+      uBlanking: { value: 0.0 },
+      uSyncRoll: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -191,6 +332,11 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
     `,
     fragmentShader: /* glsl */ `
       uniform sampler2D uScreenTex;
+      uniform sampler2D uOsdTex;
+      uniform sampler2D uBurnInTex;
+      uniform sampler2D uGlassWearMap;
+      uniform float uOsdVisible;
+
       uniform float uTime;
       uniform vec2 uAperture;
       uniform float uBeamGlow;
@@ -211,6 +357,44 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uniform vec4 uContentBounds;
       uniform float uScanlineCount;
 
+      uniform float uOsdBrightness;
+      uniform float uOsdContrast;
+      uniform vec2 uOsdPos;
+      uniform vec2 uOsdSize;
+      uniform float uOsdPincushion;
+      uniform float uOsdPinBalance;
+      uniform float uOsdTrapezoid;
+      uniform float uOsdParallelogram;
+      uniform float uOsdRotation;
+      uniform vec3 uOsdColorGain;
+      uniform float uOsdMoire;
+
+      uniform float uAge;
+      uniform float uCathodeBrightness;
+      uniform float uCathodeContrast;
+      uniform float uCathodeGamma;
+      uniform vec3 uGunBalance;
+      uniform float uFocusSoftness;
+      uniform float uExtraHalation;
+      uniform float uBurnInStrength;
+      uniform float uConvergencePx;
+      uniform float uPurityStrength;
+      uniform float uHvSagAmount;
+      uniform float uAvgBrightness;
+      uniform float uCapWobble;
+      uniform float uHumBarStrength;
+      uniform float uSyncHiccup;
+      uniform float uGeoDrift;
+      uniform float uSparkStrength;
+      uniform float uGlassWear;
+      uniform float uWarmupDim;
+      uniform float uWarmupShrink;
+      uniform float uWarmupSoftness;
+      uniform float uDegaussEnv;
+      uniform float uDegaussPhase;
+      uniform float uBlanking;
+      uniform float uSyncRoll;
+
       varying vec2 vUv;
       varying vec3 vNormalWorld;
       varying vec3 vWorldPos;
@@ -224,16 +408,29 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       vec2 barrelDistort(vec2 uv, float k) {
         vec2 centered = uv * 2.0 - 1.0;
         float r2 = dot(centered, centered);
-        // Normalize at edge midpoints so [0,1] stretches cleanly up to the bezel inner lip
         vec2 warped = centered * ((1.0 + k * r2) / (1.0 + k * 0.94));
         return warped * 0.5 + 0.5;
       }
 
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+
       void main() {
-        // 1. Subtle barrel distortion
+        // 1. Subtle barrel distortion (identical to base pipeline at all ages)
         vec2 uv = barrelDistort(vUv, uCurvature);
 
-        // Power-on / Power-off CRT aperture window (collapses vertically then horizontally to a dot)
+        // Tube-level magnetic wobble during Degauss (affects both signal & OSD)
+        vec2 tubeUv = uv;
+        if (uDegaussEnv > 0.001) {
+          float wx = sin(uv.y * 14.0 + uDegaussPhase) * 0.022 * uDegaussEnv;
+          float wy = cos(uv.x * 11.0 - uDegaussPhase * 0.8) * 0.015 * uDegaussEnv;
+          tubeUv += vec2(wx, wy);
+        }
+
+        // Power-on / Power-off CRT aperture window
         float winX = 1.0 - smoothstep(uAperture.x - 0.012, uAperture.x + 0.012, abs(uv.x - 0.5));
         float winY = 1.0 - smoothstep(uAperture.y - 0.012, uAperture.y + 0.012, abs(uv.y - 0.5));
         float powerWindow = winX * winY;
@@ -244,52 +441,192 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         float collapseFactor = 1.0 - smoothstep(0.01, 0.14, uAperture.x);
         float beamFlare = mix(lineBeam, dotBeam * 1.45, collapseFactor) * uBeamGlow;
 
-        // Rounded glass mask matching bezel inner lip (seamless edge fit)
+        // Rounded glass mask matching bezel inner lip
         float glassMask = roundedRectMask(uv, vec2(0.502, 0.502), 0.022);
 
-        // Map screen-space uv into active content rect (for fit letterboxing/pillarboxing)
-        vec2 boundsSize = max(vec2(0.0001), uContentBounds.zw - uContentBounds.xy);
-        vec2 contentUv = (uv - uContentBounds.xy) / boundsSize;
-        float inContent =
-          step(uContentBounds.x, uv.x) * step(uv.x, uContentBounds.z) *
-          step(uContentBounds.y, uv.y) * step(uv.y, uContentBounds.w);
+        // 2. Deflection geometry transforms (OSD controls + age drift + HV sag + cap wobble + resync roll)
+        vec2 sigUv = tubeUv;
 
-        // 2. Tiny radial chromatic aberration growing toward screen edges
+        // Rolling mains hum bar (50/60 Hz beat moving up screen)
+        float humPos = fract(-uTime * 0.14);
+        float humDist = abs(fract(tubeUv.y - humPos + 0.5) - 0.5);
+        float humBand = smoothstep(0.16, 0.0, humDist) * uHumBarStrength;
+
+        // Failing capacitors horizontal wobble + sync hiccup
+        if (uCapWobble > 0.001 || uSyncHiccup > 0.001 || humBand > 0.001) {
+          float lineWobble = sin(tubeUv.y * 92.0 + uTime * 34.0) * 0.0022 * uCapWobble;
+          float humPull = sin(tubeUv.y * 36.0 + uTime * 11.0) * 0.0045 * humBand;
+          float hiccup = sin(tubeUv.y * 120.0 + uTime * 67.0) * 0.009 * uSyncHiccup;
+          sigUv.x += lineWobble + humPull + hiccup;
+          sigUv.y += uSyncHiccup * 0.012;
+        }
+
+        // Video-mode change vertical roll/settle
+        if (abs(uSyncRoll) > 0.0001) {
+          sigUv.y = fract(sigUv.y + uSyncRoll);
+        }
+
+        // Raster deflection space centered at (0.5, 0.5)
+        vec2 d = sigUv - 0.5;
+
+        // HV sag & bright-scene blooming + width breathing + warmup shrink
+        float hvBreath = sin(uTime * 0.72) * 0.009 * uHvSagAmount;
+        float hvBloom = (uAvgBrightness * 0.024 - 0.010) * uHvSagAmount;
+        vec2 sizeWithSag = uOsdSize * vec2(1.0 + hvBreath + hvBloom - uWarmupShrink, 1.0 + hvBloom * 0.75 - uWarmupShrink);
+
+        // Apply OSD Position & Size (inverse map from screen to raster source)
+        d = (d - uOsdPos) / max(vec2(0.25), sizeWithSag);
+
+        // OSD Rotation + subtle age tilt drift
+        float totalRot = uOsdRotation + uGeoDrift * 0.014;
+        if (abs(totalRot) > 0.0001) {
+          float cr = cos(totalRot);
+          float sr = sin(totalRot);
+          d = vec2(d.x * cr - d.y * sr, d.x * sr + d.y * cr);
+        }
+
+        // OSD Parallelogram, Trapezoid, Pincushion, Pin Balance + subtle age geometry drift
+        float pinK = uOsdPincushion - uGeoDrift * 0.036;
+        float pinBal = uOsdPinBalance + uGeoDrift * 0.012;
+        float trapK = uOsdTrapezoid + uGeoDrift * 0.018;
+        float paraK = uOsdParallelogram;
+
+        d.x += d.y * paraK;
+        d.x /= max(0.35, 1.0 + d.y * trapK);
+        d.x *= 1.0 + (d.y * d.y) * pinK;
+        d.x += (d.y * d.y) * pinBal;
+        // Subtle deflection non-linearity at high age
+        d.x += d.x * (d.x * d.x) * (uGeoDrift * 0.055);
+
+        sigUv = d + 0.5;
+        float inRaster =
+          step(0.0, sigUv.x) * step(sigUv.x, 1.0) *
+          step(0.0, sigUv.y) * step(sigUv.y, 1.0);
+
+        // Map screen-space sigUv into active content rect (for fit letterboxing/pillarboxing)
+        vec2 boundsSize = max(vec2(0.0001), uContentBounds.zw - uContentBounds.xy);
+        vec2 contentUv = (sigUv - uContentBounds.xy) / boundsSize;
+        float inContent =
+          inRaster *
+          step(uContentBounds.x, sigUv.x) * step(sigUv.x, uContentBounds.z) *
+          step(uContentBounds.y, sigUv.y) * step(sigUv.y, uContentBounds.w);
+
+        // 3. Radial chromatic aberration + age convergence drift (up to ~1.5px at corners) + degauss swirl
         vec2 radial = uv - 0.5;
         float edgeR2 = dot(radial, radial);
         vec2 caOffset = radial * (uChromaticAberration * (0.4 + edgeR2 * 3.2));
 
-        float rSample = texture2D(uScreenTex, clamp(contentUv + caOffset, 0.0, 1.0)).r;
+        vec2 texel = 1.0 / uResolution;
+        vec2 convDrift = vec2(
+          radial.x * 0.85 + radial.y * 0.55,
+          radial.y * 0.85 - radial.x * 0.45
+        ) * (uConvergencePx * 2.1 * edgeR2 * texel * 1.45);
+        vec2 degaussSwirl = vec2(
+          cos(uv.y * 8.0 + uDegaussPhase),
+          sin(uv.x * 8.0 - uDegaussPhase)
+        ) * (0.007 * uDegaussEnv);
+
+        vec2 rShift = caOffset + convDrift + degaussSwirl;
+        vec2 bShift = -caOffset - convDrift * 0.9 - degaussSwirl;
+
+        float rSample = texture2D(uScreenTex, clamp(contentUv + rShift, 0.0, 1.0)).r;
         float gSample = texture2D(uScreenTex, clamp(contentUv, 0.0, 1.0)).g;
-        float bSample = texture2D(uScreenTex, clamp(contentUv - caOffset, 0.0, 1.0)).b;
+        float bSample = texture2D(uScreenTex, clamp(contentUv + bShift, 0.0, 1.0)).b;
         vec3 baseColor = vec3(rSample, gSample, bSample);
 
-        // 3. Soft multi-tap bloom on bright pixels
-        vec2 texel = 1.0 / uResolution;
+        // Focus loss & warm-up softness (larger beam spot, worse in corners) + Moire filter
+        float totalSoft = uFocusSoftness * (0.55 + edgeR2 * 2.2) + uWarmupSoftness + uOsdMoire * 0.45;
+        if (totalSoft > 0.001) {
+          float radPx = totalSoft * 1.85;
+          vec3 blurCol = vec3(0.0);
+          blurCol += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * radPx, 0.0), 0.0, 1.0)).rgb;
+          blurCol += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * radPx, 0.0), 0.0, 1.0)).rgb;
+          blurCol += texture2D(uScreenTex, clamp(contentUv + vec2(0.0, texel.y * radPx), 0.0, 1.0)).rgb;
+          blurCol += texture2D(uScreenTex, clamp(contentUv - vec2(0.0, texel.y * radPx), 0.0, 1.0)).rgb;
+          blurCol *= 0.25;
+          baseColor = mix(baseColor, blurCol, clamp(totalSoft * 0.65, 0.0, 0.78));
+        }
+
+        // 4. Soft multi-tap bloom + extra aging halation on bright pixels
         vec3 bloom = vec3(0.0);
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 1.6, 0.0), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 1.6, 0.0), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(0.0, texel.y * 1.5), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(0.0, texel.y * 1.5), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4, texel.y * 2.1), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 2.4, texel.y * 2.1), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(-texel.x * 2.4, texel.y * 2.1), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4, -texel.y * 2.1), 0.0, 1.0)).rgb * 0.6;
+        float bloomSpread = 1.0 + uFocusSoftness * 0.85 + uExtraHalation * 0.6;
+        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
+        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
+        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(0.0, texel.y * 1.5 * bloomSpread), 0.0, 1.0)).rgb;
+        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(0.0, texel.y * 1.5 * bloomSpread), 0.0, 1.0)).rgb;
+        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
+        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
+        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(-texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
+        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, -texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
         bloom /= 6.4;
 
-        vec3 phosphorGlow = (baseColor + bloom * (uBloomStrength * 0.72)) * inContent;
+        float effectiveBloom = uBloomStrength * 0.72 + uExtraHalation * 0.34;
+        vec3 phosphorGlow = (baseColor + bloom * effectiveBloom) * inContent;
 
-        // Optional monochrome phosphor tint (used when F toggles tint ON in framebuffer mode)
+        // Optional monochrome phosphor tint (used in framebuffer monochrome modes)
         float monoLum = dot(phosphorGlow, vec3(0.2126, 0.7152, 0.0722));
         vec3 monoTinted = uPhosphorColor * (monoLum * 1.15);
         phosphorGlow = mix(phosphorGlow, monoTinted, uPhosphorTintStrength);
 
-        // 4. Soft sine-based horizontal scanlines:
-        //    Fixed screen-space density when uScanlineCount > 0 (zero moire at any SWF size),
-        //    otherwise locked to source rows (400 grid or 240 NES).
+        // Apply OSD Brightness / Contrast / Color Temp + Cathode Wear / Gun Imbalance to signal
+        phosphorGlow = max(vec3(0.0), (phosphorGlow - 0.5) * (uOsdContrast * uCathodeContrast) + 0.5 + uOsdBrightness);
+        if (uCathodeGamma > 1.001) {
+          phosphorGlow = pow(max(phosphorGlow, vec3(0.0001)), vec3(uCathodeGamma));
+        }
+        phosphorGlow *= uOsdColorGain * uGunBalance * uCathodeBrightness * uWarmupDim;
+        phosphorGlow *= (1.0 - uBlanking);
+
+        // 5. Composite Monitor OSD through the same CRT beam, focus & bloom pipeline
+        if (uOsdVisible > 0.5) {
+          vec2 osdTexel = vec2(1.0 / 640.0, 1.0 / 400.0);
+          vec3 osdGunScale = mix(vec3(1.0), uGunBalance * uCathodeBrightness, 0.45) * uWarmupDim * (1.0 - uBlanking);
+
+          vec4 osdR = texture2D(uOsdTex, clamp(tubeUv + rShift, 0.0, 1.0));
+          vec4 osdG = texture2D(uOsdTex, clamp(tubeUv, 0.0, 1.0));
+          vec4 osdB = texture2D(uOsdTex, clamp(tubeUv + bShift, 0.0, 1.0));
+
+          vec3 osdBase = vec3(
+            mix(phosphorGlow.r, osdR.r * osdGunScale.r, osdR.a),
+            mix(phosphorGlow.g, osdG.g * osdGunScale.g, osdG.a),
+            mix(phosphorGlow.b, osdB.b * osdGunScale.b, osdB.a)
+          );
+
+          if (totalSoft > 0.001) {
+            float radPx = totalSoft * 1.85;
+            vec4 t0 = texture2D(uOsdTex, clamp(tubeUv + vec2(osdTexel.x * radPx, 0.0), 0.0, 1.0));
+            vec4 t1 = texture2D(uOsdTex, clamp(tubeUv - vec2(osdTexel.x * radPx, 0.0), 0.0, 1.0));
+            vec4 t2 = texture2D(uOsdTex, clamp(tubeUv + vec2(0.0, osdTexel.y * radPx), 0.0, 1.0));
+            vec4 t3 = texture2D(uOsdTex, clamp(tubeUv - vec2(0.0, osdTexel.y * radPx), 0.0, 1.0));
+            vec3 osdBlur = (
+              mix(phosphorGlow, t0.rgb * osdGunScale, t0.a) +
+              mix(phosphorGlow, t1.rgb * osdGunScale, t1.a) +
+              mix(phosphorGlow, t2.rgb * osdGunScale, t2.a) +
+              mix(phosphorGlow, t3.rgb * osdGunScale, t3.a)
+            ) * 0.25;
+            osdBase = mix(osdBase, osdBlur, clamp(totalSoft * 0.65, 0.0, 0.78));
+          }
+
+          vec3 osdBloom = vec3(0.0);
+          vec4 b0 = texture2D(uOsdTex, clamp(tubeUv + vec2(osdTexel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0));
+          vec4 b1 = texture2D(uOsdTex, clamp(tubeUv - vec2(osdTexel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0));
+          vec4 b2 = texture2D(uOsdTex, clamp(tubeUv + vec2(0.0, osdTexel.y * 1.5 * bloomSpread), 0.0, 1.0));
+          vec4 b3 = texture2D(uOsdTex, clamp(tubeUv - vec2(0.0, osdTexel.y * 1.5 * bloomSpread), 0.0, 1.0));
+          vec4 b4 = texture2D(uOsdTex, clamp(tubeUv + vec2(osdTexel.x * 2.4 * bloomSpread, osdTexel.y * 2.1 * bloomSpread), 0.0, 1.0));
+          vec4 b5 = texture2D(uOsdTex, clamp(tubeUv - vec2(osdTexel.x * 2.4 * bloomSpread, osdTexel.y * 2.1 * bloomSpread), 0.0, 1.0));
+          vec4 b6 = texture2D(uOsdTex, clamp(tubeUv + vec2(-osdTexel.x * 2.4 * bloomSpread, osdTexel.y * 2.1 * bloomSpread), 0.0, 1.0));
+          vec4 b7 = texture2D(uOsdTex, clamp(tubeUv + vec2(osdTexel.x * 2.4 * bloomSpread, -osdTexel.y * 2.1 * bloomSpread), 0.0, 1.0));
+          osdBloom += (b0.rgb * b0.a + b1.rgb * b1.a + b2.rgb * b2.a + b3.rgb * b3.a);
+          osdBloom += (b4.rgb * b4.a + b5.rgb * b5.a + b6.rgb * b6.a + b7.rgb * b7.a) * 0.6;
+          osdBloom = (osdBloom / 6.4) * osdGunScale;
+
+          phosphorGlow = osdBase + osdBloom * effectiveBloom;
+        }
+
+        // 6. Soft sine-based horizontal scanlines (beam spot softens scanline gaps with age)
         float isDynamicScan = step(0.5, uScanlineCount);
         float scanRows = mix(uResolution.y, uScanlineCount, isDynamicScan);
         float scanStr = mix(uScanlineStrength, min(uScanlineStrength, 0.11), isDynamicScan);
+        scanStr *= (1.0 - clamp(uFocusSoftness * 0.55 + uOsdMoire * 0.35, 0.0, 0.72));
         float rowCoord = uv.y * scanRows;
         float rowDeriv = fwidth(rowCoord);
         float scanAA = 1.0 - smoothstep(0.42, 0.88, rowDeriv);
@@ -297,7 +634,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         float scanFactor = 1.0 - scanStr * (1.0 - scanWave) * scanAA;
         phosphorGlow *= scanFactor;
 
-        // 5. Very faint soft RGB triad mask (5-8% max, Nyquist-safe)
+        // 7. Very faint soft RGB triad mask (Nyquist-safe)
         float triadCols = mix(uResolution.x * 0.65, 480.0 * 0.65, isDynamicScan);
         float colCoord = uv.x * triadCols;
         float triadAA = 1.0 - smoothstep(0.4, 0.85, fwidth(colCoord));
@@ -309,7 +646,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         ));
         phosphorGlow *= triad;
 
-        // 6. Gentle flicker (1-2%) + faint wide slow rolling brightness band
+        // 8. Gentle flicker + faint slow rolling brightness band + failing cap hum bar darkening
         float flicker = 1.0 + uFlickerAmount * (
           sin(uTime * 19.3) * 0.55 +
           sin(uTime * 37.1) * 0.30 +
@@ -318,27 +655,74 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         float rollPos = fract(uTime * 0.11);
         float rollDist = abs(fract(uv.y - rollPos + 0.5) - 0.5);
         float rollingBand = 1.0 + uRollingBandStrength * smoothstep(0.24, 0.0, rollDist);
-        phosphorGlow *= flicker * rollingBand;
+        float humDark = 1.0 - humBand * 0.24;
+        phosphorGlow *= flicker * rollingBand * humDark;
+
+        // 9. Persistent Phosphor Burn-In (accumulated offscreen buffer, hidden at age=0)
+        if (uBurnInStrength > 0.001) {
+          float burnVal = texture2D(uBurnInTex, clamp(uv, 0.0, 1.0)).r;
+          // Exhausted phosphor dims bright areas slightly and leaves faint ghost stain
+          phosphorGlow *= (1.0 - burnVal * 0.24 * uBurnInStrength);
+          vec3 ghostTint = mix(vec3(0.78, 0.82, 0.68), uPhosphorColor, uPhosphorTintStrength);
+          phosphorGlow += ghostTint * (burnVal * 0.095 * uBurnInStrength);
+        }
+
+        // 10. Colour purity patches (magnetised greenish/magenta edge blotches, reduced by Degauss)
+        if (uPurityStrength > 0.001) {
+          float cornerMask = smoothstep(0.08, 0.48, edgeR2);
+          float pA = sin(uv.x * 7.3 + uv.y * 5.1 + 0.8) * cos(uv.x * 4.2 - uv.y * 6.4);
+          float pB = cos(uv.x * 6.1 - uv.y * 4.7 + 2.1) * sin(uv.x * 3.8 + uv.y * 7.2);
+          vec3 purityShift = vec3(
+            1.0 + (pA * 0.22 - pB * 0.14) * cornerMask * uPurityStrength,
+            1.0 + (-pA * 0.18 + pB * 0.24) * cornerMask * uPurityStrength,
+            1.0 + (pB * 0.22 + pA * 0.10) * cornerMask * uPurityStrength
+          );
+          phosphorGlow *= clamp(purityShift, 0.55, 1.45);
+        }
+
+        // 11. Arcing / dust crackle sparks near edges at high age
+        if (uSparkStrength > 0.001) {
+          float edgeBand = smoothstep(0.22, 0.48, edgeR2);
+          vec2 sparkCell = floor(uv * vec2(120.0, 80.0));
+          float tSlot = floor(uTime * 18.0);
+          float rnd = hash21(sparkCell + vec2(tSlot * 13.7, tSlot * 7.3));
+          float spark = step(1.0 - uSparkStrength * 0.0014 * edgeBand, rnd);
+          phosphorGlow += vec3(0.95, 0.98, 1.0) * spark * 0.85;
+        }
 
         // Apply power window, collapse beam flare, and flash glow
         vec3 beamHue = mix(vec3(0.85, 0.92, 1.0), uPhosphorColor, 0.55);
         phosphorGlow = phosphorGlow * powerWindow + beamHue * beamFlare * 1.5;
-        vec3 flashHue = mix(vec3(1.0, 0.88, 0.65), uPhosphorColor, max(uPhosphorTintStrength, step(uResolution.x, 300.0) < 0.0 ? 0.0 : 0.0));
+        vec3 flashHue = mix(vec3(1.0, 0.88, 0.65), uPhosphorColor, 0.0);
         phosphorGlow += flashHue * uFlash * 0.14 * powerWindow;
 
         // Subtle dark glass base phosphor tint
         vec3 tubeBase = vec3(0.012, 0.015, 0.013);
         vec3 screenLit = tubeBase * (0.2 + 0.8 * uTubeLit) + phosphorGlow;
 
-        // 7. Slight corner vignette
+        // 12. Slight corner vignette
         float vig = 1.0 - uVignetteStrength * pow(edgeR2 * 2.1, 1.35);
         screenLit *= clamp(vig, 0.45, 1.0);
 
-        // 8. Faint glass reflection highlight in upper-left corner
+        // 13. Glass surface wear: dust/grime film, micro-scratches, fingerprints/smudges, anti-glare wear
+        vec4 wear = texture2D(uGlassWearMap, uv);
+        if (uGlassWear > 0.001) {
+          float dust = wear.r * uGlassWear;
+          float scratches = wear.g * uGlassWear;
+          float smudge = wear.b * uGlassWear;
+          // Dust gently reduces contrast and scatters ambient light
+          screenLit = screenLit * (1.0 - dust * 0.22) + vec3(0.045, 0.044, 0.040) * dust * (0.35 + uAvgBrightness * 0.9);
+          // Micro-scratches & oily smudges catch screen glow
+          screenLit += vec3(0.14, 0.15, 0.14) * scratches * (0.12 + uAvgBrightness * 0.65);
+          screenLit += vec3(0.07, 0.075, 0.068) * smudge * (0.18 + uAvgBrightness * 0.55);
+        }
+
+        // 14. Glass reflection highlight in upper-left corner (modulated by patchy anti-glare wear)
         vec2 reflPos = uv - vec2(0.16, 0.84);
         float reflShape = exp(-dot(reflPos * vec2(1.4, 2.3), reflPos * vec2(1.4, 2.3)) * 18.0);
         float reflStreak = exp(-pow((uv.x * 0.7 + (1.0 - uv.y) * 1.1) - 0.24, 2.0) * 55.0) * smoothstep(0.55, 0.95, uv.y) * smoothstep(0.55, 0.05, uv.x);
-        float glassReflect = (reflShape * 0.65 + reflStreak * 0.55) * uGlassReflectionStrength;
+        float agMod = 1.0 + wear.a * uGlassWear * 1.45;
+        float glassReflect = (reflShape * 0.65 + reflStreak * 0.55) * uGlassReflectionStrength * agMod;
         screenLit += vec3(0.75, 0.85, 0.80) * glassReflect;
 
         screenLit *= glassMask;
@@ -361,15 +745,21 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
     mesh,
     updateTexture: (
       renderer,
-      _dt,
+      dt,
       elapsed,
       power,
       phosphorMode,
       flashIntensity,
       framebuffer,
-      dynamicCanvas = null
+      dynamicCanvas = null,
+      osd = null,
+      aging = null,
+      avgBrightness = 0
     ) => {
       const prevTarget = renderer.getRenderTarget();
+      let activeRawTex: THREE.Texture = rawTexture;
+      let activeBounds: [number, number, number, number] = [0, 0, 1, 1];
+      let activeTint = 0.0;
 
       if (dynamicCanvas && dynamicCanvas.width > 0 && dynamicCanvas.height > 0) {
         const dw = Math.max(1, Math.round(dynamicCanvas.width));
@@ -417,13 +807,17 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         dynRtA = dynRtB!;
         dynRtB = tmp;
 
-        const [bx0, by0, bx1, by1] = computeContentBounds(dw, dh, dynamicCanvas.fitMode);
+        const bounds = computeContentBounds(dw, dh, dynamicCanvas.fitMode);
+        activeBounds = bounds;
+        activeRawTex = dynTexture;
+        activeTint = dynamicCanvas.phosphorTint ? 1.0 : 0.0;
+
         screenMat.uniforms.uScreenTex.value = dynRtA.texture;
         screenMat.uniforms.uResolution.value.set(dw, dh);
-        screenMat.uniforms.uContentBounds.value.set(bx0, by0, bx1, by1);
+        screenMat.uniforms.uContentBounds.value.set(bounds[0], bounds[1], bounds[2], bounds[3]);
         screenMat.uniforms.uScanlineCount.value = dynamicCanvas.scanlineCount ?? 360;
         screenMat.uniforms.uBloomStrength.value = CRT_CONFIG.bloomStrength;
-        screenMat.uniforms.uPhosphorTintStrength.value = dynamicCanvas.phosphorTint ? 1.0 : 0.0;
+        screenMat.uniforms.uPhosphorTintStrength.value = activeTint;
       } else if (framebuffer) {
         if (framebuffer.width !== fbWidth || framebuffer.height !== fbHeight) {
           fbWidth = framebuffer.width;
@@ -475,13 +869,18 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
           fbRtB.texture.magFilter = wantedFilter;
           fbRtB.texture.needsUpdate = true;
         }
+
+        activeRawTex = fbTexture;
+        activeBounds = [0, 0, 1, 1];
+        activeTint = framebuffer.phosphorTint ? 1.0 : 0.0;
+
         screenMat.uniforms.uScreenTex.value = fbRtA.texture;
         screenMat.uniforms.uResolution.value.set(framebuffer.width, framebuffer.height);
         screenMat.uniforms.uContentBounds.value.set(0, 0, 1, 1);
         screenMat.uniforms.uScanlineCount.value = 0;
         screenMat.uniforms.uBloomStrength.value =
           CRT_CONFIG.bloomStrength * (framebuffer.bloomScale ?? 1.0);
-        screenMat.uniforms.uPhosphorTintStrength.value = framebuffer.phosphorTint ? 1.0 : 0.0;
+        screenMat.uniforms.uPhosphorTintStrength.value = activeTint;
       } else {
         rawTexture.needsUpdate = true;
         if (firstGridFrame) {
@@ -502,6 +901,10 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         gridRtA = gridRtB;
         gridRtB = tmp;
 
+        activeRawTex = rawTexture;
+        activeBounds = [0, 0, 1, 1];
+        activeTint = 0.0;
+
         screenMat.uniforms.uScreenTex.value = gridRtA.texture;
         screenMat.uniforms.uResolution.value.set(
           CRT_CONFIG.canvasWidth,
@@ -513,6 +916,115 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         screenMat.uniforms.uPhosphorTintStrength.value = 0.0;
       }
 
+      // Accumulate static phosphor exposure into offscreen burn-in buffer (never cleared on age=0)
+      if (firstBurnFrame) {
+        firstBurnFrame = false;
+        renderer.setRenderTarget(burnInRtA);
+        renderer.clearColor();
+        renderer.setRenderTarget(burnInRtB);
+        renderer.clearColor();
+      }
+      burnInMat.uniforms.uSignalTex.value = activeRawTex;
+      burnInMat.uniforms.uPrevBurnTex.value = burnInRtA.texture;
+      burnInMat.uniforms.uBounds.value.set(
+        activeBounds[0],
+        activeBounds[1],
+        activeBounds[2],
+        activeBounds[3]
+      );
+      burnInMat.uniforms.uPhosphorTintStrength.value = activeTint;
+      burnInMat.uniforms.uRate.value = power.tubeLit > 0.2 ? Math.min(0.05, dt * 0.022) : 0.0;
+      burnInMat.uniforms.uDecay.value = dt * 0.0004;
+      renderer.setRenderTarget(burnInRtB);
+      renderer.render(burnInScene, burnInCam);
+      renderer.setRenderTarget(prevTarget);
+      const tmpBurn = burnInRtA;
+      burnInRtA = burnInRtB;
+      burnInRtB = tmpBurn;
+      screenMat.uniforms.uBurnInTex.value = burnInRtA.texture;
+
+      // Update OSD overlay texture when dirty
+      if (osd) {
+        screenMat.uniforms.uOsdVisible.value = osd.visible ? 1.0 : 0.0;
+        if (osd.canvas) {
+          if (osdCanvasRef !== osd.canvas) {
+            osdCanvasRef = osd.canvas;
+            osdCanvasTexture?.dispose();
+            osdCanvasTexture = new THREE.CanvasTexture(osd.canvas);
+            osdCanvasTexture.minFilter = THREE.NearestFilter;
+            osdCanvasTexture.magFilter = THREE.NearestFilter;
+            osdCanvasTexture.wrapS = THREE.ClampToEdgeWrapping;
+            osdCanvasTexture.wrapT = THREE.ClampToEdgeWrapping;
+            osdCanvasTexture.generateMipmaps = false;
+            osdCanvasTexture.anisotropy = 1;
+            osdCanvasTexture.colorSpace = THREE.NoColorSpace;
+          }
+          if (osd.dirty && osdCanvasTexture) {
+            osdCanvasTexture.needsUpdate = true;
+          }
+          if (osdCanvasTexture) {
+            screenMat.uniforms.uOsdTex.value = osdCanvasTexture;
+          }
+        } else {
+          screenMat.uniforms.uOsdTex.value = osdTexture;
+          if (osd.dirty && osd.pixels.length === osdBytes.length) {
+            osdBytes.set(osd.pixels);
+            osdTexture.needsUpdate = true;
+          }
+        }
+        const p = osd.params;
+        screenMat.uniforms.uOsdBrightness.value = p.brightnessOffset;
+        screenMat.uniforms.uOsdContrast.value = p.contrastScale;
+        screenMat.uniforms.uOsdPos.value.set(p.posOffset[0], p.posOffset[1]);
+        screenMat.uniforms.uOsdSize.value.set(p.sizeScale[0], p.sizeScale[1]);
+        screenMat.uniforms.uOsdPincushion.value = p.pincushion;
+        screenMat.uniforms.uOsdPinBalance.value = p.pinBalance;
+        screenMat.uniforms.uOsdTrapezoid.value = p.trapezoid;
+        screenMat.uniforms.uOsdParallelogram.value = p.parallelogram;
+        screenMat.uniforms.uOsdRotation.value = p.rotation;
+        screenMat.uniforms.uOsdColorGain.value.set(
+          p.colorGain[0],
+          p.colorGain[1],
+          p.colorGain[2]
+        );
+        screenMat.uniforms.uOsdMoire.value = p.moireAmount;
+      } else {
+        screenMat.uniforms.uOsdVisible.value = 0.0;
+      }
+
+      // Update Aging uniforms (strictly neutral when aging is null or age === 0)
+      if (aging) {
+        screenMat.uniforms.uAge.value = aging.age;
+        screenMat.uniforms.uCathodeBrightness.value = aging.cathodeBrightness;
+        screenMat.uniforms.uCathodeContrast.value = aging.cathodeContrast;
+        screenMat.uniforms.uCathodeGamma.value = aging.cathodeGamma;
+        screenMat.uniforms.uGunBalance.value.set(
+          aging.gunBalance[0],
+          aging.gunBalance[1],
+          aging.gunBalance[2]
+        );
+        screenMat.uniforms.uFocusSoftness.value = aging.focusSoftness;
+        screenMat.uniforms.uExtraHalation.value = aging.extraHalation;
+        screenMat.uniforms.uBurnInStrength.value = aging.burnInStrength;
+        screenMat.uniforms.uConvergencePx.value = aging.convergencePx;
+        screenMat.uniforms.uPurityStrength.value = aging.purityStrength;
+        screenMat.uniforms.uHvSagAmount.value = aging.hvSagAmount;
+        screenMat.uniforms.uAvgBrightness.value = avgBrightness;
+        screenMat.uniforms.uCapWobble.value = aging.capWobble;
+        screenMat.uniforms.uHumBarStrength.value = aging.humBarStrength;
+        screenMat.uniforms.uSyncHiccup.value = aging.syncHiccup;
+        screenMat.uniforms.uGeoDrift.value = aging.geoDrift;
+        screenMat.uniforms.uSparkStrength.value = aging.sparkStrength;
+        screenMat.uniforms.uGlassWear.value = aging.glassWear;
+        screenMat.uniforms.uWarmupDim.value = aging.warmupDim;
+        screenMat.uniforms.uWarmupShrink.value = aging.warmupShrink;
+        screenMat.uniforms.uWarmupSoftness.value = aging.warmupSoftness;
+        screenMat.uniforms.uDegaussEnv.value = aging.degaussEnvelope;
+        screenMat.uniforms.uDegaussPhase.value = aging.degaussPhase;
+        screenMat.uniforms.uBlanking.value = aging.blanking;
+        screenMat.uniforms.uSyncRoll.value = aging.syncRoll;
+      }
+
       screenMat.uniforms.uTime.value = elapsed;
       screenMat.uniforms.uAperture.value.set(power.apertureX, power.apertureY);
       screenMat.uniforms.uBeamGlow.value = power.beamGlow;
@@ -521,19 +1033,27 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
 
       const pal = PHOSPHOR_PALETTES[phosphorMode];
       screenMat.uniforms.uPhosphorColor.value.setRGB(pal.rgb[0], pal.rgb[1], pal.rgb[2]);
+      burnInMat.uniforms.uPhosphorColor.value.setRGB(pal.rgb[0], pal.rgb[1], pal.rgb[2]);
     },
     dispose: () => {
       rawTexture.dispose();
       fbTexture.dispose();
+      osdTexture.dispose();
+      osdCanvasTexture?.dispose();
+      glassWearMap.dispose();
       dynTexture?.dispose();
       gridRtA.dispose();
       gridRtB.dispose();
       fbRtA.dispose();
       fbRtB.dispose();
+      burnInRtA.dispose();
+      burnInRtB.dispose();
       dynRtA?.dispose();
       dynRtB?.dispose();
       persistQuad.geometry.dispose();
       persistMat.dispose();
+      burnInQuad.geometry.dispose();
+      burnInMat.dispose();
       screenGeo.dispose();
       screenMat.dispose();
     },

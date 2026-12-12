@@ -4,6 +4,12 @@ import type { GameModule } from './gameInterface';
 import type { CharGrid } from './grid';
 import type { InputState } from './input';
 
+import {
+  DEFAULT_SYSTEM_SETTINGS,
+  getTypingIntervalSec,
+  type DosSystemSettings,
+} from '../crt/agingUniforms';
+
 export type ShellMode = 'standby' | 'boot' | 'launcher' | 'game';
 
 export interface LauncherCallbacks {
@@ -13,6 +19,8 @@ export interface LauncherCallbacks {
   triggerPowerOn?: () => void;
   triggerPowerOff?: (onComplete: () => void) => void;
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
+  onOsdToggle?: () => void;
+  getSystemSettings?: () => DosSystemSettings;
 }
 
 const BOOT_DEVICE_LINES = [
@@ -89,8 +97,33 @@ export class DosLauncher {
     }
   }
 
+  private getSettings(): DosSystemSettings {
+    return this.callbacks.getSystemSettings?.() ?? DEFAULT_SYSTEM_SETTINGS;
+  }
+
+  private playKeyClick(): void {
+    if (this.getSettings().keyClickEnabled) {
+      this.audio.playKeyClick();
+    }
+  }
+
   public powerOnFromStandby(): boolean {
     if (this.mode !== 'standby') return false;
+
+    const settings = this.getSettings();
+    if (!settings.bootSequenceEnabled) {
+      this.mode = 'launcher';
+      if (!this.audio.hasAudioSupport() || this.audio.isRunning()) {
+        this.playKeyClick();
+      } else {
+        void this.audio.unlock('power-on').then(() => {
+          this.playKeyClick();
+        });
+      }
+      this.callbacks.triggerPowerOn?.();
+      this.callbacks.onModeChange?.('launcher', null);
+      return true;
+    }
 
     this.mode = 'boot';
     this.bootElapsed = 0;
@@ -107,12 +140,12 @@ export class DosLauncher {
     // otherwise wait for audioContext.resume() promise before playing boot ticks & beeps.
     if (!this.audio.hasAudioSupport() || this.audio.isRunning()) {
       this.bootAudioReady = true;
-      this.audio.playKeyClick();
+      this.playKeyClick();
     } else {
       this.bootAudioReady = false;
       void this.audio.unlock('power-on').then(() => {
         this.bootAudioReady = true;
-        this.audio.playKeyClick();
+        this.playKeyClick();
       });
     }
 
@@ -176,13 +209,26 @@ export class DosLauncher {
       return;
     }
 
-    // Global phosphor / mute toggles (M toggles master audio outside games that reserve M for controls/search)
+    // Global OSD toggle (F10 anytime, or M when not in a game)
+    if (
+      this.callbacks.onOsdToggle &&
+      (input.has('toggleOsd') || (input.wasCodeJustPressed('KeyM') && this.mode !== 'game'))
+    ) {
+      this.callbacks.onOsdToggle();
+      return;
+    }
+
+    // Global phosphor / mute toggles
     if (input.has('toggleColor') && this.mode !== 'game') {
       this.callbacks.onPhosphorToggle?.();
-      this.audio.playKeyClick();
+      this.playKeyClick();
     }
     const allowGlobalMute =
-      this.mode !== 'game' || this.activeGame?.id === 'crypt' || this.activeGame?.id === 'deepdig';
+      this.mode === 'game'
+        ? this.activeGame?.id === 'crypt' ||
+          this.activeGame?.id === 'deepdig' ||
+          this.activeGame?.id === 'aquarium'
+        : !input.wasCodeJustPressed('KeyM');
     if (input.has('toggleMute') && allowGlobalMute) {
       this.audio.toggle();
     }
@@ -229,6 +275,9 @@ export class DosLauncher {
     } else if (input.has('num6') && this.games.length >= 6) {
       this.selectedIndex = 5;
       this.launchSelected();
+    } else if (input.has('num7') && this.games.length >= 7) {
+      this.selectedIndex = 6;
+      this.launchSelected();
     } else if (input.has('confirm')) {
       this.launchSelected();
     }
@@ -239,7 +288,7 @@ export class DosLauncher {
 
     // Allow skipping boot on Enter/Space/Esc
     if (input.has('confirm') || input.has('cancel')) {
-      this.audio.playKeyClick();
+      this.playKeyClick();
       this.skipBoot();
       return;
     }
@@ -275,11 +324,16 @@ export class DosLauncher {
         this.typeTimer = 0;
       }
     } else if (this.bootStage === 'typing') {
-      this.typeTimer += dt;
-      if (this.typeTimer >= 0.085 && this.typedChars < PROMPT_COMMAND.length) {
-        this.typeTimer = 0;
-        this.typedChars++;
-        this.audio.playKeyClick();
+      const interval = getTypingIntervalSec(this.getSettings().typingSpeed);
+      if (interval <= 0) {
+        this.typedChars = PROMPT_COMMAND.length;
+      } else {
+        this.typeTimer += dt;
+        if (this.typeTimer >= interval && this.typedChars < PROMPT_COMMAND.length) {
+          this.typeTimer = 0;
+          this.typedChars++;
+          this.playKeyClick();
+        }
       }
       if (this.typedChars >= PROMPT_COMMAND.length) {
         this.bootStage = 'pause';
@@ -418,7 +472,7 @@ export class DosLauncher {
     grid.text(
       4,
       23,
-      `[UP/DN] MOVE  [ENTER] RUN  [C] PHOSPHOR:${phosphorLabel}  [M] ${soundStatus}`,
+      `[UP/DN] MOVE  [ENTER] RUN  [C] PHOSPHOR:${phosphorLabel}  [M/F10] OSD  ${soundStatus}`,
       'normal'
     );
   }

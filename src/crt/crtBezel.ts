@@ -213,6 +213,8 @@ export function createCrtBezel(
       uGlossiness: { value: CRT_CONFIG.bezelGlossiness },
       uLightReach: { value: CRT_CONFIG.bezelLightReach },
       uPowerOn: { value: 0.0 },
+      uBezelYellowing: { value: 0.0 },
+      uAmbientGlowScale: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
       attribute vec2 aScreenUV;
@@ -249,6 +251,8 @@ export function createCrtBezel(
       uniform float uGlossiness;
       uniform float uLightReach;
       uniform float uPowerOn;
+      uniform float uBezelYellowing;
+      uniform float uAmbientGlowScale;
 
       varying vec2 vUv;
       varying vec2 vScreenUV;
@@ -261,6 +265,10 @@ export function createCrtBezel(
         // Sample procedural plastic albedo, roughness, and fine surface micro-bump
         vec3 plasticAlbedo = texture2D(uAlbedoMap, vUv * 2.2).rgb;
         float roughSample = texture2D(uRoughnessMap, vUv * 2.2).r;
+        // Subtle plastic yellowing/darkening & matte wear with age (material only)
+        vec3 agedPlastic = plasticAlbedo * vec3(1.06, 1.01, 0.80) * 0.88 + vec3(0.035, 0.024, 0.004);
+        plasticAlbedo = mix(plasticAlbedo, agedPlastic, uBezelYellowing);
+        roughSample = mix(roughSample, min(0.92, roughSample + 0.14), uBezelYellowing);
         float bumpC = texture2D(uBumpMap, vUv * 3.5).r;
         float bumpX = texture2D(uBumpMap, vUv * 3.5 + vec2(0.004, 0.0)).r;
         float bumpY = texture2D(uBumpMap, vUv * 3.5 + vec2(0.0, 0.004)).r;
@@ -320,7 +328,7 @@ export function createCrtBezel(
         vec3 faceSpecular = (midLight * 0.9 + screenGlow * 1.2) * spec2 * 0.42 * uGlossiness * outerFalloff;
         vec3 rimBounce = (edgeLight * 0.5 + screenGlow) * fresnel * outerFalloff * 0.45;
 
-        vec3 color = (diffuse + lipSpecular + faceSpecular + rimBounce) * uPowerOn;
+        vec3 color = (diffuse + lipSpecular + faceSpecular + rimBounce) * uPowerOn * uAmbientGlowScale;
 
         // Smooth fade to pure black at outer edge so no hard silhouette cuts against #000
         float outerMask = 1.0 - smoothstep(0.84, 1.0, vEdgeDist);

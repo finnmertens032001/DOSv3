@@ -20,8 +20,10 @@ export type InputAction =
   | 'num4'
   | 'num5'
   | 'num6'
+  | 'num7'
   | 'toggleColor'
-  | 'toggleMute';
+  | 'toggleMute'
+  | 'toggleOsd';
 
 export interface InputState {
   justPressed: Set<InputAction>;
@@ -61,9 +63,12 @@ const KEY_TO_ACTION: Record<string, InputAction> = {
   Numpad5: 'num5',
   Digit6: 'num6',
   Numpad6: 'num6',
+  Digit7: 'num7',
+  Numpad7: 'num7',
   KeyC: 'toggleColor',
   F2: 'toggleColor',
   KeyM: 'toggleMute',
+  F10: 'toggleOsd',
 };
 
 export class InputManager {
@@ -80,6 +85,10 @@ export class InputManager {
       this.queuedCodes.add(e.code);
     }
 
+    if (e.code === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+    }
+
     const action = KEY_TO_ACTION[e.code];
     if (action) {
       if (
@@ -88,7 +97,13 @@ export class InputManager {
         e.code === 'ArrowLeft' ||
         e.code === 'ArrowRight' ||
         e.code === 'Space' ||
-        e.code === 'F2'
+        e.code === 'PageUp' ||
+        e.code === 'PageDown' ||
+        e.code === 'Home' ||
+        e.code === 'End' ||
+        e.code === 'F1' ||
+        e.code === 'F2' ||
+        e.code === 'F10'
       ) {
         e.preventDefault();
       }

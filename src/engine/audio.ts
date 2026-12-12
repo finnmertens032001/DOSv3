@@ -337,13 +337,120 @@ export class RetroAudio {
     });
   }
 
+  private flybackOsc: OscillatorNode | null = null;
+  private humOsc: OscillatorNode | null = null;
+  private flybackGain: GainNode | null = null;
+  private humGain: GainNode | null = null;
+
+  public playOsdBlip(): void {
+    this.tone(980, 0.018, 'square', 0.06, 1180);
+  }
+
+  public playModeRelayClick(): void {
+    this.tone(190, 0.022, 'triangle', 0.14, 70);
+  }
+
+  public playDegaussThunk(): void {
+    if (!this.enabled) return;
+    const ctx = this.ensureContext();
+    if (!ctx || ctx.state !== 'running') return;
+    const t0 = ctx.currentTime;
+
+    // Heavy magnetic coil "THUNK"
+    const thumpOsc = ctx.createOscillator();
+    const thumpGain = ctx.createGain();
+    thumpOsc.type = 'triangle';
+    thumpOsc.frequency.setValueAtTime(118, t0);
+    thumpOsc.frequency.exponentialRampToValueAtTime(34, t0 + 0.16);
+    thumpGain.gain.setValueAtTime(0.001, t0);
+    thumpGain.gain.linearRampToValueAtTime(0.45, t0 + 0.008);
+    thumpGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.28);
+    thumpOsc.connect(thumpGain);
+    thumpGain.connect(this.masterGain ?? ctx.destination);
+    thumpOsc.start(t0);
+    thumpOsc.stop(t0 + 0.30);
+
+    // Decaying 60Hz + 120Hz degaussing coil hum over ~1.4s
+    const coilOsc = ctx.createOscillator();
+    const coilGain = ctx.createGain();
+    coilOsc.type = 'sawtooth';
+    coilOsc.frequency.setValueAtTime(60, t0);
+    coilGain.gain.setValueAtTime(0.001, t0);
+    coilGain.gain.linearRampToValueAtTime(0.12, t0 + 0.02);
+    coilGain.gain.exponentialRampToValueAtTime(0.0001, t0 + 1.35);
+
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(260, t0);
+
+    coilOsc.connect(lp);
+    lp.connect(coilGain);
+    coilGain.connect(this.masterGain ?? ctx.destination);
+    coilOsc.start(t0);
+    coilOsc.stop(t0 + 1.40);
+  }
+
+  public playStaticCrackle(): void {
+    this.tone(2400 + Math.random() * 1400, 0.012, 'sawtooth', 0.045, 700);
+  }
+
+  public updateFlybackHum(level01: number, poweredOn: boolean): void {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') return;
+
+    const active = poweredOn && this.enabled && level01 > 0.01;
+    if (active && (!this.flybackOsc || !this.humOsc)) {
+      try {
+        const fbOsc = ctx.createOscillator();
+        const fbGain = ctx.createGain();
+        fbOsc.type = 'sine';
+        fbOsc.frequency.setValueAtTime(15625, ctx.currentTime);
+        fbGain.gain.setValueAtTime(0, ctx.currentTime);
+        fbOsc.connect(fbGain);
+        fbGain.connect(this.masterGain ?? ctx.destination);
+        fbOsc.start();
+
+        const hOsc = ctx.createOscillator();
+        const hGain = ctx.createGain();
+        hOsc.type = 'sine';
+        hOsc.frequency.setValueAtTime(60, ctx.currentTime);
+        hGain.gain.setValueAtTime(0, ctx.currentTime);
+        hOsc.connect(hGain);
+        hGain.connect(this.masterGain ?? ctx.destination);
+        hOsc.start();
+
+        this.flybackOsc = fbOsc;
+        this.flybackGain = fbGain;
+        this.humOsc = hOsc;
+        this.humGain = hGain;
+      } catch {
+        return;
+      }
+    }
+
+    if (this.flybackGain && this.humGain) {
+      const targetFb = active ? level01 * 0.014 : 0;
+      const targetHum = active ? level01 * 0.022 : 0;
+      this.flybackGain.gain.setTargetAtTime(targetFb, ctx.currentTime, 0.06);
+      this.humGain.gain.setTargetAtTime(targetHum, ctx.currentTime, 0.06);
+    }
+  }
+
   public dispose(): void {
     this.detachUnlockListeners();
     try {
+      this.flybackOsc?.stop();
+      this.humOsc?.stop();
+      this.flybackGain?.disconnect();
+      this.humGain?.disconnect();
       this.masterGain?.disconnect();
     } catch {
       // Ignore disconnect errors
     }
+    this.flybackOsc = null;
+    this.humOsc = null;
+    this.flybackGain = null;
+    this.humGain = null;
     this.masterGain = null;
     if (this.ctx) {
       void this.ctx.close().catch(() => {});

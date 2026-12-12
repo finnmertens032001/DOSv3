@@ -3,7 +3,12 @@ import { CRT_CONFIG, type PhosphorMode } from '../config';
 import type { DynamicCanvasFrame, FramebufferFrame } from '../engine/gameInterface';
 import type { CharGrid } from '../engine/grid';
 import { createCrtBezel, SCREEN_HEIGHT, SCREEN_WIDTH } from './crtBezel';
-import { createCrtScreen, type CrtPowerRenderState } from './crtScreen';
+import {
+  createCrtScreen,
+  type CrtOsdRenderInput,
+  type CrtPowerRenderState,
+} from './crtScreen';
+import type { ComputedAgingUniforms } from './agingUniforms';
 import {
   createBezelProceduralMaps,
   renderGridToCanvas,
@@ -21,6 +26,8 @@ export interface CrtFrameOutput {
   grid: CharGrid;
   framebuffer: FramebufferFrame | null;
   dynamicCanvas?: DynamicCanvasFrame | null;
+  osd?: CrtOsdRenderInput | null;
+  aging?: ComputedAgingUniforms | null;
 }
 
 export interface CrtShellOptions {
@@ -67,6 +74,7 @@ export class CrtShell {
   private powerMode: 'on' | 'powering_on' | 'powering_off' = 'powering_on';
   private powerTimer = 0;
   private powerOffCallback: (() => void) | null = null;
+  private powerOffDurationScale = 1.0;
 
   private baseCameraZ = 9.2;
 
@@ -150,6 +158,10 @@ export class CrtShell {
     return this.phosphorMode;
   }
 
+  public getAvgBrightness(): number {
+    return this.lightSampler.avgBrightness;
+  }
+
   public triggerPowerOn(): void {
     this.powerOffCallback = null;
     this.powerMode = 'powering_on';
@@ -182,7 +194,9 @@ export class CrtShell {
 
     if (this.powerMode === 'powering_off') {
       this.powerTimer += dt;
-      const dur = Math.max(0.1, CRT_CONFIG.powerOffDuration);
+      const baseDur = Math.max(0.1, CRT_CONFIG.powerOffDuration);
+      const scale = Math.max(1.0, this.powerOffDurationScale);
+      const dur = baseDur * scale;
       const p = Math.min(1, this.powerTimer / dur);
 
       if (p >= 1) {
@@ -199,9 +213,13 @@ export class CrtShell {
         };
       }
 
-      // First half: vertical collapses to a horizontal line
-      if (p < 0.52) {
-        const t = p / 0.52;
+      // Collapse timeline: on aged tubes, the center dot lingers longer after collapse
+      const collapseEnd = 1.0 / scale;
+      const lineEnd = collapseEnd * 0.52;
+
+      // Phase 1: vertical collapses to a horizontal line
+      if (p < lineEnd) {
+        const t = p / lineEnd;
         const ease = t * t;
         return {
           apertureX: 0.52,
@@ -211,14 +229,25 @@ export class CrtShell {
         };
       }
 
-      // Second half: horizontal line shrinks to a fading center dot
-      const t = (p - 0.52) / 0.48;
-      const ease = t * t;
+      // Phase 2: horizontal line shrinks to a center dot
+      if (p < collapseEnd) {
+        const t = (p - lineEnd) / Math.max(0.001, collapseEnd - lineEnd);
+        const ease = t * t;
+        return {
+          apertureX: 0.52 * (1 - ease) + 0.006 * ease,
+          apertureY: 0.007,
+          beamGlow: 1 - t * 0.55,
+          tubeLit: 0.35 * (1 - t),
+        };
+      }
+
+      // Phase 3 (aged tubes only): center phosphor dot lingers and slowly fades
+      const lingerT = (p - collapseEnd) / Math.max(0.001, 1.0 - collapseEnd);
       return {
-        apertureX: 0.52 * (1 - ease) + 0.006 * ease,
-        apertureY: 0.007,
-        beamGlow: 1 - t * 0.75,
-        tubeLit: 0.35 * (1 - t),
+        apertureX: 0.006,
+        apertureY: 0.006,
+        beamGlow: 0.45 * Math.pow(1 - lingerT, 1.4),
+        tubeLit: 0.0,
       };
     }
 
@@ -309,8 +338,20 @@ export class CrtShell {
     const powerState = this.computePowerState(dt);
 
     // Step Layer 2/3 game & render to DynamicCanvas, Framebuffer, or CharGrid
-    const { grid, framebuffer, dynamicCanvas = null } = this.onFrame(dt);
+    const {
+      grid,
+      framebuffer,
+      dynamicCanvas = null,
+      osd = null,
+      aging = null,
+    } = this.onFrame(dt);
     grid.decayFlash(dt);
+
+    if (aging) {
+      this.powerOffDurationScale = aging.powerOffDurationScale;
+    } else {
+      this.powerOffDurationScale = 1.0;
+    }
 
     const desiredCursor = dynamicCanvas?.hideCursor ? 'none' : '';
     if (this.renderer.domElement.style.cursor !== desiredCursor) {
@@ -336,7 +377,7 @@ export class CrtShell {
       this.lightSampler.update(this.gameCanvas, dt);
     }
 
-    // Update CRT screen shader + persistence buffer
+    // Update CRT screen shader + persistence + burn-in + OSD + aging uniforms
     const activeFlash = dynamicCanvas
       ? dynFlash
       : framebuffer
@@ -350,14 +391,19 @@ export class CrtShell {
       this.phosphorMode,
       activeFlash,
       framebuffer,
-      dynamicCanvas
+      dynamicCanvas,
+      osd,
+      aging,
+      this.lightSampler.avgBrightness
     );
 
-    // Feed real-time screen light to plastic bezel (the ONLY light source)
+    // Feed real-time screen light & subtle material aging to plastic bezel (the ONLY light source)
     const bezelUniforms = this.bezel.material.uniforms;
     bezelUniforms.uAvgBrightness.value = this.lightSampler.avgBrightness;
     bezelUniforms.uDominantColor.value.copy(this.lightSampler.dominantColor);
     bezelUniforms.uPowerOn.value = Math.min(1, powerState.tubeLit * 1.4);
+    bezelUniforms.uBezelYellowing.value = aging ? aging.bezelYellowing : 0.0;
+    bezelUniforms.uAmbientGlowScale.value = aging ? aging.ambientGlowScale : 1.0;
 
     // Very subtle front-camera breathing/sway (a few pixels at most)
     const sway = CRT_CONFIG.cameraSwayAmount;
