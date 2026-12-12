@@ -18,6 +18,7 @@ import { RetroAudio } from './engine/audio';
 import { CharGrid } from './engine/grid';
 import { InputManager } from './engine/input';
 import { DosLauncher, type ShellMode } from './engine/launcher';
+import { TextModeManager } from './engine/textMode';
 import { CryptOfEchoesGame } from './games/cryptOfEchoes/game';
 import { CryptOfEchoes2Game } from './games/cryptOfEchoes2/game';
 import { NesPlayerGame } from './games/nesPlayer/game';
@@ -25,6 +26,7 @@ import { UniverseSim1989Game } from './games/universeSim1989/game';
 import { Chess3dGame } from './games/chess3d/game';
 import { FlashPlayerGame } from './games/flashPlayer/game';
 import { AsciiAquariumGame } from './games/asciiAquarium/game';
+import { LastSectorGame } from './games/lastSector/game';
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -43,7 +45,8 @@ export default function App() {
       autoParam === 'universe' ||
       autoParam === 'chess3d' ||
       autoParam === 'flash' ||
-      autoParam === 'aquarium';
+      autoParam === 'aquarium' ||
+      autoParam === 'lastsector';
 
     let currentPhosphor: PhosphorMode = CRT_CONFIG.defaultPhosphor;
     let systemSettings: DosSystemSettings = loadSystemSettings();
@@ -64,7 +67,22 @@ export default function App() {
     const chessGame = new Chess3dGame();
     const flashGame = new FlashPlayerGame();
     const aquariumGame = new AsciiAquariumGame();
-    const games = [cryptGame, crypt2Game, nesGame, universeGame, chessGame, flashGame, aquariumGame];
+    const lastSectorGame = new LastSectorGame();
+    const games = [
+      cryptGame,
+      crypt2Game,
+      nesGame,
+      universeGame,
+      chessGame,
+      flashGame,
+      aquariumGame,
+      lastSectorGame,
+    ];
+
+    const textModeManager = new TextModeManager(() => {
+      triggerModeResyncState(agingState);
+      audio.playModeRelayClick();
+    });
 
     let shell: CrtShell | null = null;
     let launcher: DosLauncher;
@@ -195,6 +213,10 @@ export default function App() {
           ds.floor = String(aquariumGame.core.save.fish.length);
           ds.phase = aquariumGame.core.screen;
           ds.state = aquariumGame.core.screen === 'setup' ? 'title' : 'playing';
+        } else if (activeId === 'lastsector') {
+          ds.floor = lastSectorGame.save.currentScene;
+          ds.phase = lastSectorGame.screen;
+          ds.state = lastSectorGame.screen === 'playing' ? 'playing' : 'title';
         }
       }
     };
@@ -220,6 +242,8 @@ export default function App() {
           syncDataset(launcher.mode, launcher.activeGame?.id ?? null);
         },
         getSystemSettings: () => systemSettings,
+        requestTextMode: (cols, rows, fontKey) =>
+          textModeManager.requestTextMode(cols, rows, fontKey).mode,
       },
       autoParam === '1'
     );
@@ -238,6 +262,9 @@ export default function App() {
       launcher.launchSelected(true);
     } else if (autoParam === 'aquarium') {
       launcher.selectedIndex = games.indexOf(aquariumGame);
+      launcher.launchSelected(true);
+    } else if (autoParam === 'lastsector') {
+      launcher.selectedIndex = games.indexOf(lastSectorGame);
       launcher.launchSelected(true);
     }
 
@@ -374,7 +401,9 @@ export default function App() {
                             : ''
                             : active?.id === 'aquarium'
                               ? String(aquariumGame.core.save.fish.length)
-                              : '';
+                              : active?.id === 'lastsector'
+                                ? lastSectorGame.save.currentScene
+                                : '';
             const pStr =
               active?.id === 'crypt'
                 ? cryptGame.core.phase
@@ -390,7 +419,9 @@ export default function App() {
                           ? flashGame.state
                           : active?.id === 'aquarium'
                             ? aquariumGame.core.screen
-                            : '';
+                            : active?.id === 'lastsector'
+                              ? lastSectorGame.screen
+                              : '';
             if (fStr !== lastFloor || pStr !== lastPhase) {
               lastFloor = fStr;
               lastPhase = pStr;

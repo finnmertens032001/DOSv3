@@ -1,8 +1,10 @@
 import type { PhosphorMode } from '../config';
 import type { RetroAudio } from './audio';
+import type { Cp437FontKey } from './cp437Fonts';
 import type { GameModule } from './gameInterface';
 import type { CharGrid } from './grid';
 import type { InputState } from './input';
+import type { TextModeSpec } from './textMode';
 
 import {
   DEFAULT_SYSTEM_SETTINGS,
@@ -21,6 +23,7 @@ export interface LauncherCallbacks {
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
   onOsdToggle?: () => void;
   getSystemSettings?: () => DosSystemSettings;
+  requestTextMode?: (cols: number, rows: number, fontKey?: Cp437FontKey) => TextModeSpec | null;
 }
 
 const BOOT_DEVICE_LINES = [
@@ -166,6 +169,7 @@ export class DosLauncher {
       this.activeGame.exit();
       this.activeGame = null;
     }
+    this.callbacks.requestTextMode?.(80, 25, 'vga9x16');
     this.mode = 'launcher';
     this.audio.playMenuMove();
     this.callbacks.onModeChange?.('launcher', null);
@@ -189,6 +193,8 @@ export class DosLauncher {
       triggerPowerOn: this.callbacks.triggerPowerOn,
       triggerPowerOff: this.callbacks.triggerPowerOff,
       clientToScreenUV: this.callbacks.clientToScreenUV,
+      requestTextMode: this.callbacks.requestTextMode,
+      getAgingValue: () => this.getSettings().age,
     });
     this.callbacks.onModeChange?.('game', chosen.id);
     return true;
@@ -227,7 +233,8 @@ export class DosLauncher {
       this.mode === 'game'
         ? this.activeGame?.id === 'crypt' ||
           this.activeGame?.id === 'deepdig' ||
-          this.activeGame?.id === 'aquarium'
+          this.activeGame?.id === 'aquarium' ||
+          this.activeGame?.id === 'lastsector'
         : !input.wasCodeJustPressed('KeyM');
     if (input.has('toggleMute') && allowGlobalMute) {
       this.audio.toggle();
@@ -277,6 +284,9 @@ export class DosLauncher {
       this.launchSelected();
     } else if (input.has('num7') && this.games.length >= 7) {
       this.selectedIndex = 6;
+      this.launchSelected();
+    } else if (input.has('num8') && this.games.length >= 8) {
+      this.selectedIndex = 7;
       this.launchSelected();
     } else if (input.has('confirm')) {
       this.launchSelected();

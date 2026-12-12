@@ -21,6 +21,7 @@ export type InputAction =
   | 'num5'
   | 'num6'
   | 'num7'
+  | 'num8'
   | 'toggleColor'
   | 'toggleMute'
   | 'toggleOsd';
@@ -65,6 +66,8 @@ const KEY_TO_ACTION: Record<string, InputAction> = {
   Numpad6: 'num6',
   Digit7: 'num7',
   Numpad7: 'num7',
+  Digit8: 'num8',
+  Numpad8: 'num8',
   KeyC: 'toggleColor',
   F2: 'toggleColor',
   KeyM: 'toggleMute',

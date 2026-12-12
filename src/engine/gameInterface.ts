@@ -1,6 +1,8 @@
 import type { RetroAudio } from './audio';
+import type { Cp437FontKey } from './cp437Fonts';
 import type { CharGrid } from './grid';
 import type { InputState } from './input';
+import type { TextModeSpec } from './textMode';
 
 /**
  * Optional 256x240 RGBA framebuffer returned by framebuffer-mode games (e.g. NES).
@@ -49,6 +51,8 @@ export interface GameContext {
   triggerPowerOn?: () => void;
   triggerPowerOff?: (onComplete: () => void) => void;
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
+  requestTextMode?: (cols: number, rows: number, fontKey?: Cp437FontKey) => TextModeSpec | null;
+  getAgingValue?: () => number;
 }
 
 export interface GameModule {
