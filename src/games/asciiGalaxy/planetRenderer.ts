@@ -1,6 +1,7 @@
+import type { AsciiDepthBuffer } from './camera3d';
 import type { AsciiCellBuffer } from './cellRenderer';
 import { GALAXY_CONFIG, VGA, type VgaColor } from './config';
-import { AU_M, SOLAR_LUM_W } from './coordinates';
+import { AU_M, SOLAR_LUM_W, SOLAR_MASS_KG, SOLAR_RADIUS_M } from './coordinates';
 import { computeOrbitalState } from './physics';
 import { NAMED_SURFACE_FEATURES, SATURN_RING_ZONES } from './planetMaps';
 import {
@@ -18,7 +19,7 @@ import {
   type SurfaceSample,
 } from './planetSurface';
 import type { SurfaceWorkerRequest, SurfaceWorkerResponse } from './planetSurfaceWorker';
-import type { MoonRecord, PlanetRecord, StarRecord } from './types';
+import type { MoonRecord, PlanetRecord, SelectionTarget, StarRecord } from './types';
 
 /**
  * ============================================================================
@@ -42,10 +43,17 @@ export interface ShadowSphere {
   y: number;
   z: number;
   radiusNorm: number; // occulter radius / rendered body radius
+  name?: string;
+}
+
+export interface EclipseStatus {
+  inShadowOf: string[];
+  castingShadowOn: string[];
 }
 
 export interface BodyViewMetrics {
   phasePct: number;
+  phaseAngleDeg: number;
   subSolarLatDeg: number;
   subSolarLonDeg: number;
   rotationLabel: string;
@@ -69,6 +77,8 @@ export interface DiscRenderOptions {
   parentDirWorld?: Vec3; // points from moon toward parent planet
   moonShadows?: ShadowSphere[];
   parentShadow?: ShadowSphere | null;
+  cameraBasis?: { R: Vec3; U: Vec3; C: Vec3 };
+  depthBuf?: { db: AsciiDepthBuffer; baseDepth: number };
 }
 
 function dot3(a: Vec3, b: Vec3): number {
@@ -366,16 +376,17 @@ function buildBodySpinBasis(
 }
 
 /**
- * Computes consistent Data Panel metrics (phase %, sub-solar lat/lon, rotation text, source tag).
+ * Computes consistent Data Panel metrics (phase %, phase angle, sub-solar lat/lon, rotation text, source tag).
  */
 export function computeBodyViewMetrics(
   desc: SurfaceBodyDescriptor,
   daysSinceJ2000: number,
   sunDirWorld: Vec3,
   isMoon: boolean,
-  parentDirWorld?: Vec3
+  parentDirWorld?: Vec3,
+  cameraBasisOverride?: { R: Vec3; U: Vec3; C: Vec3 }
 ): BodyViewMetrics {
-  const { C } = buildCameraBasis(isMoon, parentDirWorld);
+  const { C } = cameraBasisOverride ?? buildCameraBasis(isMoon, parentDirWorld);
   const { Bz, Bx, By } = buildBodySpinBasis(desc, daysSinceJ2000, parentDirWorld);
   const L = norm3(sunDirWorld);
 
@@ -385,6 +396,7 @@ export function computeBodyViewMetrics(
   const subSolarLonDeg = (Math.atan2(sunBy, sunBx) * 180) / Math.PI;
 
   const cosPhase = desc.kind === 'star' ? 1 : clamp(dot3(L, C), -1, 1);
+  const phaseAngleDeg = (Math.acos(cosPhase) * 180) / Math.PI;
   const phasePct = Math.round(((1 + cosPhase) * 0.5) * 100);
 
   let rotationLabel = '-';
@@ -405,6 +417,7 @@ export function computeBodyViewMetrics(
 
   return {
     phasePct,
+    phaseAngleDeg,
     subSolarLatDeg,
     subSolarLonDeg,
     rotationLabel,
@@ -439,6 +452,28 @@ function rayHitsSphere(origin: Vec3, dir: Vec3, center: Vec3, radiusNorm: number
   const c = ocX * ocX + ocY * ocY + ocZ * ocZ - radiusNorm * radiusNorm;
   if (c <= 0) return true;
   return b * b - c >= 0;
+}
+
+/**
+ * Evaluates umbra + penumbra shadow from an occluder sphere along sun direction `dir`.
+ * Returns 0 = full umbra, 1 = penumbra ring, 2 = unoccluded.
+ */
+function evalShadowUmbraPenumbra(
+  origin: Vec3,
+  dir: Vec3,
+  center: Vec3,
+  umbraR: number,
+  penumbraR: number
+): 0 | 1 | 2 {
+  const vx = center.x - origin.x;
+  const vy = center.y - origin.y;
+  const vz = center.z - origin.z;
+  const proj = vx * dir.x + vy * dir.y + vz * dir.z;
+  if (proj <= 0) return 2;
+  const d2 = vx * vx + vy * vy + vz * vz - proj * proj;
+  if (d2 <= umbraR * umbraR) return 0;
+  if (d2 <= penumbraR * penumbraR) return 1;
+  return 2;
 }
 
 function ringZoneAtRadius(
@@ -514,14 +549,43 @@ export function renderBodyDiscAndRings(
     parentDirWorld,
     moonShadows,
     parentShadow,
+    cameraBasis,
+    depthBuf,
   } = opts;
 
   const cellAspect = GALAXY_CONFIG.cellAspectRatio;
   const palette = getBodyPalette(desc);
-  const { R, U, C } = buildCameraBasis(isFocusedMoon, parentDirWorld);
+  const { R, U, C } = cameraBasis ?? buildCameraBasis(isFocusedMoon, parentDirWorld);
   const { Bz, Bx, By } = buildBodySpinBasis(desc, daysSinceJ2000, parentDirWorld);
   const L = norm3(sunDirWorld);
   const bodySeed = hashString32(desc.id);
+
+  // Sort/cap up to 12 nearest occluders for shadows & eclipses
+  const cappedShadows =
+    moonShadows && moonShadows.length > 12
+      ? [...moonShadows]
+          .sort((a, b) => a.x * a.x + a.y * a.y + a.z * a.z - (b.x * b.x + b.y * b.y + b.z * b.z))
+          .slice(0, 12)
+      : moonShadows;
+
+  const writeCell = (c: number, r: number, zNorm: number, ch: string, fg: VgaColor): void => {
+    if (depthBuf) {
+      depthBuf.db.put3D(
+        c,
+        r,
+        depthBuf.baseDepth + zNorm * radCols,
+        ch,
+        fg,
+        VGA.BLACK,
+        clipX0,
+        clipY0,
+        clipX1,
+        clipY1
+      );
+    } else {
+      buf.put(c, r, ch, fg, VGA.BLACK);
+    }
+  };
 
   // Ring bounds in columns (for bounding-box scan)
   const hasRings = desc.rings !== null && desc.rings.outerRadiusM / desc.radiusM > 1.05;
@@ -550,6 +614,8 @@ export function renderBodyDiscAndRings(
   const rDotBz = dot3(R, Bz);
   const uDotBz = dot3(U, Bz);
   const lDotBz = dot3(L, Bz);
+  const edgeOnRings = drawRings && Math.abs(denomRing) <= 0.08;
+  const ringPlaneLineNorm = Math.hypot(rDotBz, uDotBz);
 
   const atmThickness = desc.hasAtmosphere && radCols >= 3.5 ? Math.min(0.18, 1.05 / radCols) : 0;
   const isEarth = desc.id === 'sol_earth';
@@ -579,9 +645,9 @@ export function renderBodyDiscAndRings(
       const insideDisc = r2 <= rLimitSq;
       const nz = insideDisc ? Math.sqrt(Math.max(0, rLimitSq - r2)) / Math.sqrt(rLimitSq) : -1;
 
-      // 1. Check ring plane intersection (front & back arcs, exact occlusion)
+      // 1. Check ring plane intersection (front & back arcs, exact occlusion, plus edge-on thin line)
       let ringDrawn = false;
-      if (drawRings && Math.abs(denomRing) > 1e-4) {
+      if (drawRings && !edgeOnRings) {
         const zRing = -(px * rDotBz + pyUp * uDotBz) / denomRing;
         if (!insideDisc || zRing > nz) {
           const rx = px * R.x + pyUp * U.x + zRing * C.x;
@@ -598,7 +664,23 @@ export function renderBodyDiscAndRings(
                 ? VGA.DARK_GRAY
                 : rZone.color;
             const ringGlyph = inPlanetShadow ? '.' : rZone.glyph;
-            buf.put(col, row, ringGlyph, ringFg, VGA.BLACK);
+            writeCell(col, row, zRing, ringGlyph, ringFg);
+            ringDrawn = true;
+          }
+        }
+      } else if (edgeOnRings && ringPlaneLineNorm > 1e-4) {
+        // Side-on view: rings collapse cleanly to a crisp thin line across the equator & wings
+        const planeDist = Math.abs(px * rDotBz + pyUp * uDotBz) / ringPlaneLineNorm;
+        const halfCell = (0.55 * cellAspect) / Math.max(1.5, radCols);
+        const rSky = Math.sqrt(r2);
+        const rInner = desc.rings!.innerRadiusM / desc.radiusM;
+        if (planeDist <= halfCell && rSky <= ringOuterNorm && (insideDisc || rSky >= rInner * 0.8)) {
+          const edgeChord = Math.sqrt(Math.max(0, ringOuterNorm * ringOuterNorm - r2));
+          const zEdge = insideDisc ? Math.max(nz + 0.05, edgeChord * 0.5) : 0;
+          const rZone = ringZoneAtRadius(desc, Math.max(rInner, rSky));
+          if (rZone || !insideDisc) {
+            const lineFg = flatColorMode ? palette.flatColor : (rZone ? rZone.color : VGA.LIGHT_GRAY);
+            writeCell(col, row, zEdge, '-', lineFg);
             ringDrawn = true;
           }
         }
@@ -620,7 +702,7 @@ export function renderBodyDiscAndRings(
               const segs = Math.max(8, Math.min(36, Math.round(radCols * 0.9)));
               const bin = Math.floor(((Math.atan2(pyUp, px) + Math.PI) / (Math.PI * 2)) * segs * 2);
               if (bin % 2 === 0) {
-                buf.put(col, row, '.', flatColorMode ? palette.flatColor : palette.atmoRim, VGA.BLACK);
+                writeCell(col, row, 0.0, '.', flatColorMode ? palette.flatColor : palette.atmoRim);
               }
             }
           }
@@ -665,14 +747,14 @@ export function renderBodyDiscAndRings(
         }
       }
 
-      // 4. Lighting: Lambert + Limb Darkening + Ring Shadow + Eclipses
+      // 4. Lighting: Lambert + Limb Darkening + Ring Shadow + Eclipses (Umbra & Penumbra)
       const rawLambert = isStar ? 1.0 : dot3(nWorld, L);
       const limbDark = 0.52 + 0.48 * Math.pow(Math.max(0, nz), 0.42);
       const isLimbBand = radCols >= 3.5 && nz < 0.25;
       const isSelfLum = (sample.flags & SURFACE_FLAG_SELF_LUMINOUS) !== 0;
 
-      // Planet / ring shadow check on lit surface
       let shadowFactor = 1.0;
+      let isPenumbraRing = false;
       if (!isStar && rawLambert > 0.01) {
         // Ring shadow band cast onto planet
         if (drawRings && Math.abs(lDotBz) > 1e-4) {
@@ -688,32 +770,49 @@ export function renderBodyDiscAndRings(
             }
           }
         }
-        // Moon umbra shadow on planet (e.g. Io on Jupiter)
-        if (moonShadows && moonShadows.length > 0) {
-          for (let m = 0; m < moonShadows.length; m++) {
-            const ms = moonShadows[m]!;
+        // Moon / system occluder umbra + penumbra ring on planet (e.g. Io on Jupiter)
+        if (cappedShadows && cappedShadows.length > 0) {
+          for (let m = 0; m < cappedShadows.length; m++) {
+            const ms = cappedShadows[m]!;
             const umbraR = Math.max(ms.radiusNorm, 0.7 / Math.max(1, radCols));
-            if (rayHitsSphere(nWorld, L, ms, umbraR)) {
+            const penumbraR = umbraR + Math.max(ms.radiusNorm * 0.45, 0.9 / Math.max(1, radCols));
+            const sh = evalShadowUmbraPenumbra(nWorld, L, ms, umbraR, penumbraR);
+            if (sh === 0) {
               shadowFactor = 0.05;
               break;
+            } else if (sh === 1) {
+              shadowFactor = Math.min(shadowFactor, 0.42);
+              isPenumbraRing = true;
             }
           }
         }
         // Parent planet eclipse shadow on moon (lunar eclipse!)
-        if (parentShadow && rayHitsSphere(nWorld, L, parentShadow, parentShadow.radiusNorm)) {
-          shadowFactor = 0.06;
+        if (parentShadow) {
+          const pUmbra = parentShadow.radiusNorm;
+          const pPen = parentShadow.radiusNorm * 1.12;
+          const sh = evalShadowUmbraPenumbra(nWorld, L, parentShadow, pUmbra, pPen);
+          if (sh === 0) {
+            shadowFactor = 0.06;
+          } else if (sh === 1) {
+            shadowFactor = Math.min(shadowFactor, 0.38);
+            isPenumbraRing = true;
+          }
         }
       }
 
-      // Eclipse umbra renders as crisp dark umbra spot
+      // Eclipse umbra renders as crisp dark umbra spot in body's darkest ramp color
       if (shadowFactor < 0.1 && !isSelfLum) {
-        buf.put(col, row, '.', flatColorMode ? palette.flatColor : palette.night, VGA.BLACK);
+        writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : palette.night);
+        continue;
+      }
+      // Penumbra ring renders as '.' in dim ramp color
+      if (isPenumbraRing && !isSelfLum) {
+        writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : palette.limb);
         continue;
       }
 
       // Night side (for non-self-luminous surfaces)
       if (!isStar && rawLambert <= 0.02 && !isSelfLum) {
-        // Optional yellow city lights on populated Earth coastlines
         if (
           isEarth &&
           showCityLights &&
@@ -723,20 +822,19 @@ export function renderBodyDiscAndRings(
         ) {
           const cityHash = Math.abs(Math.sin(bx * 127.1 + by * 311.7 + bz * 74.7) * 43758.5453) % 1;
           if (cityHash > 0.74) {
-            buf.put(col, row, '.', flatColorMode ? palette.flatColor : VGA.YELLOW, VGA.BLACK);
+            writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : VGA.YELLOW);
             continue;
           }
         }
 
-        // Coherent sparse '.' stipple on night side (never checkerboard)
         const nightPattern = Math.sin(bx * 17.3 + by * 23.1 + bz * 19.7) * 0.5 + 0.5;
         const showDot = rawLambert > -0.14 || nightPattern > 0.42;
-        buf.put(
+        writeCell(
           col,
           row,
+          nz,
           showDot ? '.' : ' ',
-          flatColorMode ? palette.flatColor : palette.night,
-          VGA.BLACK
+          flatColorMode ? palette.flatColor : palette.night
         );
         continue;
       }
@@ -751,7 +849,6 @@ export function renderBodyDiscAndRings(
       const baseShade = isCloud ? 0.92 : sample.shade;
       const totalLum = clamp(baseShade * (0.28 + 0.72 * lit), 0.08, 1.0);
 
-      // Select true ASCII glyph from density ramp (or crater/cloud accent when zoomed in)
       let glyph: string;
       if (isCloud && rawLambert > 0.08) {
         glyph = cloudGlyph;
@@ -772,7 +869,6 @@ export function renderBodyDiscAndRings(
         glyph = SHADE_RAMP[gIdx]!;
       }
 
-      // Select color strictly from body ramp (or single flat color under [F7], single dim color on limb)
       let fg: VgaColor;
       if (flatColorMode) {
         fg = palette.flatColor;
@@ -788,7 +884,7 @@ export function renderBodyDiscAndRings(
         fg = sample.color;
       }
 
-      buf.put(col, row, glyph, fg, VGA.BLACK);
+      writeCell(col, row, nz, glyph, fg);
     }
   }
 
@@ -826,7 +922,7 @@ export function renderBodyDiscAndRings(
 }
 
 /**
- * Computes relative moon eclipse shadow spheres (for a planet) and parent eclipse sphere (for a moon).
+ * Computes relative moon eclipse shadow spheres (for a planet) sorted nearest-first up to 12.
  */
 export function buildPlanetMoonShadowSpheres(
   planet: PlanetRecord,
@@ -846,8 +942,115 @@ export function buildPlanetMoonShadowSpheres(
       y: msv.y / radM,
       z: msv.z / radM,
       radiusNorm: mRad / radM,
+      name: m.name,
     });
   }
+  out.sort((a, b) => a.x * a.x + a.y * a.y + a.z * a.z - (b.x * b.x + b.y * b.y + b.z * b.z));
   void planetPosM;
-  return out;
+  return out.slice(0, 12);
+}
+
+/**
+ * Checks whether the selected body is currently inside another body's umbra/penumbra
+ * OR casting a shadow onto another body (for Data Panel "ECLIPSE" alert).
+ */
+export function computeBodyEclipseStatus(
+  target: SelectionTarget | null,
+  daysSinceJ2000: number
+): EclipseStatus | null {
+  if (!target || (target.type !== 'planet' && target.type !== 'moon')) return null;
+
+  const star = target.star;
+  const starMass = star.massKg ?? SOLAR_MASS_KG;
+  const starRad = star.radiusM ?? SOLAR_RADIUS_M;
+  const inShadowOf: string[] = [];
+  const castingShadowOn: string[] = [];
+
+  if (target.type === 'planet') {
+    const p = target.planet;
+    const pSv = computeOrbitalState(p.orbit, starMass, daysSinceJ2000);
+    const pRad = p.radiusM ?? 6.371e6;
+    const pMass = p.massKg ?? 1e24;
+    const pDist = Math.hypot(pSv.x, pSv.y, pSv.z);
+    if (pDist < 1) return null;
+    const sunDir = { x: -pSv.x / pDist, y: -pSv.y / pDist, z: -pSv.z / pDist };
+
+    // Test planet's moons casting shadow onto planet, AND planet casting shadow onto moons
+    for (const m of p.moons) {
+      const mSv = computeOrbitalState(m.orbit, pMass, daysSinceJ2000);
+      const mRad = m.radiusM ?? 1e6;
+
+      // Moon -> Planet shadow: moon between Sun and Planet
+      const projOnSun = mSv.x * sunDir.x + mSv.y * sunDir.y + mSv.z * sunDir.z;
+      if (projOnSun > 0) {
+        const perp = Math.hypot(
+          mSv.x - projOnSun * sunDir.x,
+          mSv.y - projOnSun * sunDir.y,
+          mSv.z - projOnSun * sunDir.z
+        );
+        const umbraReach = pRad + mRad + (starRad / pDist) * projOnSun;
+        if (perp <= umbraReach) {
+          inShadowOf.push(m.name);
+        }
+      }
+
+      // Planet -> Moon eclipse: moon behind planet away from Sun
+      const projAway = -projOnSun;
+      if (projAway > 0) {
+        const perp = Math.hypot(
+          mSv.x + projAway * sunDir.x,
+          mSv.y + projAway * sunDir.y,
+          mSv.z + projAway * sunDir.z
+        );
+        const penR = pRad + mRad + (starRad / pDist) * projAway;
+        if (perp <= penR) {
+          castingShadowOn.push(m.name);
+        }
+      }
+    }
+  } else {
+    // Moon
+    const p = target.planet;
+    const m = target.moon;
+    const pSv = computeOrbitalState(p.orbit, starMass, daysSinceJ2000);
+    const pMass = p.massKg ?? 1e24;
+    const pRad = p.radiusM ?? 6.371e6;
+    const mSv = computeOrbitalState(m.orbit, pMass, daysSinceJ2000);
+    const mRad = m.radiusM ?? 1e6;
+    const totalX = pSv.x + mSv.x;
+    const totalY = pSv.y + mSv.y;
+    const totalZ = pSv.z + mSv.z;
+    const dist = Math.hypot(totalX, totalY, totalZ);
+    if (dist < 1) return null;
+    const sunDir = { x: -totalX / dist, y: -totalY / dist, z: -totalZ / dist };
+
+    // Parent planet relative to moon is `-mSv`
+    const relPx = -mSv.x;
+    const relPy = -mSv.y;
+    const relPz = -mSv.z;
+    const projParent = relPx * sunDir.x + relPy * sunDir.y + relPz * sunDir.z;
+    if (projParent > 0) {
+      const perp = Math.hypot(
+        relPx - projParent * sunDir.x,
+        relPy - projParent * sunDir.y,
+        relPz - projParent * sunDir.z
+      );
+      if (perp <= pRad + mRad + (starRad / dist) * projParent) {
+        inShadowOf.push(p.name);
+      }
+    } else if (projParent < 0) {
+      const away = -projParent;
+      const perp = Math.hypot(
+        relPx + away * sunDir.x,
+        relPy + away * sunDir.y,
+        relPz + away * sunDir.z
+      );
+      if (perp <= pRad + mRad + (starRad / dist) * away) {
+        castingShadowOn.push(p.name);
+      }
+    }
+  }
+
+  if (inShadowOf.length === 0 && castingShadowOn.length === 0) return null;
+  return { inShadowOf, castingShadowOn };
 }

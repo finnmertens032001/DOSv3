@@ -3,8 +3,14 @@ import assert from 'node:assert/strict';
 import { RetroAudio } from '../../engine/audio';
 import { CharGrid } from '../../engine/grid';
 import type { InputAction, InputState } from '../../engine/input';
+import { buildOrbitCameraBasis, createCamera3D, projectRelative3D, wrapDeg360 } from './camera3d';
 import { RealStarCatalog } from './catalogs';
-import { GALAXY_CONFIG, VGA } from './config';
+import { DENSITY_RAMP, GALAXY_CONFIG, VGA } from './config';
+import {
+  buildGalaxyDensityGrid,
+  GRID_HALF_XY_LY,
+  GRID_HALF_Z_LY,
+} from './galaxyDensityGrid';
 import {
   addMetersToSector,
   AU_M,
@@ -46,6 +52,7 @@ import {
   SATURN_RING_ZONES,
 } from './planetMaps';
 import {
+  computeBodyEclipseStatus,
   computeBodyViewMetrics,
   descriptorFromMoon,
   descriptorFromPlanet,
@@ -248,7 +255,7 @@ test('AsciiGalaxyGame initializes 132x50, navigates to Sol, toggles modals & mon
   // Esc with no modal returns false so DosLauncher exits to DOS
   assert.equal(game.onEscapePressed(), false);
 
-  // Toggle monochrome [F6], flat color [F7], surface features [F8], city lights [V]
+  // Toggle monochrome [F6], flat color [F7], surface features [F8], city lights [B], and 3D View [V]
   const wasMono = game.monochrome;
   game.update(makeInput(['F6']), 0.016);
   assert.equal(game.monochrome, !wasMono);
@@ -259,8 +266,11 @@ test('AsciiGalaxyGame initializes 132x50, navigates to Sol, toggles modals & mon
   game.update(makeInput(['F8']), 0.016);
   assert.equal(game.showSurfaceFeatures, false);
   assert.equal(game.showCityLights, true);
-  game.update(makeInput(['KeyV']), 0.016);
+  game.update(makeInput(['KeyB']), 0.016);
   assert.equal(game.showCityLights, false);
+  assert.equal(game.view3d, false);
+  game.update(makeInput(['KeyV']), 0.016);
+  assert.equal(game.view3d, true);
 
   // Verify VGA constant and LY_M import cleanliness
   assert.equal(VGA.BLACK, 0);
@@ -547,4 +557,427 @@ test('(f) Selection identity matches map label, disc/rings, and Data Panel when 
 
   game.exit();
 });
+
+test('3D (a)(b) 2D regression guard and Galaxy top-down/tilted/edge-on 3D view with Sun [+] and Z-slab box', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+  game.daysSinceJ2000 = 0;
+  game.update(makeInput(['F1']), 0.016);
+  game.metersPerCell = game.targetMetersPerCell;
+  game.slabCenterZLy = 0;
+  for (let i = 0; i < 20; i++) game.update(makeInput(), 0.02);
+
+  // Baseline 2D render
+  game.render(grid);
+  const base2dChars = [...game.cellBuffer.chars];
+  const base2dFgs = Array.from(game.cellBuffer.fgs);
+  const title2d = game.cellBuffer.chars.slice(0, 80).join('');
+  assert.ok(!title2d.includes('(3D)'), '2D mode must not show (3D) in map frame title');
+
+  // Toggle 3D ON [V], advance 0.6s to reach pitch 50 deg, then toggle OFF [V] and advance 0.6s back to 2D
+  game.update(makeInput(['KeyV']), 0.016);
+  assert.equal(game.view3d, true);
+  for (let i = 0; i < 35; i++) game.update(makeInput(), 0.02);
+  assert.ok(Math.abs(game.camPitchDeg - 50) < 1.0, `Expected pitch ~50 deg after 0.5s animation, got ${game.camPitchDeg}`);
+  game.render(grid);
+  const mapStrTilted = game.cellBuffer.chars.join('');
+  assert.ok(mapStrTilted.includes('(3D)'), '3D mode must display (3D) in frame title');
+  assert.ok(mapStrTilted.includes('AXES'), '3D mode must render 3-axis gizmo');
+  assert.ok(mapStrTilted.includes('[+]'), 'Galaxy 3D view must project Sun [+] marker');
+
+  // Snap to edge-on [Shift+X] (pitch 0) and verify galaxy profile flattens into central band
+  game.camYawDeg = 0;
+  game.camPitchDeg = 0;
+  game.render(grid);
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  const midRow = Math.floor(rects.innerY + rects.innerH / 2);
+  let midRowDensity = 0;
+  let topRowDensity = 0;
+  for (let c = rects.innerX + 18; c < rects.innerX + rects.innerW - 2; c++) {
+    if (game.cellBuffer.chars[midRow * game.cellBuffer.cols + c] !== ' ') midRowDensity++;
+    if (game.cellBuffer.chars[(rects.innerY + 3) * game.cellBuffer.cols + c] !== ' ') topRowDensity++;
+  }
+  assert.ok(midRowDensity > topRowDensity, 'Edge-on Milky Way 3D raymarch should concentrate disk along midplane');
+
+  // Toggle 3D OFF [V] and wait > 4s (animation + toast expiry) -> restores exact 2D buffer
+  game.update(makeInput(['KeyV']), 0.016);
+  for (let i = 0; i < 210; i++) game.update(makeInput(), 0.02);
+  assert.equal(game.view3d, false);
+  game.render(grid);
+  assert.deepEqual(game.cellBuffer.chars, base2dChars, 'Turning 3D OFF must restore exact 2D character buffer');
+  assert.deepEqual(Array.from(game.cellBuffer.fgs), base2dFgs, 'Turning 3D OFF must restore exact 2D color buffer');
+
+  // Verify density grid builder produces sensible Milky Way hierarchy
+  const gGrid = buildGalaxyDensityGrid(game.seed, game.totalStarsBillion);
+  assert.equal(gGrid.nx, 64);
+  assert.equal(gGrid.ny, 64);
+  assert.equal(gGrid.nz, 32);
+  const centerIdx = (16 * 64 + 32) * 64 + 32;
+  const edgeIdx = (0 * 64 + 0) * 64 + 0;
+  assert.ok(gGrid.density[centerIdx]! > gGrid.density[edgeIdx]! * 50);
+
+  game.exit();
+});
+
+test('3D (c)(d)(e) Solar System pitch 60, Earth/Luna opposite yaw phases, and Saturn edge-on ring collapse', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+  game.daysSinceJ2000 = 0;
+
+  // (c) Solar System at 60 deg pitch with orbits, drop lines [D], and light/shadow cone [J]
+  const sol = game.catalog.byId.get('star_sol')!;
+  const earth = sol.planets!.find((p) => p.id === 'sol_earth')!;
+  game.flyToTarget({ type: 'star', star: sol }, true);
+  game.metersPerCell = game.targetMetersPerCell;
+  game.view3d = true;
+  game.camYawDeg = 35;
+  game.camPitchDeg = 60;
+  game.showDropLines = true;
+  game.selectTarget({ type: 'planet', star: sol, planet: earth });
+  game.showLightShadowGuides = true;
+  game.render(grid);
+
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  let sysMapText = '';
+  let darkGrayOrbits = 0;
+  let dropColons = 0;
+  for (let r = rects.innerY; r < rects.innerY + rects.innerH; r++) {
+    for (let c = rects.innerX; c < rects.innerX + rects.innerW; c++) {
+      const idx = r * game.cellBuffer.cols + c;
+      const ch = game.cellBuffer.chars[idx]!;
+      const fg = game.cellBuffer.fgs[idx]!;
+      sysMapText += ch;
+      if (ch === '.' && fg === VGA.DARK_GRAY) darkGrayOrbits++;
+      if (ch === ':') dropColons++;
+    }
+  }
+  assert.ok(sysMapText.includes('Earth'), '3D system view should show Earth');
+  assert.ok(darkGrayOrbits > 10, '3D system view should render back-half dimmed orbits / ground grid');
+  assert.ok(dropColons >= 1, '3D system view with [D] on should draw drop lines / frost markers');
+
+  // (d) Earth & Luna phases from opposite yaw angles (180 deg apart)
+  const earthDesc = descriptorFromPlanet(earth, SOL_STAR.luminosityW!);
+  const sunDir = { x: 1, y: 0, z: 0 };
+  const b0 = buildOrbitCameraBasis(90, 15);
+  const b180 = buildOrbitCameraBasis(270, 15);
+  const vm0 = computeBodyViewMetrics(earthDesc, 0, sunDir, false, undefined, { R: b0.R, U: b0.U, C: b0.E });
+  const vm180 = computeBodyViewMetrics(earthDesc, 0, sunDir, false, undefined, { R: b180.R, U: b180.U, C: b180.E });
+  assert.ok(
+    Math.abs(vm0.phasePct - vm180.phasePct) >= 70 && Math.abs(vm0.phasePct + vm180.phasePct - 100) <= 4,
+    `Opposite yaw angles should show complementary phases, got ${vm0.phasePct}% and ${vm180.phasePct}%`
+  );
+
+  // (e) Saturn rings collapse cleanly to a crisp thin line when viewed edge-on to its ring plane
+  const cache = new SurfaceMapCache();
+  const saturn = sol.planets!.find((p) => p.id === 'sol_saturn')!;
+  const saturnDesc = descriptorFromPlanet(saturn, SOL_STAR.luminosityW!);
+  // Build a camera whose eye vector C is orthogonal to Saturn's polar spin axis Bz
+  // Saturn's Bz in planetRenderer.ts: (sin(26.73)*0.92, -sin(26.73)*0.39, cos(26.73)) ≈ (0.4139, -0.1755, 0.8931)
+  const satBz = { x: 0.4139, y: -0.1755, z: 0.8931 };
+  const cLen = Math.hypot(-satBz.z, 0, satBz.x);
+  const Cedge = { x: -satBz.z / cLen, y: 0, z: satBz.x / cLen }; // dot(Cedge, satBz) == 0
+  const Redge = { x: 0, y: 1, z: 0 };
+  const Uedge = {
+    x: Cedge.y * Redge.z - Cedge.z * Redge.y,
+    y: Cedge.z * Redge.x - Cedge.x * Redge.z,
+    z: Cedge.x * Redge.y - Cedge.y * Redge.x,
+  };
+  const edgeBuf = new AsciiCellBuffer();
+  edgeBuf.resize(100, 40);
+  renderBodyDiscAndRings(edgeBuf, cache, saturnDesc, {
+    cx: 50,
+    cy: 20,
+    radCols: 12,
+    sunDirWorld: { x: 0.7, y: -0.6, z: 0.3 },
+    daysSinceJ2000: 0,
+    clipX0: 0,
+    clipY0: 0,
+    clipX1: 100,
+    clipY1: 40,
+    flatColorMode: false,
+    showFeatures: false,
+    showCityLights: false,
+    isFocusedMoon: false,
+    cameraBasis: { R: Redge, U: Uedge, C: Cedge },
+  });
+  // Wings outside the disc (|dx| ~ 22 cols) should appear only in a very thin 1-3 row band, NOT a tall ring ellipse
+  let ringRowsAtWing = 0;
+  for (let r = 5; r <= 35; r++) {
+    if (edgeBuf.chars[r * 100 + 71] !== ' ') ringRowsAtWing++;
+  }
+  assert.ok(ringRowsAtWing >= 1 && ringRowsAtWing <= 4, `Edge-on Saturn ring wing must collapse to a thin line (1-4 rows), got ${ringRowsAtWing}`);
+
+  cache.dispose();
+  game.exit();
+});
+
+test('3D (f)(g)(h)(i) Jupiter Io transit eclipse & panel alert, 360 spin precision, right-click deselect, and speed', () => {
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+
+  // (f) Find a real orbital phase within 1.8 days of J2000 where Io casts a transit shadow onto Jupiter
+  const sol = game.catalog.byId.get('star_sol')!;
+  const jup = sol.planets!.find((p) => p.id === 'sol_jupiter')!;
+  const io = jup.moons.find((m) => m.id === 'moon_io')!;
+  let eclipseDays: number | null = null;
+  for (let d = 0; d <= 2.0; d += 0.01) {
+    const pSv = computeOrbitalState(jup.orbit, SOLAR_MASS_KG, d);
+    const mSv = computeOrbitalState(io.orbit, jup.massKg!, d);
+    const pLen = Math.hypot(pSv.x, pSv.y, pSv.z);
+    const sunDir = { x: -pSv.x / pLen, y: -pSv.y / pLen, z: -pSv.z / pLen };
+    const proj = mSv.x * sunDir.x + mSv.y * sunDir.y + mSv.z * sunDir.z;
+    if (proj > 0) {
+      const perp = Math.hypot(mSv.x - proj * sunDir.x, mSv.y - proj * sunDir.y, mSv.z - proj * sunDir.z);
+      if (perp < jup.radiusM! * 0.45) {
+        eclipseDays = d;
+        break;
+      }
+    }
+  }
+  assert.ok(eclipseDays !== null, 'Should find Io transit alignment across Jupiter within 1 orbital period (1.77d)');
+  const ecStatus = computeBodyEclipseStatus({ type: 'planet', star: sol, planet: jup }, eclipseDays!);
+  assert.ok(ecStatus !== null && ecStatus.inShadowOf.includes('Io'), 'Eclipse detector should flag Jupiter in shadow of Io');
+
+  game.daysSinceJ2000 = eclipseDays!;
+  game.view3d = true;
+  game.camYawDeg = 0;
+  game.camPitchDeg = 30;
+  game.flyToTarget({ type: 'planet', star: sol, planet: jup }, true);
+  game.metersPerCell = jup.radiusM! / 14;
+  game.targetMetersPerCell = game.metersPerCell;
+  game.render(grid);
+
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  let panelStr = '';
+  for (let r = rects.panelY; r < rects.panelY + rects.panelH; r++) {
+    for (let c = rects.panelX; c < rects.panelX + rects.panelW; c++) {
+      panelStr += game.cellBuffer.chars[r * game.cellBuffer.cols + c];
+    }
+  }
+  assert.ok(panelStr.includes('ECLIPSE') && panelStr.includes('Io'), 'Data Panel must display ECLIPSE naming Io');
+
+  // (g) Full 360-degree yaw spin at both planet scale and galaxy scale (ortho & perspective)
+  for (const persp of [false, true]) {
+    game.perspective3d = persp;
+    for (let y = 0; y <= 360; y += 30) {
+      game.camYawDeg = wrapDeg360(y);
+      game.camPitchDeg = 45;
+      game.render(grid);
+      const cam = createCamera3D(game.camYawDeg, game.camPitchDeg, persp, game.metersPerCell, 40, 20, 80);
+      const pt = projectRelative3D(cam, 1e7, -2e7, 5e6);
+      assert.ok(Number.isFinite(pt.col) && Number.isFinite(pt.row), 'Projected planet coordinates must remain finite across 360 deg');
+    }
+  }
+
+  // Also 360-degree spin at galaxy scale
+  game.update(makeInput(['F1']), 0.016);
+  game.view3d = true;
+  for (let y = 0; y < 360; y += 60) {
+    game.camYawDeg = wrapDeg360(y);
+    game.camPitchDeg = 50;
+    game.render(grid);
+    assert.ok(game.cellBuffer.chars.every((ch) => ch.length === 1), 'All cells remain single ASCII/CP437 glyphs during galaxy spin');
+  }
+
+  // (h) Right-click without drag in 3D still deselects / goes up one level
+  game.flyToTarget({ type: 'planet', star: sol, planet: jup }, true);
+  assert.equal(game.selected?.type, 'planet');
+  // Inject a non-drag right click into pendingClicks queue via public update path:
+  // Simulate right-click when selected is planet -> goes up to parent star
+  (game as unknown as { pendingClicks: { button: number; col: number; row: number; dbl: boolean }[] }).pendingClicks.push({
+    button: 2,
+    col: 20,
+    row: 20,
+    dbl: false,
+  });
+  game.update(makeInput(), 0.016);
+  assert.equal(game.selected?.type, 'star', 'Right-click without dragging in 3D must go up to parent star');
+
+  // (i) Performance benchmark: half-res raymarch drag frames and idle full-res frames complete quickly
+  game.update(makeInput(['F1']), 0.016);
+  game.view3d = true;
+  game.camYawDeg = 25;
+  game.camPitchDeg = 50;
+  game.render(grid); // warm density grid cache
+
+  const tHalfStart = performance.now();
+  (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 0.15;
+  for (let i = 0; i < 10; i++) {
+    game.camYawDeg = wrapDeg360(game.camYawDeg + 6);
+    game.render(grid);
+  }
+  const halfMsPerFrame = (performance.now() - tHalfStart) / 10;
+
+  const tFullStart = performance.now();
+  (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 0;
+  for (let i = 0; i < 10; i++) {
+    game.render(grid);
+  }
+  const fullMsPerFrame = (performance.now() - tFullStart) / 10;
+
+  assert.ok(halfMsPerFrame < 16, `Expected half-res drag frame < 16ms (60fps+), got ${halfMsPerFrame.toFixed(2)}ms`);
+  assert.ok(fullMsPerFrame < 25, `Expected full-res galaxy 3D frame < 25ms, got ${fullMsPerFrame.toFixed(2)}ms`);
+
+  game.exit();
+});
+
+test('3D Galaxy Overview Fix (a)-(e): round trilinear raymarch matches 2D, no lattice, [F9] box outside disk, and 60/30+ fps', () => {
+  const gGrid = buildGalaxyDensityGrid(GALAXY_CONFIG.defaultSeed, GALAXY_CONFIG.defaultStarsBillion);
+  assert.ok(GRID_HALF_XY_LY >= 60_000, 'Grid XY extent must cover at least +/-60,000 ly');
+  assert.ok(GRID_HALF_Z_LY >= 15_000, 'Grid Z extent must cover at least +/-15,000 ly');
+  // Density at box corners / faces must be exact zero
+  assert.equal(gGrid.density[0], 0);
+
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+  game.daysSinceJ2000 = 0;
+  game.update(makeInput(['F1']), 0.016);
+  game.metersPerCell = game.targetMetersPerCell;
+  game.slabCenterZLy = 0;
+  game.showLabels = false;
+  game.showMinimap = false;
+
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  const captureMap = (): string[] => {
+    const out: string[] = [];
+    for (let r = rects.innerY; r < rects.innerY + rects.innerH; r++) {
+      let rowStr = '';
+      for (let c = rects.innerX; c < rects.innerX + rects.innerW; c++) {
+        rowStr += game.cellBuffer.chars[r * game.cellBuffer.cols + c]!;
+      }
+      out.push(rowStr);
+    }
+    return out;
+  };
+
+  // (a) 2D overview vs 3D ON at yaw 0, pitch 90
+  game.render(grid);
+  const map2d = captureMap();
+
+  game.view3d = true;
+  game.camYawDeg = 0;
+  game.camPitchDeg = 90;
+  game.render(grid);
+  const map3dTop = captureMap();
+
+  let overlapCount = 0;
+  let withinOneStep = 0;
+  for (let r = 0; r < map2d.length; r++) {
+    for (let c = 0; c < map2d[r]!.length; c++) {
+      const i2 = DENSITY_RAMP.indexOf(map2d[r]![c]!);
+      const i3 = DENSITY_RAMP.indexOf(map3dTop[r]![c]!);
+      if (i2 > 0 && i3 > 0) {
+        overlapCount++;
+        if (Math.abs(i2 - i3) <= 1) withinOneStep++;
+      }
+    }
+  }
+  assert.ok(overlapCount > 1500, `Expected substantial galaxy overlap, got ${overlapCount}`);
+  assert.equal(withinOneStep, overlapCount, '3D (yaw 0, pitch 90) must match 2D ramp within 1 quantization step');
+
+  // (b) yaw 0, 90, 180, 318 at pitch 62 all show a round disk (not clipped to a square or diamond)
+  const centerR = Math.floor(rects.innerH / 2);
+  const centerC = Math.floor(rects.innerW / 2);
+  for (const yaw of [0, 90, 180, 318]) {
+    game.camYawDeg = yaw;
+    game.camPitchDeg = 62;
+    game.render(grid);
+    const m = captureMap();
+
+    // All 4 far outer corners of the map (outside map chrome & AXES gizmo) must remain empty space
+    assert.equal(m[3]![2], ' ', `Top-left corner (3,2) should be empty at yaw=${yaw}`);
+    assert.equal(m[3]![rects.innerW - 7], ' ', `Top-right corner (3,W-7) should be empty at yaw=${yaw}`);
+    assert.equal(m[rects.innerH - 3]![15], ' ', `Bottom-left corner (H-3,15) should be empty at yaw=${yaw}`);
+    assert.equal(m[rects.innerH - 3]![rects.innerW - 7], ' ', `Bottom-right corner (H-3,W-7) should be empty at yaw=${yaw}`);
+
+    // Measure horizontal vs aspect-corrected vertical radius from center
+    let maxLeft = 0;
+    let maxRight = 0;
+    let maxUp = 0;
+    let maxDown = 0;
+    for (let c = 0; c < rects.innerW; c++) {
+      if (DENSITY_RAMP.indexOf(m[centerR]![c]!) > 0) {
+        if (c < centerC) maxLeft = Math.max(maxLeft, centerC - c);
+        else maxRight = Math.max(maxRight, c - centerC);
+      }
+    }
+    for (let r = 0; r < rects.innerH; r++) {
+      if (DENSITY_RAMP.indexOf(m[r]![centerC]!) > 0) {
+        if (r < centerR) maxUp = Math.max(maxUp, (centerR - r) * GALAXY_CONFIG.cellAspectRatio);
+        else maxDown = Math.max(maxDown, (r - centerR) * GALAXY_CONFIG.cellAspectRatio);
+      }
+    }
+    const horizAvg = (maxLeft + maxRight) * 0.5;
+    const vertExpected = horizAvg * Math.sin((62 * Math.PI) / 180);
+    const vertAvg = (maxUp + maxDown) * 0.5;
+    assert.ok(horizAvg >= 30, `Disk radius must be substantial at yaw=${yaw}`);
+    assert.ok(
+      Math.abs(vertAvg - vertExpected) <= 6,
+      `Foreshortened minor axis at pitch 62 yaw=${yaw} should match round disk sin(62)=${vertExpected.toFixed(1)}, got ${vertAvg.toFixed(1)}`
+    );
+  }
+
+  // (c) Edge-on (pitch 0) shows a thin disk with a central bulge bump
+  game.camYawDeg = 0;
+  game.camPitchDeg = 0;
+  game.render(grid);
+  const mEdge = captureMap();
+  const midRowChars = mEdge[centerR]!;
+  let midSolid = 0;
+  for (let c = 0; c < midRowChars.length; c++) {
+    if (DENSITY_RAMP.indexOf(midRowChars[c]!) >= 3) midSolid++;
+  }
+  assert.ok(midSolid >= 35, `Edge-on disk midplane must be bright & continuous, got ${midSolid} cells`);
+  // Central bulge spans taller vertically at centerC than outer disk wings at centerC +/- 30
+  let bulgeH = 0;
+  let wingH = 0;
+  for (let r = 0; r < rects.innerH; r++) {
+    if (DENSITY_RAMP.indexOf(mEdge[r]![centerC]!) >= 2) bulgeH++;
+    if (DENSITY_RAMP.indexOf(mEdge[r]![centerC - 30]!) >= 2) wingH++;
+  }
+  assert.ok(bulgeH > wingH, `Edge-on central bulge (${bulgeH} rows) must exceed outer disk thickness (${wingH} rows)`);
+
+  // (d) [F9] debug grid box is OFF by default and draws outer bounding box when toggled ON
+  assert.equal(game.showGridBox3D, false);
+  game.camYawDeg = 35;
+  game.camPitchDeg = 55;
+  game.render(grid);
+  const withoutBox = captureMap().join('');
+  game.update(makeInput(['F9']), 0.016);
+  assert.equal(game.showGridBox3D, true);
+  game.render(grid);
+  const withBox = captureMap().join('');
+  assert.notEqual(withBox, withoutBox, '[F9] must draw the 3D density grid bounding box when toggled ON');
+
+  // (e) Frame rate targets: >= 60 fps idle (< 16.6ms) and >= 30 fps dragging (< 33.3ms)
+  game.showGridBox3D = false;
+  (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 0;
+  for (let i = 0; i < 3; i++) game.render(grid);
+  const tIdle = performance.now();
+  for (let i = 0; i < 20; i++) game.render(grid);
+  const idleMs = (performance.now() - tIdle) / 20;
+
+  (game as unknown as { raymarchHalfResTimer: number }).raymarchHalfResTimer = 1.0;
+  const tDrag = performance.now();
+  for (let i = 0; i < 20; i++) game.render(grid);
+  const dragMs = (performance.now() - tDrag) / 20;
+
+  assert.ok(idleMs < 16.67, `Expected >= 60 fps idle (<16.67ms), got ${idleMs.toFixed(2)}ms`);
+  assert.ok(dragMs < 33.33, `Expected >= 30 fps dragging (<33.33ms), got ${dragMs.toFixed(2)}ms`);
+
+  game.exit();
+});
+
 

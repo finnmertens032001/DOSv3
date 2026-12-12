@@ -25,6 +25,7 @@ import {
   descriptorFromMoon,
   descriptorFromPlanet,
   descriptorFromStar,
+  type EclipseStatus,
 } from './planetRenderer';
 import type {
   LayerMode,
@@ -56,6 +57,19 @@ export interface NearbyEntry {
   distLy: number;
   screenCol?: number;
   screenRow?: number;
+}
+
+export interface View3DPanelInfo {
+  enabled: boolean;
+  yawDeg: number;
+  pitchDeg: number;
+  perspective: boolean;
+  camDistanceText: string;
+  cameraBasis: {
+    R: { x: number; y: number; z: number };
+    U: { x: number; y: number; z: number };
+    C: { x: number; y: number; z: number };
+  };
 }
 
 export interface LayoutRects {
@@ -160,7 +174,9 @@ export function buildSelectedObjectLines(
   target: SelectionTarget | null,
   daysSinceJ2000: number,
   nbody: NBodySimState | null,
-  maxWidth: number
+  maxWidth: number,
+  view3dInfo?: View3DPanelInfo | null,
+  eclipseStatus?: EclipseStatus | null
 ): { headerTitle: string; headerTag: string; lines: PanelLine[] } {
   const lines: PanelLine[] = [];
   const push = (text: string, fg: VgaColor = VGA.LIGHT_GRAY, childIndex?: number): void => {
@@ -170,6 +186,28 @@ export function buildSelectedObjectLines(
     const tStr = tag ? ` ${provenanceShort(tag)}` : '';
     const left = k.padEnd(13, ' ');
     push(`${left} ${v}${tStr}`, fg);
+  };
+  const appendEclipseLines = (): void => {
+    if (!eclipseStatus) return;
+    if (eclipseStatus.inShadowOf.length > 0) {
+      push(`ECLIPSE: In shadow of ${eclipseStatus.inShadowOf.join(', ')}`, VGA.BRIGHT_RED);
+    }
+    if (eclipseStatus.castingShadowOn.length > 0) {
+      push(`ECLIPSE: Shadow on ${eclipseStatus.castingShadowOn.join(', ')}`, VGA.YELLOW);
+    }
+  };
+  const appendView3DSection = (phaseDeg?: number, phasePct?: number): void => {
+    if (!view3dInfo?.enabled) return;
+    push('--- 3D VIEW [DERIVED] ---', VGA.BRIGHT_CYAN);
+    kv(
+      'VIEW Yaw/Pit',
+      `${Math.round(view3dInfo.yawDeg)}° / ${Math.round(view3dInfo.pitchDeg)}° (${view3dInfo.perspective ? 'PERSP' : 'ORTHO'})`,
+      'DERIVED'
+    );
+    if (phaseDeg !== undefined && phasePct !== undefined) {
+      kv('VIEW Phase', `${phaseDeg.toFixed(1)}° (${phasePct}% lit)`, 'DERIVED');
+    }
+    kv('VIEW CamDist', view3dInfo.camDistanceText, 'DERIVED');
   };
 
   if (!target) {
@@ -195,6 +233,7 @@ export function buildSelectedObjectLines(
     kv('Radius', `${formatSci(r.radiusLy, 'ly')}`, r.provenance);
     kv('Stars est', r.starCountEst ? formatSci(r.starCountEst, '') : '-', r.provenance);
     kv('Age', r.ageGyr != null ? `${r.ageGyr.toFixed(2)} Gyr` : '-', r.provenance);
+    appendView3DSection();
     push('--- DESCRIPTION ---', VGA.YELLOW);
     // Word wrap description
     const words = r.description.split(' ');
@@ -264,10 +303,13 @@ export function buildSelectedObjectLines(
       descriptorFromStar(s),
       daysSinceJ2000,
       { x: 0, y: 0, z: 1 },
-      false
+      false,
+      undefined,
+      view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
     );
     kv('Surface view', `${starVm.rotationLabel}`, pTag);
     kv('Surface map', starVm.sourceLabel, pTag);
+    appendView3DSection();
 
     push('--- POSITION & KINEMATICS ---', VGA.YELLOW);
     kv('Dist Sol', `${formatSci(lb.distFromSolLy, 'ly', 3)} (${formatSci(lb.distFromSolLy / 3.26156, 'pc', 2)})`, pTag);
@@ -354,6 +396,7 @@ export function buildSelectedObjectLines(
     const periodSec = orbitalPeriodSeconds(p.orbit.aM, starMass, p.massKg ?? 0);
 
     push(`Desig: ${p.designation} | ${p.kind}`, VGA.BRIGHT_CYAN);
+    appendEclipseLines();
     kv('Mass', p.massKg != null ? `${(p.massKg / EARTH_MASS_KG).toFixed(3)} Me (${(p.massKg / JUPITER_MASS_KG).toFixed(3)} MJ)` : '-', pTag);
     kv('Radius', p.radiusM != null ? `${(p.radiusM / EARTH_RADIUS_M).toFixed(3)} Re (${(p.radiusM / 1000).toFixed(0)} km)` : '-', pTag);
     kv('Density', densityKgM3 != null ? `${(densityKgM3 / 1000).toFixed(2)} g/cm^3` : '-', 'DERIVED');
@@ -371,11 +414,14 @@ export function buildSelectedObjectLines(
       descriptorFromPlanet(p, star.luminosityW ?? SOLAR_LUM_W),
       daysSinceJ2000,
       { x: -sv.x, y: -sv.y, z: -sv.z },
-      false
+      false,
+      undefined,
+      view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
     );
     kv('Surface view', `${pVm.rotationLabel}`, pTag);
     kv('Sub-sol / Ph', `${pVm.subSolarLatDeg.toFixed(0)}°/${pVm.subSolarLonDeg.toFixed(0)}° | ${pVm.phasePct}%`, 'DERIVED', VGA.BRIGHT_CYAN);
     kv('Surface map', pVm.sourceLabel, pTag);
+    appendView3DSection(pVm.phaseAngleDeg, pVm.phasePct);
 
     push('--- CLIMATE & STRUCTURE ---', VGA.YELLOW);
     const lumSol = (star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
@@ -442,6 +488,7 @@ export function buildSelectedObjectLines(
   const periodSec = orbitalPeriodSeconds(m.orbit.aM, pMass, m.massKg ?? 0);
 
   push(`Parent: ${planet.name}`, VGA.BRIGHT_CYAN);
+  appendEclipseLines();
   kv('Mass', m.massKg != null ? `${formatSci(m.massKg, 'kg', 3)} (${(m.massKg / EARTH_MASS_KG).toExponential(2)} Me)` : '-', pTag);
   kv('Radius', m.radiusM != null ? `${(m.radiusM / 1000).toFixed(1)} km` : '-', pTag);
   kv('Surf grav', grav.surfaceGravityMs2 != null ? `${grav.surfaceGravityMs2.toFixed(3)} m/s^2` : '-', 'DERIVED');
@@ -456,11 +503,13 @@ export function buildSelectedObjectLines(
     daysSinceJ2000,
     { x: -(pSv.x + sv.x), y: -(pSv.y + sv.y), z: -(pSv.z + sv.z) },
     true,
-    { x: -sv.x, y: -sv.y, z: -sv.z }
+    { x: -sv.x, y: -sv.y, z: -sv.z },
+    view3dInfo?.enabled ? view3dInfo.cameraBasis : undefined
   );
   kv('Surface view', `${mVm.rotationLabel}`, pTag);
   kv('Sub-sol / Ph', `${mVm.subSolarLatDeg.toFixed(0)}°/${mVm.subSolarLonDeg.toFixed(0)}° | ${mVm.phasePct}%`, 'DERIVED', VGA.BRIGHT_CYAN);
   kv('Surface map', mVm.sourceLabel, pTag);
+  appendView3DSection(mVm.phaseAngleDeg, mVm.phasePct);
 
   kv('Temp range', m.surfaceTempK ? `${m.surfaceTempK[0]}..${m.surfaceTempK[1]} K` : '-', pTag);
   kv('Atmosphere', m.atmosphere ? m.atmosphere.gases.map((g) => `${g.formula} ${g.pct}%`).join(' ') : 'None / trace', pTag);
@@ -488,7 +537,9 @@ export function renderMinimap(
   camYLy: number,
   metersPerCell: number,
   mapCols: number,
-  mapRows: number
+  mapRows: number,
+  view3dEnabled = false,
+  view3dYawDeg = 0
 ): void {
   const w = 16;
   const h = 9;
@@ -536,6 +587,28 @@ export function renderMinimap(
   // Camera marker
   const camC = Math.max(0, Math.min(iw - 1, Math.round(((camXLy / galSpan) + 0.5) * (iw - 1))));
   const camR = Math.max(0, Math.min(ih - 1, Math.round(((camYLy / galSpan) + 0.5) * (ih - 1))));
+
+  // 3D view-direction wedge indicator
+  if (view3dEnabled) {
+    const yawRad = (view3dYawDeg * Math.PI) / 180;
+    const dirC = Math.sin(yawRad);
+    const dirR = -Math.cos(yawRad);
+    for (const step of [1, 2]) {
+      const wc = Math.round(camC + dirC * step);
+      const wr = Math.round(camR + dirR * step);
+      if (wc >= 0 && wc < iw && wr >= 0 && wr < ih) {
+        buf.put(x + 1 + wc, y + 1 + wr, step === 1 ? '+' : '.', VGA.BRIGHT_MAGENTA, VGA.BLACK);
+      }
+    }
+    for (const spread of [-0.45, 0.45]) {
+      const wc = Math.round(camC + Math.sin(yawRad + spread) * 2.1);
+      const wr = Math.round(camR - Math.cos(yawRad + spread) * 2.1);
+      if (wc >= 0 && wc < iw && wr >= 0 && wr < ih) {
+        buf.put(x + 1 + wc, y + 1 + wr, '.', VGA.MAGENTA, VGA.BLACK);
+      }
+    }
+  }
+
   const viewWidthLy = (mapCols * metersPerCell) / LY_M;
   const marker = viewWidthLy > 35_000 ? 'O' : '+';
   buf.put(x + 1 + camC, y + 1 + camR, marker, VGA.WHITE, VGA.BLACK);
@@ -554,7 +627,9 @@ export function renderEdgeOnGauge(
   slabCenterZLy: number,
   slabHalfThickLy: number,
   layerMode: LayerMode,
-  selectedZLy: number | null
+  selectedZLy: number | null,
+  view3dEnabled = false,
+  view3dPitchDeg = 90
 ): void {
   // Vertical separator on left of gauge
   for (let r = y; r < y + h; r++) {
@@ -563,7 +638,8 @@ export function renderEdgeOnGauge(
   buf.text(x + 1, y, 'Z-SL', VGA.CYAN, VGA.BLACK, w - 1);
 
   const plotTop = y + 1;
-  const plotH = Math.max(4, h - 3);
+  const footerRows = view3dEnabled ? 3 : 2;
+  const plotH = Math.max(4, h - 1 - footerRows);
   const zSpan = Math.max(5000, Math.abs(slabCenterZLy) + slabHalfThickLy + 1500, 10_000);
 
   for (let r = 0; r < plotH; r++) {
@@ -589,6 +665,12 @@ export function renderEdgeOnGauge(
         buf.put(x + 4, plotTop + r, '<', VGA.BRIGHT_GREEN, VGA.BLACK);
       }
     }
+  }
+
+  if (view3dEnabled) {
+    const absP = Math.abs(Math.round(view3dPitchDeg));
+    const pStr = view3dPitchDeg < 0 ? `-${absP}` : `P${absP}`;
+    buf.text(x + 1, y + h - 3, `${pStr}°`.slice(0, 4), VGA.BRIGHT_MAGENTA, VGA.BLACK);
   }
 
   // Footer Z readout
@@ -637,7 +719,9 @@ export function renderRightDataPanel(
   nearbyMode: 'selection' | 'view',
   nearbyFocused: boolean,
   nearbyCursor: number,
-  nearbyHoverIdx: number
+  nearbyHoverIdx: number,
+  view3dInfo?: View3DPanelInfo | null,
+  eclipseStatus?: EclipseStatus | null
 ): {
   childRowMap: Map<number, number>;
   nearbyRowMap: Map<number, number>;
@@ -660,7 +744,9 @@ export function renderRightDataPanel(
     selected,
     daysSinceJ2000,
     nbody,
-    innerW
+    innerW,
+    view3dInfo,
+    eclipseStatus
   );
 
   // Selected object header (2 rows inside top of panel)
@@ -772,7 +858,8 @@ export function renderBottomStatusBar(
   layerMode: LayerMode,
   slabZLy: number,
   selectedZLy: number | null,
-  blurWarning: boolean
+  blurWarning: boolean,
+  view3dActive = false
 ): void {
   buf.fill(0, y, buf.cols, 1, ' ', VGA.LIGHT_GRAY, VGA.BLACK);
   const dateStr = formatUtcFromJ2000Days(daysSinceJ2000);
@@ -782,8 +869,11 @@ export function renderBottomStatusBar(
   const lMode = layerMode === 'SLICE' ? 'SLICE' : layerMode === 'SLICE_GHOST' ? 'GHOST' : 'PROJ';
   const warn = blurWarning && !paused ? ' [BLUR!]' : '';
 
-  const left = ` ${dateStr} | ${spdText}${warn} | ${lMode} Z:${Math.round(slabZLy)}ly${relZ}`;
-  const hints = ` [SPACE]Pause [,/.]Spd [R]Rev [=]1x [/]Find [F]Follow [F7]Flat [F8]Feat [?]Help [ESC]DOS`;
+  const modeTag = view3dActive ? ' | 3D' : '';
+  const left = ` ${dateStr} | ${spdText}${warn} | ${lMode} Z:${Math.round(slabZLy)}ly${relZ}${modeTag}`;
+  const hints = view3dActive
+    ? ` [V]2D [X]Top [Sh+X]Side [P]Persp [D]Drop [J]Cone [Ctrl+Arw/RDrag]Rot [?]Help`
+    : ` [SPACE]Pause [,/.]Spd [R]Rev [=]1x [/]Find [F]Follow [F7]Flat [F8]Feat [?]Help [ESC]DOS`;
 
   buf.text(0, y, left, blurWarning && !paused ? VGA.YELLOW : VGA.BRIGHT_CYAN, VGA.BLACK);
   const remain = buf.cols - left.length;
@@ -798,7 +888,12 @@ export function renderLegendOverlay(
   seed: number,
   monochrome: boolean,
   flatColorMode = false,
-  showSurfaceFeatures = true
+  showSurfaceFeatures = true,
+  view3d = false,
+  perspective3d = false,
+  showDropLines = true,
+  showLightShadowGuides = false,
+  showGridBox3D = false
 ): void {
   const w = Math.min(86, buf.cols - 4);
   const h = Math.min(36, buf.rows - 4);
@@ -826,13 +921,15 @@ export function renderLegendOverlay(
     ['  Provenance tags: [REAL] catalog  [DERIVED] physics from real  [PROC] procedural', VGA.WHITE],
     ['', VGA.BLACK],
     ['CONTROLS', VGA.YELLOW],
-    ['  Mouse: Wheel=Zoom at cursor | Drag=Pan | Click=Select | DblClick=Dive | RClick=Up', VGA.LIGHT_GRAY],
+    ['  Mouse: Wheel=Zoom at cursor | LDrag=Pan | Click=Select | DblClick=Dive | RClick=Up', VGA.LIGHT_GRAY],
+    ['  3D View (' + (view3d ? 'ON' : 'OFF') + '): [V] Toggle 3D  |  Right-Drag / Ctrl+Arrows = Orbit camera', VGA.BRIGHT_CYAN],
+    ['  3D Keys: [X] Top  [Sh+X] Side  [P] Persp(' + (perspective3d ? 'ON' : 'OFF') + ')  [D] Drops(' + (showDropLines ? 'ON' : 'OFF') + ')  [J] Cones(' + (showLightShadowGuides ? 'ON' : 'OFF') + ')  [F9] Box(' + (showGridBox3D ? 'ON' : 'OFF') + ')', VGA.BRIGHT_CYAN],
     ['  Shift+Wheel / PgUp / PgDn: Move Z-slab   [ / ]: Shrink/Grow Z-slab thickness', VGA.LIGHT_GRAY],
     ['  [L] Layer mode (SLICE / SLICE+GHOST / PROJECTION)   [Z] Auto-snap Z to selection', VGA.LIGHT_GRAY],
     ['  [SPACE] Pause  [,/.] Time speed  [R] Reverse  [=] 1x Real Time  [T] Jump to Date', VGA.LIGHT_GRAY],
     ['  [F] Follow  [ENTER] Dive in  [BACKSPACE] Parent level  [HOME] Sol  [F1] Galaxy', VGA.LIGHT_GRAY],
     ['  [/] Search  [TAB] Nearby Catalog  [C] Near Sel/View  [M] Minimap  [N] N-Body', VGA.LIGHT_GRAY],
-    ['  [O] Orbits  [H] Habitable  [G] Labels  [F7] FlatColor  [F8] Features(' + (showSurfaceFeatures ? 'ON' : 'OFF') + ')  [V] Cities', VGA.LIGHT_GRAY],
+    ['  [O] Orbits  [H] Habitable  [G] Labels  [F7] FlatColor  [F8] Features(' + (showSurfaceFeatures ? 'ON' : 'OFF') + ')  [B] Cities', VGA.LIGHT_GRAY],
     ['  [F3] Debug  [F5] Load CSV  [F6] Monochrome  [F4] Stars: ' + totalStarsBillion + 'B  Seed: ' + seed, VGA.BRIGHT_CYAN],
   ];
 

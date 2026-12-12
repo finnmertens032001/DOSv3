@@ -4,6 +4,22 @@ import type { InputState } from '../../engine/input';
 import { TEXT_MODES, TextCellBuffer } from '../../engine/textMode';
 import { screenUVToCell } from '../lastSector/inputCursor';
 import { RealStarCatalog } from './catalogs';
+import {
+  applyDepthDimming,
+  AsciiDepthBuffer,
+  type Camera3DState,
+  clampPitchDeg,
+  createCamera3D,
+  dimVgaColor,
+  projectRelative3D,
+  renderAxisGizmo3D,
+  renderDropLine3D,
+  renderGalacticRings3D,
+  renderGridBoundingBox3D,
+  renderGroundGrid3D,
+  renderSlabBox3D,
+  wrapDeg360,
+} from './camera3d';
 import { AsciiCellBuffer, presentToTextCellBuffer } from './cellRenderer';
 import {
   DENSITY_RAMP,
@@ -38,6 +54,12 @@ import {
   getStaticRegionFeatures,
 } from './galaxyModel';
 import {
+  GalaxyDensityGridCache,
+  GRID_HALF_XY_LY,
+  GRID_HALF_Z_LY,
+  raymarchGalaxy3D,
+} from './galaxyDensityGrid';
+import {
   computeOrbitalState,
   evolveGalacticStarPosition,
   initNBodySimulation,
@@ -47,6 +69,7 @@ import {
 } from './physics';
 import {
   buildPlanetMoonShadowSpheres,
+  computeBodyEclipseStatus,
   descriptorFromMoon,
   descriptorFromPlanet,
   descriptorFromStar,
@@ -66,6 +89,7 @@ import {
   renderRightDataPanel,
   scaleHeaderStyle,
   spectralColor,
+  type View3DPanelInfo,
 } from './uiPanels';
 import type {
   LayerMode,
@@ -90,6 +114,7 @@ interface PickableItem {
   row: number;
   radiusCols: number;
   priority: number;
+  depth?: number;
 }
 
 interface SearchHit {
@@ -150,6 +175,8 @@ export class AsciiGalaxyGame implements GameModule {
   public catalog = new RealStarCatalog();
   public starCache = new StarCellCache();
   public surfaceCache = new SurfaceMapCache();
+  public galaxyGridCache = new GalaxyDensityGridCache();
+  private depthBuffer: AsciiDepthBuffer | null = null;
   public regions: RegionFeature[] = [];
 
   // Simulation settings
@@ -159,6 +186,25 @@ export class AsciiGalaxyGame implements GameModule {
   public flatColorMode = false;
   public showSurfaceFeatures = true;
   public showCityLights = true;
+
+  // 3D Orbit Camera state (default OFF -> exact 2D mode)
+  public view3d = false;
+  public camYawDeg = 0;
+  public camPitchDeg = 90;
+  public perspective3d = false;
+  public showDropLines = true;
+  public showLightShadowGuides = false;
+  public showGridBox3D = false;
+  private view3dAnimating = false;
+  private view3dAnimElapsed = 0;
+  private view3dAnimStartYaw = 0;
+  private view3dAnimStartPitch = 90;
+  private view3dAnimTargetYaw = 0;
+  private view3dAnimTargetPitch = 90;
+  private view3dDisableAfterAnim = false;
+  private yawVelDeg = 0;
+  private pitchVelDeg = 0;
+  private raymarchHalfResTimer = 0;
 
   // Camera hierarchical state
   public camSector: GalacticSectorCoord = sectorFromLy(0, 0, 0);
@@ -232,6 +278,11 @@ export class AsciiGalaxyGame implements GameModule {
   private dragMoved = false;
   private dragStartClient = { x: 0, y: 0 };
   private lastDragCell = { col: 0, row: 0 };
+  private rightDragActive = false;
+  private rightDragMoved = false;
+  private rightDragStartClient = { x: 0, y: 0 };
+  private rightDragLastClient = { x: 0, y: 0 };
+  private rightDragLastTimeMs = 0;
   private pendingWheelTicks: { deltaY: number; shift: boolean; col: number; row: number }[] = [];
   private pendingClicks: { button: number; col: number; row: number; dbl: boolean }[] = [];
   private fileInputEl: HTMLInputElement | null = null;
@@ -242,9 +293,11 @@ export class AsciiGalaxyGame implements GameModule {
     this.ctx = ctx;
     this.starCache.ensureWorker();
     this.surfaceCache.ensureWorker();
+    this.galaxyGridCache.ensureWorker();
     const applied = ctx.requestTextMode?.(132, 50, 'vga8x8') ?? TEXT_MODES['132x50'];
     this.textBuffer.resize(applied);
     this.cellBuffer.resize(applied.cols, applied.rows);
+    this.depthBuffer = null;
 
     this.regions = getStaticRegionFeatures(this.seed);
     this.daysSinceJ2000 = nowJ2000Days();
@@ -295,6 +348,8 @@ export class AsciiGalaxyGame implements GameModule {
     this.detachListeners();
     this.starCache.dispose();
     this.surfaceCache.dispose();
+    this.galaxyGridCache.dispose();
+    this.depthBuffer = null;
     if (this.fileInputEl && this.fileInputEl.parentElement) {
       this.fileInputEl.parentElement.removeChild(this.fileInputEl);
       this.fileInputEl = null;
@@ -436,6 +491,7 @@ export class AsciiGalaxyGame implements GameModule {
       e.code === 'F6' ||
       e.code === 'F7' ||
       e.code === 'F8' ||
+      e.code === 'F9' ||
       e.code === 'Slash'
     ) {
       e.preventDefault();
@@ -445,9 +501,37 @@ export class AsciiGalaxyGame implements GameModule {
   private onMouseMove = (e: MouseEvent): void => {
     if (this.isOsdBlocking()) return;
     const cell = this.pointerToCell(e.clientX, e.clientY);
-    if (!cell) return;
-    this.pointerCell = cell;
+    if (cell) this.pointerCell = cell;
 
+    if (this.rightDragActive && this.view3d) {
+      const totalMoved = Math.hypot(
+        e.clientX - this.rightDragStartClient.x,
+        e.clientY - this.rightDragStartClient.y
+      );
+      if (totalMoved >= 4) {
+        this.rightDragMoved = true;
+      }
+      const dClientX = e.clientX - this.rightDragLastClient.x;
+      const dClientY = e.clientY - this.rightDragLastClient.y;
+      const nowMs = performance.now();
+      const dtSec = Math.max(0.004, (nowMs - this.rightDragLastTimeMs) / 1000);
+      this.rightDragLastClient = { x: e.clientX, y: e.clientY };
+      this.rightDragLastTimeMs = nowMs;
+
+      if (this.rightDragMoved && (dClientX !== 0 || dClientY !== 0)) {
+        const dYaw = dClientX * 0.36;
+        const dPitch = dClientY * 0.32;
+        this.camYawDeg = wrapDeg360(this.camYawDeg + dYaw);
+        this.camPitchDeg = clampPitchDeg(this.camPitchDeg + dPitch);
+        this.yawVelDeg = Math.max(-260, Math.min(260, dYaw / dtSec));
+        this.pitchVelDeg = Math.max(-200, Math.min(200, dPitch / dtSec));
+        this.raymarchHalfResTimer = 0.15;
+        this.frameDirty = true;
+      }
+      return;
+    }
+
+    if (!cell) return;
     if (this.dragActive) {
       if (Math.hypot(e.clientX - this.dragStartClient.x, e.clientY - this.dragStartClient.y) > 4) {
         this.dragMoved = true;
@@ -466,9 +550,23 @@ export class AsciiGalaxyGame implements GameModule {
     const cell = this.pointerToCell(e.clientX, e.clientY);
     if (!cell) return;
     this.pointerCell = cell;
+    const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
+    const inMap = cell.col < rects.panelX && cell.row < rects.bottomY;
+
+    if (e.button === 2 && this.view3d && inMap) {
+      this.rightDragActive = true;
+      this.rightDragMoved = false;
+      this.rightDragStartClient = { x: e.clientX, y: e.clientY };
+      this.rightDragLastClient = { x: e.clientX, y: e.clientY };
+      this.rightDragLastTimeMs = performance.now();
+      this.yawVelDeg = 0;
+      this.pitchVelDeg = 0;
+      this.view3dAnimating = false;
+      return;
+    }
+
     if (e.button === 0 || e.button === 1) {
-      const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
-      if (cell.col < rects.panelX && cell.row < rects.bottomY) {
+      if (inMap) {
         this.dragActive = true;
         this.dragMoved = false;
         this.dragStartClient = { x: e.clientX, y: e.clientY };
@@ -480,9 +578,24 @@ export class AsciiGalaxyGame implements GameModule {
   private onMouseUp = (e: MouseEvent): void => {
     if (this.isOsdBlocking()) {
       this.dragActive = false;
+      this.rightDragActive = false;
       return;
     }
     const cell = this.pointerToCell(e.clientX, e.clientY) ?? this.pointerCell;
+
+    if (e.button === 2 && this.rightDragActive) {
+      const moved = this.rightDragMoved;
+      this.rightDragActive = false;
+      this.rightDragMoved = false;
+      if (moved) {
+        this.raymarchHalfResTimer = 0.15;
+        return; // Right-drag rotated camera; suppress deselect click
+      }
+      // < 4 px right-click preserves existing deselect / go-to-parent action
+      this.pendingClicks.push({ button: 2, col: cell.col, row: cell.row, dbl: false });
+      return;
+    }
+
     const wasDrag = this.dragActive && this.dragMoved;
     this.dragActive = false;
     this.dragMoved = false;
@@ -555,20 +668,32 @@ export class AsciiGalaxyGame implements GameModule {
     if (dxCols === 0 && dyRows === 0) return;
     // Manual pan releases follow mode
     this.following = false;
-    const dxM = dxCols * this.metersPerCell;
-    const dyM = dyRows * this.metersPerCell * GALAXY_CONFIG.cellAspectRatio;
+    const stepX = dxCols * this.metersPerCell;
+    const stepY = dyRows * this.metersPerCell * GALAXY_CONFIG.cellAspectRatio;
+    let dxM = stepX;
+    let dyM = stepY;
+    let dzM = 0;
+
+    if (this.view3d || this.view3dAnimating) {
+      const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80).basis;
+      dxM = stepX * basis.R.x - stepY * basis.U.x;
+      dyM = stepX * basis.R.y - stepY * basis.U.y;
+      dzM = stepX * basis.R.z - stepY * basis.U.z;
+    }
+
     if (this.systemStar) {
       this.systemLocalM.x += dxM;
       this.systemLocalM.y += dyM;
+      this.systemLocalM.z += dzM;
       // If panned outside ~0.25 ly from system star, drop back to galactic sector frame
-      if (Math.hypot(this.systemLocalM.x, this.systemLocalM.y) > 0.25 * LY_M) {
+      if (Math.hypot(this.systemLocalM.x, this.systemLocalM.y, this.systemLocalM.z) > 0.25 * LY_M) {
         const g = this.getCameraGalacticLy();
         this.camSector = sectorFromLy(g.xLy, g.yLy, g.zLy);
         this.systemStar = null;
         this.systemLocalM = { x: 0, y: 0, z: 0 };
       }
     } else {
-      this.camSector = addMetersToSector(this.camSector, dxM, dyM, 0);
+      this.camSector = addMetersToSector(this.camSector, dxM, dyM, dzM);
     }
   }
 
@@ -1051,6 +1176,7 @@ export class AsciiGalaxyGame implements GameModule {
 
     // Global function/toggle keys
     const shift = input.isCodeHeld('ShiftLeft') || input.isCodeHeld('ShiftRight');
+    const ctrl = input.isCodeHeld('ControlLeft') || input.isCodeHeld('ControlRight');
 
     if (input.wasCodeJustPressed('F6')) {
       this.toggleMonochrome();
@@ -1062,9 +1188,42 @@ export class AsciiGalaxyGame implements GameModule {
       this.showSurfaceFeatures = !this.showSurfaceFeatures;
       this.toast(`Surface feature labels [F8]: ${this.showSurfaceFeatures ? 'ON' : 'OFF'}`);
       this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('F9')) {
+      this.showGridBox3D = !this.showGridBox3D;
+      this.toast(`3D density grid box [F9]: ${this.showGridBox3D ? 'ON' : 'OFF'}`);
+      this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('KeyV')) {
+      this.toggle3DView();
+    } else if (input.wasCodeJustPressed('KeyP')) {
+      this.perspective3d = !this.perspective3d;
+      this.toast(`3D projection [P]: ${this.perspective3d ? 'PERSPECTIVE' : 'ORTHOGRAPHIC'}`);
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('KeyD')) {
+      this.showDropLines = !this.showDropLines;
+      this.toast(`3D drop lines [D]: ${this.showDropLines ? 'ON' : 'OFF'}`);
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('KeyJ')) {
+      this.showLightShadowGuides = !this.showLightShadowGuides;
+      this.toast(`Light/shadow cone guides [J]: ${this.showLightShadowGuides ? 'ON' : 'OFF'}`);
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('KeyX')) {
+      this.yawVelDeg = 0;
+      this.pitchVelDeg = 0;
+      this.view3dAnimating = false;
+      this.view3dDisableAfterAnim = false;
+      if (shift) {
+        this.view3d = true;
+        this.camPitchDeg = 0;
+        this.toast(`3D side view [Shift+X] (Yaw:${Math.round(this.camYawDeg)}° Pitch:0°)`);
+      } else {
+        this.camYawDeg = 0;
+        this.camPitchDeg = 90;
+        this.toast(`3D top-down snap [X] (Yaw:0° Pitch:90°)`);
+      }
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('KeyB')) {
       this.showCityLights = !this.showCityLights;
-      this.toast(`Earth night city lights [V]: ${this.showCityLights ? 'ON' : 'OFF'}`);
+      this.toast(`Earth night city lights [B]: ${this.showCityLights ? 'ON' : 'OFF'}`);
       this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('F5')) {
       this.triggerCatalogFilePicker();
@@ -1197,6 +1356,24 @@ export class AsciiGalaxyGame implements GameModule {
           this.ctx?.audio.playMenuSelect();
         }
       }
+    } else if (ctrl) {
+      const rotSpeed = 75 * dt;
+      let rotY = 0;
+      let rotP = 0;
+      if (input.isCodeHeld('ArrowLeft')) rotY -= rotSpeed;
+      if (input.isCodeHeld('ArrowRight')) rotY += rotSpeed;
+      if (input.isCodeHeld('ArrowUp')) rotP += rotSpeed;
+      if (input.isCodeHeld('ArrowDown')) rotP -= rotSpeed;
+      if (rotY !== 0 || rotP !== 0) {
+        if (!this.view3d) this.view3d = true;
+        this.view3dAnimating = false;
+        this.view3dDisableAfterAnim = false;
+        this.yawVelDeg = 0;
+        this.pitchVelDeg = 0;
+        this.camYawDeg = wrapDeg360(this.camYawDeg + rotY);
+        this.camPitchDeg = clampPitchDeg(this.camPitchDeg + rotP);
+        this.raymarchHalfResTimer = 0.15;
+      }
     } else {
       const panRate = (shift ? 95 : 42) * dt;
       let panX = 0;
@@ -1308,19 +1485,62 @@ export class AsciiGalaxyGame implements GameModule {
         const centerRow = rects.innerY + rects.innerH / 2;
         const offC = this.zoomAnchorCell.col - centerCol;
         const offR = (this.zoomAnchorCell.row - centerRow) * GALAXY_CONFIG.cellAspectRatio;
-        const shiftXM = offC * (oldM - nextM);
-        const shiftYM = offR * (oldM - nextM);
+        let shiftXM = offC * (oldM - nextM);
+        let shiftYM = offR * (oldM - nextM);
+        let shiftZM = 0;
+        if (this.view3d || this.view3dAnimating) {
+          const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80).basis;
+          shiftXM = offC * (oldM - nextM) * basis.R.x - offR * (oldM - nextM) * basis.U.x;
+          shiftYM = offC * (oldM - nextM) * basis.R.y - offR * (oldM - nextM) * basis.U.y;
+          shiftZM = offC * (oldM - nextM) * basis.R.z - offR * (oldM - nextM) * basis.U.z;
+        }
         if (this.systemStar) {
           this.systemLocalM.x += shiftXM;
           this.systemLocalM.y += shiftYM;
+          this.systemLocalM.z += shiftZM;
         } else {
-          this.camSector = addMetersToSector(this.camSector, shiftXM, shiftYM, 0);
+          this.camSector = addMetersToSector(this.camSector, shiftXM, shiftYM, shiftZM);
         }
       }
       this.metersPerCell = nextM;
     } else {
       this.metersPerCell = this.targetMetersPerCell;
       this.zoomAnchorCell = null;
+    }
+
+    // 3D camera transition animation (~0.5s smooth cubic ease) & right-drag inertia
+    if (this.view3dAnimating) {
+      this.view3dAnimElapsed += dt;
+      const rawT = Math.min(1, this.view3dAnimElapsed / 0.5);
+      const ease = 1 - Math.pow(1 - rawT, 3);
+      const yawDelta =
+        (((this.view3dAnimTargetYaw - this.view3dAnimStartYaw + 540) % 360) + 360) % 360 - 180;
+      this.camYawDeg = wrapDeg360(this.view3dAnimStartYaw + yawDelta * ease);
+      this.camPitchDeg = clampPitchDeg(
+        this.view3dAnimStartPitch + (this.view3dAnimTargetPitch - this.view3dAnimStartPitch) * ease
+      );
+      this.raymarchHalfResTimer = 0.08;
+      if (rawT >= 1) {
+        this.camYawDeg = wrapDeg360(this.view3dAnimTargetYaw);
+        this.camPitchDeg = clampPitchDeg(this.view3dAnimTargetPitch);
+        this.view3dAnimating = false;
+        if (this.view3dDisableAfterAnim) {
+          this.view3d = false;
+          this.view3dDisableAfterAnim = false;
+        }
+      }
+    } else if (!this.rightDragActive && (Math.abs(this.yawVelDeg) > 0.4 || Math.abs(this.pitchVelDeg) > 0.4)) {
+      this.camYawDeg = wrapDeg360(this.camYawDeg + this.yawVelDeg * dt);
+      this.camPitchDeg = clampPitchDeg(this.camPitchDeg + this.pitchVelDeg * dt);
+      const damp = Math.exp(-7.5 * dt);
+      this.yawVelDeg *= damp;
+      this.pitchVelDeg *= damp;
+      this.raymarchHalfResTimer = Math.max(this.raymarchHalfResTimer, 0.15);
+      if (this.camPitchDeg <= -90 || this.camPitchDeg >= 90) this.pitchVelDeg = 0;
+    }
+
+    if (this.raymarchHalfResTimer > 0) {
+      this.raymarchHalfResTimer = Math.max(0, this.raymarchHalfResTimer - dt);
     }
 
     this.enterSystemContextIfClose();
@@ -1446,6 +1666,32 @@ export class AsciiGalaxyGame implements GameModule {
     }
   }
 
+  public toggle3DView(): void {
+    this.yawVelDeg = 0;
+    this.pitchVelDeg = 0;
+    this.view3dAnimElapsed = 0;
+    this.view3dAnimStartYaw = this.camYawDeg;
+    this.view3dAnimStartPitch = this.camPitchDeg;
+
+    if (this.view3d && !this.view3dDisableAfterAnim) {
+      // Animate smoothly back to yaw 0, pitch 90, then hand back to 2D renderer
+      this.view3dAnimating = true;
+      this.view3dDisableAfterAnim = true;
+      this.view3dAnimTargetYaw = 0;
+      this.view3dAnimTargetPitch = 90;
+      this.toast('3D View [V]: returning to 2D top-down');
+    } else {
+      this.view3d = true;
+      this.view3dAnimating = true;
+      this.view3dDisableAfterAnim = false;
+      this.view3dAnimTargetYaw = this.camYawDeg;
+      this.view3dAnimTargetPitch = 50;
+      this.raymarchHalfResTimer = 0.15;
+      this.toast('3D View [V]: ON (Right-drag / Ctrl+Arrows to orbit)');
+    }
+    this.ctx?.audio.playMenuSelect();
+  }
+
   private toggleMonochrome(): void {
     this.monochrome = !this.monochrome;
     this.cellBuffer.monochrome = this.monochrome;
@@ -1469,6 +1715,7 @@ export class AsciiGalaxyGame implements GameModule {
     this.selected = null;
     this.camSector = sectorFromLy(0, 0, 0);
     this.targetMetersPerCell = GALAXY_CONFIG.initialMetersPerCell;
+    this.refreshNearbyCatalog();
     this.ctx?.audio.playMenuMove();
   }
 
@@ -1500,7 +1747,9 @@ export class AsciiGalaxyGame implements GameModule {
   }
 
   private findNearestPickable(col: number, row: number): PickableItem | null {
+    const is3D = this.view3d || this.view3dAnimating;
     let best: PickableItem | null = null;
+    let bestDist = Infinity;
     let bestScore = Infinity;
     for (const p of this.pickables) {
       const dx = p.col - col;
@@ -1508,9 +1757,24 @@ export class AsciiGalaxyGame implements GameModule {
       const d = Math.hypot(dx, dy);
       const hitRadius = Math.max(2.2, p.radiusCols + 1.2);
       if (d <= hitRadius) {
+        if (is3D && best && p.depth !== undefined && best.depth !== undefined) {
+          // Depth-aware picking: nearest overlapping object to camera wins
+          if (Math.abs(d - bestDist) <= Math.max(1.6, p.radiusCols * 0.6)) {
+            if (p.depth > best.depth + 0.05) {
+              best = p;
+              bestDist = d;
+              bestScore = d - p.priority * 0.25;
+              continue;
+            }
+            if (best.depth > p.depth + 0.05) {
+              continue;
+            }
+          }
+        }
         const score = d - p.priority * 0.25;
         if (score < bestScore) {
           bestScore = score;
+          bestDist = d;
           best = p;
         }
       }
@@ -1521,6 +1785,92 @@ export class AsciiGalaxyGame implements GameModule {
   public render(grid: CharGrid): void {
     void grid; // Unused: AsciiGalaxy renders via AsciiCellBuffer + swappable presenter
     this.renderFrame();
+  }
+
+  private ensureDepthBuffer(buf: AsciiCellBuffer): AsciiDepthBuffer {
+    if (
+      !this.depthBuffer ||
+      this.depthBuffer.buf !== buf ||
+      this.depthBuffer.zBuf.length !== buf.cols * buf.rows
+    ) {
+      this.depthBuffer = new AsciiDepthBuffer(buf);
+    } else {
+      this.depthBuffer.clearDepth();
+    }
+    return this.depthBuffer;
+  }
+
+  private buildView3DPanelInfo(
+    scale: ScaleLevel,
+    camLy: { xLy: number; yLy: number; zLy: number },
+    innerW: number
+  ): View3DPanelInfo {
+    const cam = createCamera3D(
+      this.camYawDeg,
+      this.camPitchDeg,
+      this.perspective3d,
+      this.metersPerCell,
+      0,
+      0,
+      innerW
+    );
+    const { R, U, E } = cam.basis;
+    const focalM = cam.focalCells * this.metersPerCell;
+    let camDistM = focalM;
+
+    if (this.selected) {
+      if (this.selected.type === 'region') {
+        const rx = this.selected.region.xLy - camLy.xLy;
+        const ry = this.selected.region.yLy - camLy.yLy;
+        const rz = this.selected.region.zLy - camLy.zLy;
+        camDistM = Math.hypot(
+          rx * LY_M - E.x * focalM,
+          ry * LY_M - E.y * focalM,
+          rz * LY_M - E.z * focalM
+        );
+      } else if (scale === 'SYSTEM' || scale === 'PLANET') {
+        let tx = 0;
+        let ty = 0;
+        let tz = 0;
+        if (this.selected.type === 'planet') {
+          const sv = this.getPlanetPosMeters(this.selected.star, this.selected.planet);
+          tx = sv.x;
+          ty = sv.y;
+          tz = sv.z;
+        } else if (this.selected.type === 'moon') {
+          const pSv = this.getPlanetPosMeters(this.selected.star, this.selected.planet);
+          const mSv = computeOrbitalState(
+            this.selected.moon.orbit,
+            this.selected.planet.massKg ?? 1e24,
+            this.daysSinceJ2000
+          );
+          tx = pSv.x + mSv.x;
+          ty = pSv.y + mSv.y;
+          tz = pSv.z + mSv.z;
+        }
+        camDistM = Math.hypot(
+          tx - (this.systemLocalM.x + E.x * focalM),
+          ty - (this.systemLocalM.y + E.y * focalM),
+          tz - (this.systemLocalM.z + E.z * focalM)
+        );
+      } else {
+        const ev = evolveGalacticStarPosition(this.selected.star, this.daysSinceJ2000);
+        camDistM = Math.hypot(
+          (ev.xLy - camLy.xLy) * LY_M - E.x * focalM,
+          (ev.yLy - camLy.yLy) * LY_M - E.y * focalM,
+          (ev.zLy - camLy.zLy) * LY_M - E.z * focalM
+        );
+      }
+    }
+
+    return {
+      enabled: true,
+      yawDeg: this.camYawDeg,
+      pitchDeg: this.camPitchDeg,
+      perspective: this.perspective3d,
+      camDistanceText: formatDistanceMeters(camDistM),
+      cameraBasis: { R, U, C: E },
+    };
   }
 
   private renderFrame(): void {
@@ -1535,20 +1885,68 @@ export class AsciiGalaxyGame implements GameModule {
 
     const rects = computeLayout(buf.cols, buf.rows);
     const scale = this.getScaleLevel();
+    const is3DActive = this.view3d || this.view3dAnimating;
 
     // Reserve minimap rectangle before placing map/surface labels
     if (this.showMinimap) {
       buf.reserveLabelRect(rects.innerX + 1, rects.innerY + 1, 16, 9);
     }
+    if (is3DActive) {
+      const gx = rects.innerX + 1;
+      const gy = Math.max(rects.innerY + 10, rects.innerY + rects.innerH - 8);
+      buf.reserveLabelRect(gx, gy, 13, 7);
+    }
 
     // Render MAP VIEW contents clipped to inner area
-    if (scale === 'GALAXY' || scale === 'ARM') {
-      this.renderGalaxyFieldView(buf, rects, scale);
-    } else if (scale === 'NEIGHBOURHOOD') {
-      this.renderNeighbourhoodView(buf, rects);
+    if (is3DActive) {
+      const db = this.ensureDepthBuffer(buf);
+      const centerCol = rects.innerX + rects.innerW / 2;
+      const centerRow = rects.innerY + rects.innerH / 2;
+      if (scale === 'GALAXY' || scale === 'ARM') {
+        const cam = createCamera3D(
+          this.camYawDeg,
+          this.camPitchDeg,
+          this.perspective3d,
+          this.metersPerCell / LY_M,
+          centerCol,
+          centerRow,
+          rects.innerW
+        );
+        this.renderGalaxyField3DView(buf, db, rects, scale, cam);
+      } else if (scale === 'NEIGHBOURHOOD') {
+        const cam = createCamera3D(
+          this.camYawDeg,
+          this.camPitchDeg,
+          this.perspective3d,
+          this.metersPerCell / LY_M,
+          centerCol,
+          centerRow,
+          rects.innerW
+        );
+        this.renderNeighbourhood3DView(buf, db, rects, cam);
+      } else {
+        const cam = createCamera3D(
+          this.camYawDeg,
+          this.camPitchDeg,
+          this.perspective3d,
+          this.metersPerCell,
+          centerCol,
+          centerRow,
+          rects.innerW
+        );
+        this.renderSystemOrPlanet3DView(buf, db, rects, scale, cam);
+      }
     } else {
-      this.renderSystemOrPlanetView(buf, rects, scale);
+      // Untouched 2D code path (regression guard)
+      if (scale === 'GALAXY' || scale === 'ARM') {
+        this.renderGalaxyFieldView(buf, rects, scale);
+      } else if (scale === 'NEIGHBOURHOOD') {
+        this.renderNeighbourhoodView(buf, rects);
+      } else {
+        this.renderSystemOrPlanetView(buf, rects, scale);
+      }
     }
+    this.hoveredPickable = this.findNearestPickable(this.pointerCell.col, this.pointerCell.row);
 
     // Draw Minimap (top-left of map)
     const camLy = this.getCameraGalacticLy();
@@ -1561,7 +1959,9 @@ export class AsciiGalaxyGame implements GameModule {
         camLy.yLy,
         this.metersPerCell,
         rects.innerW,
-        rects.innerH
+        rects.innerH,
+        is3DActive,
+        this.camYawDeg
       );
     }
 
@@ -1584,7 +1984,9 @@ export class AsciiGalaxyGame implements GameModule {
       this.slabCenterZLy,
       this.slabHalfThickLy,
       this.layerMode,
-      selZ
+      selZ,
+      is3DActive,
+      this.camPitchDeg
     );
 
     // Draw Map Frame & Scale Title
@@ -1601,18 +2003,21 @@ export class AsciiGalaxyGame implements GameModule {
                   : this.selected.region.name
           }`
         : '';
+    const titlePrefix = is3DActive ? `${frameStyle.titlePrefix} (3D)` : frameStyle.titlePrefix;
     buf.box(rects.mapX, rects.mapY, rects.mapW, rects.mapH, {
       fg: frameStyle.frameColor,
       bg: VGA.BLACK,
       double: frameStyle.double,
-      title: `${frameStyle.titlePrefix}${objTitle}`,
+      title: `${titlePrefix}${objTitle}`,
       titleFg: frameStyle.titleFg,
     });
 
     // Map scale bar, zoom readout, cursor galactic coords, and compass
-    this.renderMapChrome(buf, rects);
+    this.renderMapChrome(buf, rects, is3DActive);
 
     // Right Data Panel + Nearby Catalog
+    const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
+    const eclipseStatus = is3DActive ? computeBodyEclipseStatus(this.selected, this.daysSinceJ2000) : null;
     const panelRes = renderRightDataPanel(
       buf,
       rects,
@@ -1624,7 +2029,9 @@ export class AsciiGalaxyGame implements GameModule {
       this.nearbyMode,
       this.nearbyFocused,
       this.nearbyCursor,
-      this.nearbyHoverIdx
+      this.nearbyHoverIdx,
+      view3dInfo,
+      eclipseStatus
     );
     this.childRowMap = panelRes.childRowMap;
     this.nearbyRowMap = panelRes.nearbyRowMap;
@@ -1641,7 +2048,8 @@ export class AsciiGalaxyGame implements GameModule {
       this.layerMode,
       this.slabCenterZLy,
       selZ,
-      this.blurWarning
+      this.blurWarning,
+      is3DActive
     );
 
     // Toast banner if any
@@ -1659,7 +2067,12 @@ export class AsciiGalaxyGame implements GameModule {
         this.seed,
         this.monochrome,
         this.flatColorMode,
-        this.showSurfaceFeatures
+        this.showSurfaceFeatures,
+        this.view3d,
+        this.perspective3d,
+        this.showDropLines,
+        this.showLightShadowGuides,
+        this.showGridBox3D
       );
     } else if (this.modal === 'search') {
       renderPromptModal(
@@ -1710,7 +2123,8 @@ export class AsciiGalaxyGame implements GameModule {
 
   private renderMapChrome(
     buf: AsciiCellBuffer,
-    rects: ReturnType<typeof computeLayout>
+    rects: ReturnType<typeof computeLayout>,
+    is3DActive = false
   ): void {
     const { innerX, innerY, innerW, innerH } = rects;
 
@@ -1743,7 +2157,18 @@ export class AsciiGalaxyGame implements GameModule {
     buf.text(innerX + 1, bottomRow, `${barStr}  ${zoomStr}`, VGA.WHITE, VGA.BLACK, innerW - 22);
 
     // Compass / axis indicator in bottom-right
-    buf.text(innerX + innerW - 19, bottomRow, '+X:GC→ +Y:ROT↓', VGA.DARK_GRAY, VGA.BLACK);
+    if (is3DActive) {
+      const comp = `Yaw:${Math.round(this.camYawDeg)}° Pit:${Math.round(this.camPitchDeg)}°`;
+      buf.text(innerX + innerW - Math.min(19, comp.length), bottomRow, comp, VGA.DARK_GRAY, VGA.BLACK);
+    } else {
+      buf.text(innerX + innerW - 19, bottomRow, '+X:GC→ +Y:ROT↓', VGA.DARK_GRAY, VGA.BLACK);
+    }
+
+    // 3D Camera Yaw/Pitch header readout in top-left of map
+    if (is3DActive) {
+      const hdr3d = `3D Yaw:${Math.round(this.camYawDeg)}° Pitch:${Math.round(this.camPitchDeg)}° [${this.perspective3d ? 'PERSP' : 'ORTHO'}]`;
+      buf.text(innerX + 1, innerY, hdr3d, VGA.BRIGHT_MAGENTA, VGA.BLACK, Math.max(12, innerW - 40));
+    }
 
     // Cursor galactic coordinates in top-right of map
     const centerCol = innerX + innerW / 2;
@@ -2733,6 +3158,1063 @@ export class AsciiGalaxyGame implements GameModule {
       if (badgeY < innerY + innerH - 2) {
         buf.text(innerX + 1, badgeY, badge, brkFg, VGA.BLACK, innerW - 2);
       }
+    }
+  }
+
+  // ============================================================================
+  // 3D VIEW RENDERERS (ONLY ACTIVE WHEN [V] 3D VIEW IS ON OR ANIMATING)
+  // ============================================================================
+
+  private renderGalaxyField3DView(
+    buf: AsciiCellBuffer,
+    db: AsciiDepthBuffer,
+    rects: ReturnType<typeof computeLayout>,
+    scale: ScaleLevel,
+    cam: Camera3DState
+  ): void {
+    const { innerX, innerY, innerW, innerH } = rects;
+    const x1 = innerX + innerW;
+    const y1 = innerY + innerH;
+    const camLy = this.getCameraGalacticLy();
+    const isProj = this.layerMode === 'PROJECTION';
+
+    const dtSec = this.daysSinceJ2000 * DAY_SEC;
+    const omegaSun = -(GALAXY_CONFIG.sunOrbitalSpeedKms * 1000) / (GALAXY_CONFIG.sunDistanceFromCoreLy * LY_M);
+    const galRot = omegaSun * dtSec;
+    const spdScale = this.paused ? 0 : TIME_SPEED_STEPS[this.speedIndex]!.scale;
+    if (Math.abs((omegaSun * spdScale * GALAXY_CONFIG.sunDistanceFromCoreLy * LY_M) / this.metersPerCell) > 6) {
+      this.blurWarning = true;
+    }
+
+    // 1. Ray-march cached 64x64x32 Milky Way 3D density grid
+    const grid = this.galaxyGridCache.getGrid(this.seed, this.totalStarsBillion);
+    const halfRes = this.rightDragActive || this.raymarchHalfResTimer > 0;
+    raymarchGalaxy3D(
+      db,
+      grid,
+      cam,
+      { x: camLy.xLy, y: camLy.yLy, z: camLy.zLy },
+      galRot,
+      this.layerMode,
+      this.slabCenterZLy,
+      this.slabHalfThickLy,
+      halfRes,
+      innerX,
+      innerY,
+      x1,
+      y1
+    );
+
+    // 2. Faint ROUND dotted concentric reference rings on galactic midplane z = 0 (every 10,000 ly)
+    renderGalacticRings3D(
+      db,
+      cam,
+      [10_000, 20_000, 30_000, 40_000, 50_000],
+      -camLy.zLy,
+      camLy.xLy,
+      camLy.yLy,
+      innerX,
+      innerY,
+      x1,
+      y1
+    );
+
+    // 3. Debug [F9] 3D density grid bounding box (default OFF; proves box is outside visible galaxy)
+    if (this.showGridBox3D) {
+      renderGridBoundingBox3D(
+        db,
+        cam,
+        -camLy.xLy,
+        -camLy.yLy,
+        -camLy.zLy,
+        GRID_HALF_XY_LY,
+        GRID_HALF_Z_LY,
+        innerX,
+        innerY,
+        x1,
+        y1
+      );
+    }
+
+    const labels: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
+
+    // 4. Projected galactic regions (Core, Arms, Nebulae, Clusters)
+    for (const reg of this.regions) {
+      if (reg.kind === 'arm' && scale !== 'GALAXY') continue;
+      const inRegSlab =
+        isProj ||
+        reg.kind === 'arm' ||
+        Math.abs(reg.zLy - this.slabCenterZLy) <= this.slabHalfThickLy + reg.radiusLy;
+      if (!inRegSlab && this.layerMode === 'SLICE') continue;
+
+      const rx = reg.xLy * Math.cos(galRot) - reg.yLy * Math.sin(galRot);
+      const ry = reg.xLy * Math.sin(galRot) + reg.yLy * Math.cos(galRot);
+      const proj = projectRelative3D(cam, rx - camLy.xLy, ry - camLy.yLy, reg.zLy - camLy.zLy);
+      if (!proj.visible) continue;
+      const col = Math.round(proj.col);
+      const row = Math.round(proj.row);
+      if (col < innerX || col >= x1 || row < innerY || row >= y1) continue;
+
+      if (this.showDropLines && inRegSlab && Math.abs(reg.zLy) > 120) {
+        renderDropLine3D(db, cam, rx - camLy.xLy, ry - camLy.yLy, reg.zLy - camLy.zLy, -camLy.zLy, reg.color, innerX, innerY, x1, y1);
+      }
+
+      if (reg.kind === 'cluster' || reg.kind === 'nebula') {
+        const glyph = !inRegSlab ? '·' : reg.kind === 'cluster' ? '☼' : '▒';
+        const fg = !inRegSlab ? VGA.DARK_GRAY : reg.zLy < 0 ? dimVgaColor(reg.color, 1) : reg.color;
+        db.put3D(col, row, proj.depth + 2.0, glyph, fg, VGA.BLACK, innerX, innerY, x1, y1);
+      }
+
+      if (this.showLabels && (reg.kind === 'core' || reg.kind === 'arm' || scale === 'ARM')) {
+        labels.push({
+          col: col + 2,
+          row,
+          text: reg.name,
+          fg: reg.color,
+          prio: (reg.kind === 'core' ? 100 : 40) + proj.depth * 0.05,
+        });
+      }
+
+      this.pickables.push({
+        target: { type: 'region', region: reg },
+        col,
+        row,
+        radiusCols: 2.5,
+        priority: reg.kind === 'core' ? 5 : 2,
+        depth: proj.depth,
+      });
+    }
+
+    // 5. Mark Sgr A* and Sol [+] in 3D
+    const sgrA = this.catalog.byId.get('star_sgra');
+    if (sgrA) {
+      const p = projectRelative3D(cam, -camLy.xLy, -camLy.yLy, -camLy.zLy);
+      if (p.visible) {
+        const col = Math.round(p.col);
+        const row = Math.round(p.row);
+        if (col >= innerX && col < x1 && row >= innerY && row < y1) {
+          db.put3D(col, row, p.depth + 3.0, '@', VGA.BRIGHT_MAGENTA, VGA.BLACK, innerX, innerY, x1, y1);
+          this.pickables.push({ target: { type: 'star', star: sgrA }, col, row, radiusCols: 2, priority: 6, depth: p.depth });
+        }
+      }
+    }
+
+    const sol = this.catalog.byId.get('star_sol');
+    if (sol) {
+      const ev = evolveGalacticStarPosition(sol, this.daysSinceJ2000);
+      const p = projectRelative3D(cam, ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy);
+      if (p.visible) {
+        const col = Math.round(p.col);
+        const row = Math.round(p.row);
+        if (col >= innerX + 1 && col < x1 - 1 && row >= innerY && row < y1) {
+          if (this.showDropLines && Math.abs(ev.zLy) > 20) {
+            renderDropLine3D(db, cam, ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy, -camLy.zLy, VGA.BRIGHT_GREEN, innerX, innerY, x1, y1);
+          }
+          db.put3D(col - 1, row, p.depth + 4.0, '[', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+          db.put3D(col, row, p.depth + 4.0, '+', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+          db.put3D(col + 1, row, p.depth + 4.0, ']', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+          if (this.showLabels) {
+            labels.push({ col: col + 3, row, text: 'SOL', fg: VGA.BRIGHT_GREEN, prio: 500 });
+          }
+          this.pickables.push({ target: { type: 'star', star: sol }, col, row, radiusCols: 2.5, priority: 10, depth: p.depth });
+        }
+      }
+    }
+
+    // 6. Bright real stars overlay in ARM scale
+    if (scale === 'ARM') {
+      const nearbyRankById = new Map<string, number>();
+      for (const ne of this.nearbyEntries) nearbyRankById.set(ne.star.id, ne.rank);
+
+      for (const s of this.catalog.stars) {
+        const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
+        const inSlab = isProj || Math.abs(ev.zLy - this.slabCenterZLy) <= this.slabHalfThickLy;
+        if (!inSlab && this.layerMode === 'SLICE') continue;
+
+        const proj = projectRelative3D(cam, ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy);
+        if (!proj.visible) continue;
+        const col = Math.round(proj.col);
+        const row = Math.round(proj.row);
+        if (col < innerX || col >= x1 || row < innerY || row >= y1) continue;
+
+        const baseFg = inSlab ? spectralColor(s.spectralLetter) : VGA.DARK_GRAY;
+        const baseGlyph = !inSlab ? '·' : s.absMag != null && s.absMag < -2 ? 'O' : '*';
+        const dimmed = applyDepthDimming(baseFg, baseGlyph, proj.depth, innerW * 0.55);
+        const fg = ev.zLy < 0 && dimmed.fg !== VGA.DARK_GRAY ? dimVgaColor(dimmed.fg, 1) : dimmed.fg;
+
+        db.put3D(col, row, proj.depth + 2.5, dimmed.glyph, fg, VGA.BLACK, innerX, innerY, x1, y1);
+        this.starsDrawn++;
+        if (inSlab) {
+          this.pickables.push({ target: { type: 'star', star: s }, col, row, radiusCols: 1.8, priority: 4, depth: proj.depth });
+          if (this.showDropLines && Math.abs(ev.zLy) > 60) {
+            renderDropLine3D(db, cam, ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy, -camLy.zLy, fg, innerX, innerY, x1, y1);
+          }
+        }
+        const rank = nearbyRankById.get(s.id);
+        if (rank !== undefined && this.nearbyHoverIdx >= 0 && this.nearbyEntries[this.nearbyHoverIdx]?.star.id === s.id) {
+          buf.putClipped(col - 1, row, '<', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+          buf.putClipped(col + 1, row, '>', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+      }
+    }
+
+    labels.sort((a, b) => b.prio - a.prio);
+    let placedLabels = 0;
+    for (const lb of labels) {
+      if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
+      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+        placedLabels++;
+      }
+    }
+
+    this.drawSelectionBracketsOnMap(buf, rects);
+    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
+  }
+
+  private renderNeighbourhood3DView(
+    buf: AsciiCellBuffer,
+    db: AsciiDepthBuffer,
+    rects: ReturnType<typeof computeLayout>,
+    cam: Camera3DState
+  ): void {
+    const { innerX, innerY, innerW, innerH } = rects;
+    const x1 = innerX + innerW;
+    const y1 = innerY + innerH;
+    const camLy = this.getCameraGalacticLy();
+    const lyPerCol = this.metersPerCell / LY_M;
+    const viewWidthLy = innerW * lyPerCol;
+
+    const groundZLy = Math.abs(camLy.zLy) <= viewWidthLy * 0.65 ? 0 : this.slabCenterZLy;
+    const gridStepLy = viewWidthLy > 400 ? 100 : viewWidthLy > 80 ? 20 : viewWidthLy > 20 ? 5 : 1;
+    renderGroundGrid3D(db, cam, gridStepLy, 3, groundZLy - camLy.zLy, camLy.xLy, camLy.yLy, innerX, innerY, x1, y1);
+
+    if (this.layerMode === 'SLICE' || this.layerMode === 'SLICE_GHOST') {
+      renderSlabBox3D(
+        db,
+        cam,
+        viewWidthLy * 0.42,
+        this.slabCenterZLy - this.slabHalfThickLy - camLy.zLy,
+        this.slabCenterZLy + this.slabHalfThickLy - camLy.zLy,
+        innerX,
+        innerY,
+        x1,
+        y1
+      );
+    }
+
+    const tierLy = viewWidthLy <= 85 ? 4 : viewWidthLy <= 420 ? 16 : 64;
+    const halfVolLy = viewWidthLy * 0.72;
+    const zSpan =
+      this.layerMode === 'PROJECTION'
+        ? Math.max(halfVolLy, 4500)
+        : this.layerMode === 'SLICE_GHOST'
+          ? Math.max(halfVolLy, Math.min(4000, this.slabHalfThickLy * 2.5 + 150))
+          : Math.min(halfVolLy + this.slabHalfThickLy, this.slabHalfThickLy);
+
+    const cx0 = Math.floor((camLy.xLy - halfVolLy) / tierLy);
+    const cx1 = Math.floor((camLy.xLy + halfVolLy) / tierLy);
+    const cy0 = Math.floor((camLy.yLy - halfVolLy) / tierLy);
+    const cy1 = Math.floor((camLy.yLy + halfVolLy) / tierLy);
+    const midCz = Math.floor(camLy.zLy / tierLy);
+    const czSpanCells = this.layerMode === 'SLICE' ? Math.max(1, Math.ceil(this.slabHalfThickLy / tierLy)) : 2;
+    const cz0 = Math.max(Math.floor((this.slabCenterZLy - zSpan) / tierLy), midCz - czSpanCells);
+    const cz1 = Math.min(Math.floor((this.slabCenterZLy + zSpan) / tierLy), midCz + czSpanCells);
+
+    interface StarCand {
+      star: StarRecord;
+      dx: number;
+      dy: number;
+      dz: number;
+      zLy: number;
+      col: number;
+      row: number;
+      depth: number;
+      inSlab: boolean;
+      isReal: boolean;
+      speedCells: number;
+    }
+
+    const seenIds = new Set<string>();
+    const drawnStars: StarCand[] = [];
+    const spdScale = this.paused ? 0 : TIME_SPEED_STEPS[this.speedIndex]!.scale;
+    const days = this.daysSinceJ2000;
+    const nearEpoch = Math.abs(days) < 1e-4;
+    const linearEpoch = !nearEpoch && Math.abs(days) < 365250;
+    const dtLyPerKms = linearEpoch ? (days * DAY_SEC * 1000) / LY_M : 0;
+    let totalInSlabSeen = 0;
+
+    const considerStar = (
+      s: StarRecord,
+      xLy: number,
+      yLy: number,
+      zLy: number,
+      vxKms: number,
+      vyKms: number,
+      isReal: boolean
+    ): void => {
+      const dzSlab = Math.abs(zLy - this.slabCenterZLy);
+      const inSlab = this.layerMode === 'PROJECTION' || dzSlab <= this.slabHalfThickLy;
+      if (!inSlab && this.layerMode === 'SLICE') return;
+      if (!inSlab && dzSlab > zSpan) return;
+
+      const dx = xLy - camLy.xLy;
+      const dy = yLy - camLy.yLy;
+      const dz = zLy - camLy.zLy;
+      const proj = projectRelative3D(cam, dx, dy, dz);
+      if (!proj.visible) return;
+      const col = Math.round(proj.col);
+      const row = Math.round(proj.row);
+      if (col < innerX || col >= x1 || row < innerY || row >= y1) return;
+
+      const spdCells = spdScale === 0 ? 0 : (Math.hypot(vxKms, vyKms) * 1000 * spdScale) / this.metersPerCell;
+      if (spdCells > 6) this.blurWarning = true;
+      if (inSlab) totalInSlabSeen++;
+
+      if (drawnStars.length < GALAXY_CONFIG.maxDrawnStarsPerFrame || isReal) {
+        drawnStars.push({
+          star: s,
+          dx,
+          dy,
+          dz,
+          zLy,
+          col,
+          row,
+          depth: proj.depth,
+          inSlab,
+          isReal,
+          speedCells: spdCells,
+        });
+      }
+    };
+
+    for (const s of this.catalog.stars) {
+      let xLy = s.xLy;
+      let yLy = s.yLy;
+      let zLy = s.zLy;
+      let vxKms = s.vxKms;
+      let vyKms = s.vyKms;
+      if (linearEpoch && !s.isSgrAStar) {
+        xLy += vxKms * dtLyPerKms;
+        yLy += vyKms * dtLyPerKms;
+        zLy += s.vzKms * dtLyPerKms;
+      } else if (!nearEpoch) {
+        const ev = evolveGalacticStarPosition(s, days);
+        xLy = ev.xLy;
+        yLy = ev.yLy;
+        zLy = ev.zLy;
+        vxKms = ev.vxKms;
+        vyKms = ev.vyKms;
+      }
+      seenIds.add(s.id);
+      considerStar(s, xLy, yLy, zLy, vxKms, vyKms, true);
+    }
+
+    const cells: { cx: number; cy: number; cz: number; dist: number }[] = [];
+    const midCx = Math.floor(camLy.xLy / tierLy);
+    const midCy = Math.floor(camLy.yLy / tierLy);
+    for (let cz = cz0; cz <= cz1; cz++) {
+      const dzc = cz - midCz;
+      for (let cy = cy0; cy <= cy1; cy++) {
+        const dyc = cy - midCy;
+        for (let cx = cx0; cx <= cx1; cx++) {
+          const dxc = cx - midCx;
+          cells.push({ cx, cy, cz, dist: dxc * dxc + dyc * dyc + dzc * dzc * 4 });
+        }
+      }
+    }
+    cells.sort((a, b) => a.dist - b.dist);
+
+    let pendingCells = 0;
+    const queryLimit = Math.min(cells.length, 700);
+    for (let i = 0; i < queryLimit; i++) {
+      const cell = cells[i]!;
+      const realCount = this.catalog.countRealStarsInCell(tierLy, cell.cx, cell.cy, cell.cz);
+      const res = this.starCache.getProgressive(
+        this.seed,
+        this.totalStarsBillion,
+        tierLy,
+        cell.cx,
+        cell.cy,
+        cell.cz,
+        realCount
+      );
+      if (res.pending) pendingCells++;
+      for (let j = 0; j < res.stars.length; j++) {
+        const s = res.stars[j]!;
+        if (seenIds.has(s.id)) continue;
+        let xLy = s.xLy;
+        let yLy = s.yLy;
+        let zLy = s.zLy;
+        let vxKms = s.vxKms;
+        let vyKms = s.vyKms;
+        if (linearEpoch && !s.isSgrAStar) {
+          xLy += vxKms * dtLyPerKms;
+          yLy += vyKms * dtLyPerKms;
+          zLy += s.vzKms * dtLyPerKms;
+        } else if (!nearEpoch) {
+          const ev = evolveGalacticStarPosition(s, days);
+          xLy = ev.xLy;
+          yLy = ev.yLy;
+          zLy = ev.zLy;
+          vxKms = ev.vxKms;
+          vyKms = ev.vyKms;
+        }
+        considerStar(s, xLy, yLy, zLy, vxKms, vyKms, false);
+      }
+    }
+
+    if (totalInSlabSeen > GALAXY_CONFIG.maxDrawnStarsPerFrame) {
+      this.starsHidden = totalInSlabSeen - GALAXY_CONFIG.maxDrawnStarsPerFrame;
+    }
+
+    const nearbyRankById = new Map<string, number>();
+    for (const ne of this.nearbyEntries) nearbyRankById.set(ne.star.id, ne.rank);
+
+    const labelList: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
+    const brightScale = Math.max(0.01, Math.pow(viewWidthLy / 40, 1.5));
+    let dropLinesDrawn = 0;
+
+    for (const c of drawnStars) {
+      if (!c.inSlab) {
+        if (db.put3D(c.col, c.row, c.depth, '·', VGA.DARK_GRAY, VGA.BLACK, innerX, innerY, x1, y1)) {
+          this.starsDrawn++;
+        }
+        continue;
+      }
+
+      const lumSol = (c.star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
+      const appBrightness = lumSol / brightScale;
+      let glyph = '.';
+      if (c.star.spectralLetter === 'D') glyph = 'o';
+      else if (c.star.spectralLetter === 'RG' || appBrightness > 18) glyph = 'O';
+      else if (appBrightness > 2.2 || c.star.provenance === 'REAL') glyph = '*';
+      else if (appBrightness > 0.25) glyph = '+';
+
+      const baseFg = spectralColor(c.star.spectralLetter);
+      const dimmed = applyDepthDimming(baseFg, glyph, c.depth, innerW * 0.55);
+      const fg = c.zLy < groundZLy - 0.5 && dimmed.fg !== VGA.DARK_GRAY ? dimVgaColor(dimmed.fg, 1) : dimmed.fg;
+
+      if (db.put3D(c.col, c.row, c.depth, dimmed.glyph, fg, VGA.BLACK, innerX, innerY, x1, y1)) {
+        this.starsDrawn++;
+      }
+
+      const rank = nearbyRankById.get(c.star.id);
+      const isSel =
+        this.selected &&
+        (this.selected.type === 'star' || this.selected.type === 'planet' || this.selected.type === 'moon') &&
+        this.selected.star.id === c.star.id;
+
+      if (this.showDropLines && (isSel || c.isReal || rank !== undefined || dropLinesDrawn < 24)) {
+        renderDropLine3D(db, cam, c.dx, c.dy, c.dz, groundZLy - camLy.zLy, baseFg, innerX, innerY, x1, y1);
+        dropLinesDrawn++;
+      }
+
+      if (c.star.multiplicity > 1 && viewWidthLy < 25) {
+        db.put3D(c.col + 1, c.row, c.depth - 0.05, '.', fg, VGA.BLACK, innerX, innerY, x1, y1);
+      }
+
+      if (rank !== undefined) {
+        const isHoveredNb =
+          this.nearbyHoverIdx >= 0 && this.nearbyEntries[this.nearbyHoverIdx]?.star.id === c.star.id;
+        if (isHoveredNb) {
+          buf.putClipped(c.col - 1, c.row, '<', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+          buf.putClipped(c.col + 1, c.row, '>', VGA.BRIGHT_GREEN, VGA.BLACK, innerX, innerY, x1, y1);
+        } else if (!this.showLabels) {
+          const rankBadge = rank <= 9 ? String(rank) : String.fromCharCode(65 + rank - 10);
+          buf.putClipped(c.col + 1, c.row, rankBadge, VGA.BRIGHT_CYAN, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+      }
+
+      this.pickables.push({
+        target: { type: 'star', star: c.star },
+        col: c.col,
+        row: c.row,
+        radiusCols: 1.5,
+        priority: c.isReal ? 5 : 1,
+        depth: c.depth,
+      });
+
+      if (this.showLabels && (isSel || c.isReal || rank !== undefined)) {
+        const tag = rank !== undefined ? `${rank}:${c.star.name}` : c.star.name;
+        labelList.push({
+          col: c.col + 2,
+          row: c.row,
+          text: tag.slice(0, 16),
+          fg: isSel ? VGA.WHITE : rank !== undefined ? VGA.BRIGHT_CYAN : fg,
+          prio: (isSel ? 1000 : rank !== undefined ? 60 - rank : 10) + c.depth * 0.05,
+        });
+      }
+    }
+
+    labelList.sort((a, b) => b.prio - a.prio);
+    let placedLabels = 0;
+    for (const lb of labelList) {
+      if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
+      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+        placedLabels++;
+      }
+    }
+
+    if (this.starsHidden > 0) {
+      buf.text(innerX + 2, y1 - 2, `${this.starsHidden.toLocaleString()} fainter stars hidden, zoom in`, VGA.YELLOW, VGA.BLACK);
+    } else if (pendingCells > 0) {
+      buf.text(innerX + 2, y1 - 2, `Streaming ${pendingCells} cells...`, VGA.DARK_GRAY, VGA.BLACK);
+    }
+
+    this.drawSelectionBracketsOnMap(buf, rects);
+    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
+  }
+
+  private renderSystemOrPlanet3DView(
+    buf: AsciiCellBuffer,
+    db: AsciiDepthBuffer,
+    rects: ReturnType<typeof computeLayout>,
+    scale: ScaleLevel,
+    cam: Camera3DState
+  ): void {
+    const star = this.systemStar;
+    if (!star) return;
+
+    const { innerX, innerY, innerW, innerH } = rects;
+    const x1 = innerX + innerW;
+    const y1 = innerY + innerH;
+    const centerCol = innerX + innerW / 2;
+    const centerRow = innerY + innerH / 2;
+    const cellAspect = GALAXY_CONFIG.cellAspectRatio;
+    const planets = this.ensureStarPlanets(star);
+    const starMass = star.massKg ?? SOLAR_MASS_KG;
+    const lumSol = (star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
+
+    const camBasisForDisc = {
+      R: cam.basis.R,
+      U: cam.basis.U,
+      C: cam.basis.E,
+    };
+
+    const starRel = { x: -this.systemLocalM.x, y: -this.systemLocalM.y, z: -this.systemLocalM.z };
+    const starProj = projectRelative3D(cam, starRel.x, starRel.y, starRel.z);
+
+    // 1. Ecliptic ground reference grid at SYSTEM scale
+    if (scale === 'SYSTEM') {
+      const spanAu = Math.max(0.2, (this.metersPerCell * innerW) / AU_M);
+      const rawStepAu = spanAu / 5;
+      const pow10 = Math.pow(10, Math.floor(Math.log10(Math.max(1e-4, rawStepAu))));
+      const niceAu = rawStepAu / pow10 < 1.5 ? pow10 : rawStepAu / pow10 < 3.5 ? 2 * pow10 : 5 * pow10;
+      renderGroundGrid3D(
+        db,
+        cam,
+        niceAu * AU_M,
+        3,
+        -this.systemLocalM.z,
+        this.systemLocalM.x,
+        this.systemLocalM.y,
+        innerX,
+        innerY,
+        x1,
+        y1
+      );
+    }
+
+    // 2. Belts (Asteroid belt, Kuiper belt, Oort cloud in true 3D)
+    if (star.belts && scale === 'SYSTEM') {
+      for (const belt of star.belts) {
+        const midAu = (belt.innerAu + belt.outerAu) * 0.5;
+        const rCols = (midAu * AU_M) / this.metersPerCell;
+        if (rCols >= 4 && rCols < 450) {
+          const isOort = belt.name.toLowerCase().includes('oort') || midAu > 500;
+          for (let i = 0; i < belt.countDots; i++) {
+            const ang = (i * 2.399963) % (Math.PI * 2);
+            const frac = ((i * 37) % 100) / 100;
+            const rAu = belt.innerAu + frac * (belt.outerAu - belt.innerAu);
+            const rM = rAu * AU_M;
+            const zFrac = (((i * 53) % 100) / 50 - 1);
+            const zM = isOort ? zFrac * rM * 0.75 : zFrac * rM * 0.06;
+            const xyScale = isOort ? Math.sqrt(Math.max(0.05, 1 - zFrac * zFrac * 0.56)) : 1;
+            const pt = projectRelative3D(
+              cam,
+              starRel.x + Math.cos(ang) * rM * xyScale,
+              starRel.y + Math.sin(ang) * rM * xyScale,
+              starRel.z + zM
+            );
+            if (!pt.visible) continue;
+            const fg = pt.depth < starProj.depth - 2 ? dimVgaColor(belt.color, 1) : belt.color;
+            db.put3D(pt.col, pt.row, pt.depth - 0.1, '.', fg, VGA.BLACK, innerX, innerY, x1, y1);
+          }
+        }
+      }
+    }
+
+    // 3. Habitable Zone & Frost Line rings in 3D on z = 0
+    if (this.showHabitableZone && !star.isSgrAStar && scale === 'SYSTEM') {
+      const rings3d = [
+        { rM: 0.95 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M, fg: VGA.GREEN, ch: '.', step: 2 },
+        { rM: 1.37 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M, fg: VGA.GREEN, ch: '.', step: 2 },
+        { rM: 2.7 * Math.sqrt(Math.max(1e-6, lumSol)) * AU_M, fg: VGA.CYAN, ch: ':', step: 3 },
+      ];
+      for (const rg of rings3d) {
+        const rCols = rg.rM / this.metersPerCell;
+        if (rCols < 3 || rCols > 3000) continue;
+        const ptsCount = 72;
+        for (let i = 0; i < ptsCount; i += rg.step) {
+          const ang = (i / ptsCount) * Math.PI * 2;
+          const pt = projectRelative3D(
+            cam,
+            starRel.x + Math.cos(ang) * rg.rM,
+            starRel.y + Math.sin(ang) * rg.rM,
+            starRel.z
+          );
+          if (!pt.visible) continue;
+          const fg = pt.depth < starProj.depth ? dimVgaColor(rg.fg, 2) : rg.fg;
+          db.put3D(pt.col, pt.row, pt.depth - 0.3, rg.ch, fg, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+      }
+    }
+
+    // 4. Planet 3D Keplerian Orbits (back half dimmer than front half; selected highlighted)
+    if (this.showOrbits) {
+      for (const p of planets) {
+        const isSelPlanet =
+          (this.selected?.type === 'planet' && this.selected.planet.id === p.id) ||
+          (this.selected?.type === 'moon' && this.selected.planet.id === p.id);
+        const orbitCols = p.orbit.aM / this.metersPerCell;
+        if (orbitCols < 2 || orbitCols > 4000) continue;
+
+        const pts = sampleOrbitPoints(p.orbit, starMass, this.daysSinceJ2000, 96);
+        const step = isSelPlanet ? 1 : 2;
+        for (let i = 0; i < pts.length; i += step) {
+          const pt0 = pts[i]!;
+          const pt1 = pts[(i + step) % pts.length]!;
+          const p0 = projectRelative3D(cam, starRel.x + pt0.x, starRel.y + pt0.y, starRel.z + pt0.z);
+          const p1 = projectRelative3D(cam, starRel.x + pt1.x, starRel.y + pt1.y, starRel.z + pt1.z);
+          if (!p0.visible || !p1.visible) continue;
+          const midDepth = (p0.depth + p1.depth) * 0.5;
+          const isBackHalf = midDepth < starProj.depth;
+          const fg = isSelPlanet
+            ? isBackHalf
+              ? VGA.CYAN
+              : VGA.BRIGHT_CYAN
+            : isBackHalf
+              ? VGA.DARK_GRAY
+              : VGA.LIGHT_GRAY;
+          const ch = isSelPlanet ? (isBackHalf ? '.' : '·') : '.';
+          db.drawLine3D(p0, p1, ch, fg, innerX, innerY, x1, y1, isSelPlanet ? 1 : 2);
+        }
+      }
+    }
+
+    const intersectsViewport = (col: number, row: number, radCols: number): boolean => {
+      const radRows = radCols / cellAspect;
+      return col + radCols >= innerX && col - radCols < x1 && row + radRows >= innerY && row - radRows < y1;
+    };
+    const centerInViewport = (col: number, row: number): boolean =>
+      col >= innerX && col < x1 && row >= innerY && row < y1;
+
+    const deferredLabels: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
+
+    // 5. Central Star
+    if (starProj.visible) {
+      const starRadCols = (star.radiusM ?? 6.957e8) * starProj.scale;
+      const starFg = spectralColor(star.spectralLetter);
+      if (intersectsViewport(starProj.col, starProj.row, Math.max(1.5, starRadCols))) {
+        const isSelectedStar = this.selected?.type === 'star' && this.selected.star.id === star.id;
+        if (starRadCols >= 1.2) {
+          renderBodyDiscAndRings(buf, this.surfaceCache, descriptorFromStar(star), {
+            cx: starProj.col,
+            cy: starProj.row,
+            radCols: starRadCols,
+            sunDirWorld: { x: 0, y: 0, z: 1 },
+            daysSinceJ2000: this.daysSinceJ2000,
+            clipX0: innerX,
+            clipY0: innerY,
+            clipX1: x1,
+            clipY1: y1,
+            flatColorMode: this.flatColorMode,
+            showFeatures: false,
+            showCityLights: false,
+            isFocusedMoon: false,
+            cameraBasis: camBasisForDisc,
+            depthBuf: { db, baseDepth: starProj.depth },
+          });
+        } else {
+          db.put3D(starProj.col, starProj.row, starProj.depth, star.isSgrAStar ? '@' : '*', starFg, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+
+        this.pickables.push({
+          target: { type: 'star', star },
+          col: Math.round(starProj.col),
+          row: Math.round(starProj.row),
+          radiusCols: Math.max(1.5, starRadCols),
+          priority: isSelectedStar ? 10 : 8,
+          depth: starProj.depth,
+        });
+
+        if (this.showLabels && centerInViewport(starProj.col, starProj.row)) {
+          deferredLabels.push({
+            col: Math.round(starProj.col) + Math.max(2, Math.round(starRadCols) + 1),
+            row: Math.round(starProj.row),
+            text: star.name,
+            fg: isSelectedStar ? VGA.WHITE : starFg,
+            prio: isSelectedStar ? 1000 : 50,
+          });
+        }
+      }
+    }
+
+    // Companion stars
+    if (star.companions) {
+      for (const comp of star.companions) {
+        const csv = computeOrbitalState(comp.orbit, starMass, this.daysSinceJ2000);
+        const cProj = projectRelative3D(cam, starRel.x + csv.x, starRel.y + csv.y, starRel.z + csv.z);
+        if (!cProj.visible) continue;
+        const cr = (comp.radiusM ?? 3e8) * cProj.scale;
+        if (!intersectsViewport(cProj.col, cProj.row, Math.max(1.5, cr))) continue;
+        const cfg = spectralColor(comp.spectralLetter);
+        if (cr >= 1.2) {
+          renderBodyDiscAndRings(
+            buf,
+            this.surfaceCache,
+            {
+              id: comp.id,
+              name: comp.name,
+              kind: 'star',
+              provenance: star.provenance,
+              radiusM: comp.radiusM ?? 3e8,
+              rotationPeriodHr: 600,
+              axialTiltDeg: 5,
+              tidalLocked: false,
+              albedo: 1,
+              teqK: 5000,
+              hasAtmosphere: false,
+              atmospherePressureAtm: 0,
+              rings: null,
+              isIrregular: false,
+              spectralLetter: comp.spectralLetter,
+            },
+            {
+              cx: cProj.col,
+              cy: cProj.row,
+              radCols: cr,
+              sunDirWorld: { x: 0, y: 0, z: 1 },
+              daysSinceJ2000: this.daysSinceJ2000,
+              clipX0: innerX,
+              clipY0: innerY,
+              clipX1: x1,
+              clipY1: y1,
+              flatColorMode: this.flatColorMode,
+              showFeatures: false,
+              showCityLights: false,
+              isFocusedMoon: false,
+              cameraBasis: camBasisForDisc,
+              depthBuf: { db, baseDepth: cProj.depth },
+            }
+          );
+        } else {
+          db.put3D(cProj.col, cProj.row, cProj.depth, '*', cfg, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+        if (this.showLabels && centerInViewport(cProj.col, cProj.row)) {
+          deferredLabels.push({
+            col: Math.round(cProj.col) + Math.max(2, Math.round(cr) + 1),
+            row: Math.round(cProj.row),
+            text: comp.name,
+            fg: cfg,
+            prio: 30 + cProj.depth * 0.05,
+          });
+        }
+      }
+    }
+
+    // 6. Planets & Moons
+    const spdScale = this.paused ? 0 : TIME_SPEED_STEPS[this.speedIndex]!.scale;
+    for (const p of planets) {
+      const sv = this.getPlanetPosMeters(star, p);
+      const pRelX = starRel.x + sv.x;
+      const pRelY = starRel.y + sv.y;
+      const pRelZ = starRel.z + sv.z;
+      const pProj = projectRelative3D(cam, pRelX, pRelY, pRelZ);
+      if (!pProj.visible) continue;
+
+      const speedCells = (Math.hypot(sv.vx, sv.vy, sv.vz) * spdScale) / this.metersPerCell;
+      if (speedCells > 6 && Math.hypot(pProj.col - centerCol, pProj.row - centerRow) < innerW) {
+        this.blurWarning = true;
+      }
+
+      const pRadCols = (p.radiusM ?? 6.371e6) * pProj.scale;
+      const ringOuterCols = p.rings ? p.rings.outerRadiusM * pProj.scale : 0;
+      const maxVisualCols = Math.max(1.5, pRadCols, ringOuterCols);
+      const pOnScreen = intersectsViewport(pProj.col, pProj.row, maxVisualCols);
+      const pFg = planetColor(p.kind);
+      const isSelectedP = this.selected?.type === 'planet' && this.selected.planet.id === p.id;
+      const isParentOfSelectedMoon = this.selected?.type === 'moon' && this.selected.planet.id === p.id;
+
+      const sunDistM = Math.hypot(sv.x, sv.y, sv.z);
+      const sunDirWorld =
+        sunDistM > 1
+          ? { x: -sv.x / sunDistM, y: -sv.y / sunDistM, z: -sv.z / sunDistM }
+          : { x: 1, y: 0, z: 0 };
+
+      if (pOnScreen) {
+        if (this.showDropLines && scale === 'SYSTEM') {
+          renderDropLine3D(db, cam, pRelX, pRelY, pRelZ, starRel.z, pFg, innerX, innerY, x1, y1);
+        }
+
+        if (pRadCols >= 1.2 || (p.rings !== null && ringOuterCols >= 1.6 && pRadCols >= 0.7)) {
+          const pDesc = descriptorFromPlanet(p, star.luminosityW ?? SOLAR_LUM_W);
+          const moonShadows =
+            pRadCols >= 3.0 && p.moons.length > 0
+              ? buildPlanetMoonShadowSpheres(p, sv, this.daysSinceJ2000)
+              : undefined;
+          renderBodyDiscAndRings(buf, this.surfaceCache, pDesc, {
+            cx: pProj.col,
+            cy: pProj.row,
+            radCols: Math.max(0.85, pRadCols),
+            sunDirWorld,
+            daysSinceJ2000: this.daysSinceJ2000,
+            clipX0: innerX,
+            clipY0: innerY,
+            clipX1: x1,
+            clipY1: y1,
+            flatColorMode: this.flatColorMode,
+            showFeatures: this.showSurfaceFeatures && (isSelectedP || pRadCols >= 12),
+            showCityLights: this.showCityLights,
+            isFocusedMoon: false,
+            moonShadows,
+            cameraBasis: camBasisForDisc,
+            depthBuf: { db, baseDepth: pProj.depth },
+          });
+        } else {
+          const glyph =
+            p.kind === 'gas giant' || p.kind === 'hot Jupiter'
+              ? 'O'
+              : p.kind === 'ice giant' || p.kind === 'mini-Neptune'
+                ? '0'
+                : p.kind === 'comet'
+                  ? '*'
+                  : p.kind === 'dwarf planet' || p.kind === 'asteroid'
+                    ? '.'
+                    : 'o';
+          const markerFg = sv.z < 0 && scale === 'SYSTEM' ? dimVgaColor(pFg, 1) : pFg;
+          db.put3D(pProj.col, pProj.row, pProj.depth, glyph, markerFg, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+
+        this.pickables.push({
+          target: { type: 'planet', star, planet: p },
+          col: Math.round(pProj.col),
+          row: Math.round(pProj.row),
+          radiusCols: Math.max(1.5, pRadCols),
+          priority: isSelectedP ? 10 : 6,
+          depth: pProj.depth,
+        });
+
+        if (this.showLabels && centerInViewport(pProj.col, pProj.row)) {
+          deferredLabels.push({
+            col: Math.round(pProj.col) + Math.max(2, Math.round(maxVisualCols) + 1),
+            row: Math.round(pProj.row),
+            text: p.name,
+            fg: isSelectedP ? VGA.WHITE : pFg,
+            prio: (isSelectedP ? 1000 : isParentOfSelectedMoon ? 200 : 20) + pProj.depth * 0.05,
+          });
+        }
+      }
+
+      const pMass = p.massKg ?? 1e24;
+      const checkMoonParent = pOnScreen || isParentOfSelectedMoon || scale === 'PLANET';
+      if (!checkMoonParent) continue;
+
+      for (const m of p.moons) {
+        const isSelMoon = this.selected?.type === 'moon' && this.selected.moon.id === m.id;
+        const mOrbitCols = m.orbit.aM * pProj.scale;
+        if (mOrbitCols < 1.3 && scale !== 'PLANET' && !isSelMoon) continue;
+
+        if (this.showOrbits && mOrbitCols >= 2.0 && mOrbitCols < 600) {
+          const mPts = sampleOrbitPoints(m.orbit, pMass, this.daysSinceJ2000, 64);
+          const step = isSelMoon ? 1 : 2;
+          for (let i = 0; i < mPts.length; i += step) {
+            const mp0 = mPts[i]!;
+            const mp1 = mPts[(i + step) % mPts.length]!;
+            const sc0 = projectRelative3D(cam, pRelX + mp0.x, pRelY + mp0.y, pRelZ + mp0.z);
+            const sc1 = projectRelative3D(cam, pRelX + mp1.x, pRelY + mp1.y, pRelZ + mp1.z);
+            if (!sc0.visible || !sc1.visible) continue;
+            const isBack = (sc0.depth + sc1.depth) * 0.5 < pProj.depth;
+            const orbFg = isSelMoon
+              ? isBack
+                ? VGA.CYAN
+                : VGA.BRIGHT_CYAN
+              : isBack
+                ? VGA.DARK_GRAY
+                : VGA.LIGHT_GRAY;
+            db.drawLine3D(sc0, sc1, '.', orbFg, innerX, innerY, x1, y1, isSelMoon ? 1 : 2);
+          }
+        }
+
+        const msv = computeOrbitalState(m.orbit, pMass, this.daysSinceJ2000);
+        const mRelX = pRelX + msv.x;
+        const mRelY = pRelY + msv.y;
+        const mRelZ = pRelZ + msv.z;
+        const mProj = projectRelative3D(cam, mRelX, mRelY, mRelZ);
+        if (!mProj.visible) continue;
+        const mRadCols = (m.radiusM ?? 1e6) * mProj.scale;
+        if (!intersectsViewport(mProj.col, mProj.row, Math.max(1.5, mRadCols))) continue;
+
+        if (this.showDropLines && scale === 'PLANET' && (isSelMoon || mOrbitCols >= 4)) {
+          renderDropLine3D(db, cam, mRelX, mRelY, mRelZ, pRelZ, VGA.LIGHT_GRAY, innerX, innerY, x1, y1);
+        }
+
+        if (mRadCols >= 1.2) {
+          const mDesc = descriptorFromMoon(m, p, star.luminosityW ?? SOLAR_LUM_W);
+          const msx = -(sv.x + msv.x);
+          const msy = -(sv.y + msv.y);
+          const msz = -(sv.z + msv.z);
+          const msLen = Math.hypot(msx, msy, msz) || 1;
+          const mSunDir = { x: msx / msLen, y: msy / msLen, z: msz / msLen };
+          const pDistLen = Math.hypot(msv.x, msv.y, msv.z) || 1;
+          const parentDirWorld = {
+            x: -msv.x / pDistLen,
+            y: -msv.y / pDistLen,
+            z: -msv.z / pDistLen,
+          };
+          const mRadM = Math.max(1, m.radiusM ?? 1e6);
+          const parentShadow =
+            mRadCols >= 1.6
+              ? {
+                  x: -msv.x / mRadM,
+                  y: -msv.y / mRadM,
+                  z: -msv.z / mRadM,
+                  radiusNorm: (p.radiusM ?? 6.371e6) / mRadM,
+                }
+              : null;
+
+          renderBodyDiscAndRings(buf, this.surfaceCache, mDesc, {
+            cx: mProj.col,
+            cy: mProj.row,
+            radCols: mRadCols,
+            sunDirWorld: mSunDir,
+            daysSinceJ2000: this.daysSinceJ2000,
+            clipX0: innerX,
+            clipY0: innerY,
+            clipX1: x1,
+            clipY1: y1,
+            flatColorMode: this.flatColorMode,
+            showFeatures: this.showSurfaceFeatures && (isSelMoon || mRadCols >= 10),
+            showCityLights: false,
+            isFocusedMoon: false,
+            parentDirWorld,
+            parentShadow,
+            cameraBasis: camBasisForDisc,
+            depthBuf: { db, baseDepth: mProj.depth },
+          });
+        } else {
+          db.put3D(mProj.col, mProj.row, mProj.depth, '·', VGA.WHITE, VGA.BLACK, innerX, innerY, x1, y1);
+        }
+
+        this.pickables.push({
+          target: { type: 'moon', star, planet: p, moon: m },
+          col: Math.round(mProj.col),
+          row: Math.round(mProj.row),
+          radiusCols: Math.max(1.4, mRadCols),
+          priority: isSelMoon ? 11 : 7,
+          depth: mProj.depth,
+        });
+
+        if (
+          this.showLabels &&
+          (scale === 'PLANET' || mOrbitCols >= 5 || isSelMoon) &&
+          centerInViewport(mProj.col, mProj.row)
+        ) {
+          deferredLabels.push({
+            col: Math.round(mProj.col) + Math.max(2, Math.round(mRadCols) + 1),
+            row: Math.round(mProj.row),
+            text: m.name,
+            fg: isSelMoon ? VGA.WHITE : VGA.LIGHT_GRAY,
+            prio: (isSelMoon ? 1100 : 15) + mProj.depth * 0.05,
+          });
+        }
+      }
+    }
+
+    // 7. [J] Light ray & shadow cone guides for selected body
+    if (this.showLightShadowGuides && this.selected && (this.selected.type === 'planet' || this.selected.type === 'moon')) {
+      this.renderLightShadowGuide3D(db, cam, starRel, rects);
+    }
+
+    // 8. Place up to 15 de-cluttered labels
+    deferredLabels.sort((a, b) => b.prio - a.prio);
+    let placedLabels = 0;
+    for (const lb of deferredLabels) {
+      if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
+      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+        placedLabels++;
+      }
+    }
+
+    this.drawSelectionBracketsOnMap(buf, rects);
+    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
+  }
+
+  private renderLightShadowGuide3D(
+    db: AsciiDepthBuffer,
+    cam: Camera3DState,
+    starRel: { x: number; y: number; z: number },
+    rects: ReturnType<typeof computeLayout>
+  ): void {
+    if (!this.selected || (this.selected.type !== 'planet' && this.selected.type !== 'moon')) return;
+    const { innerX, innerY, innerW, innerH } = rects;
+    const x1 = innerX + innerW;
+    const y1 = innerY + innerH;
+
+    const star = this.selected.star;
+    const p = this.selected.planet;
+    const pSv = this.getPlanetPosMeters(star, p);
+    let bx = pSv.x;
+    let by = pSv.y;
+    let bz = pSv.z;
+    let bodyRadM = p.radiusM ?? 6.371e6;
+
+    if (this.selected.type === 'moon') {
+      const mSv = computeOrbitalState(this.selected.moon.orbit, p.massKg ?? 1e24, this.daysSinceJ2000);
+      bx += mSv.x;
+      by += mSv.y;
+      bz += mSv.z;
+      bodyRadM = this.selected.moon.radiusM ?? 1e6;
+    }
+
+    const dist = Math.hypot(bx, by, bz) || 1;
+    const ux = bx / dist;
+    const uy = by / dist;
+    const uz = bz / dist;
+
+    // Incoming starlight ray from Star toward body
+    const rayStartLen = Math.min(dist, this.metersPerCell * 45);
+    const pRayStart = projectRelative3D(
+      cam,
+      starRel.x + bx - ux * rayStartLen,
+      starRel.y + by - uy * rayStartLen,
+      starRel.z + bz - uz * rayStartLen
+    );
+    const pBody = projectRelative3D(cam, starRel.x + bx, starRel.y + by, starRel.z + bz);
+    db.drawLine3D(pRayStart, pBody, '·', VGA.YELLOW, innerX, innerY, x1, y1, 2);
+
+    // Shadow cone edges behind body away from Star
+    const perp = Math.abs(uz) < 0.9 ? { x: -uy, y: ux, z: 0 } : { x: 1, y: 0, z: 0 };
+    const plen = Math.hypot(perp.x, perp.y, perp.z) || 1;
+    const px = perp.x / plen;
+    const py = perp.y / plen;
+    const pz = perp.z / plen;
+
+    const coneLenM = Math.max(bodyRadM * 18, this.metersPerCell * 35);
+    for (const sign of [-1, 1]) {
+      const edge0 = projectRelative3D(
+        cam,
+        starRel.x + bx + sign * px * bodyRadM,
+        starRel.y + by + sign * py * bodyRadM,
+        starRel.z + bz + sign * pz * bodyRadM
+      );
+      const edge1 = projectRelative3D(
+        cam,
+        starRel.x + bx + ux * coneLenM + sign * px * bodyRadM * 0.65,
+        starRel.y + by + uy * coneLenM + sign * py * bodyRadM * 0.65,
+        starRel.z + bz + uz * coneLenM + sign * pz * bodyRadM * 0.65
+      );
+      db.drawLine3D(edge0, edge1, '.', VGA.DARK_GRAY, innerX, innerY, x1, y1, 2);
     }
   }
 }
