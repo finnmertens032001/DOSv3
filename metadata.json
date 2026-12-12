@@ -1,0 +1,6 @@
+{
+  "name": "Crypt of Echoes CRT",
+  "description": "Procedural Three.js CRT monitor screen and bezel running a DOS game launcher and first-person ASCII dungeon crawler.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
