@@ -103,7 +103,6 @@ export const TEXT_MODES: Record<TextModeId, TextModeSpec> = {
 };
 
 export const TEXT_MODE_ORDER: readonly TextModeId[] = [
-  '132x60',
   '132x50',
   '132x25',
   '80x50',
@@ -115,8 +114,7 @@ export function resolveTextMode(
   rows: number,
   fontKey?: Cp437FontKey
 ): TextModeSpec | null {
-  for (const id of TEXT_MODE_ORDER) {
-    const m = TEXT_MODES[id];
+  for (const m of Object.values(TEXT_MODES)) {
     if (m.cols === cols && m.rows === rows && (!fontKey || m.fontKey === fontKey)) {
       return m;
     }
