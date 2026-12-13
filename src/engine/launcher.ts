@@ -311,6 +311,9 @@ export class DosLauncher {
     } else if (input.has('num9') && this.games.length >= 9) {
       this.selectedIndex = 8;
       this.launchSelected();
+    } else if ((input.wasCodeJustPressed('Digit0') || input.wasCodeJustPressed('Numpad0')) && this.games.length >= 10) {
+      this.selectedIndex = 9;
+      this.launchSelected();
     } else if (input.wasCodeJustPressed('KeyV')) {
       const next = this.galaxyDisplayMode === '132x50' ? '132x60' : '132x50';
       this.saveGalaxyDisplayMode(next);
@@ -478,11 +481,11 @@ export class DosLauncher {
     });
 
     const rowSpacing = this.games.length > 5 ? 1 : 2;
-    const startRow = this.games.length === 6 ? 11 : this.games.length > 6 ? 10 : 10;
+    const startRow = this.games.length >= 10 ? 9 : this.games.length === 6 ? 11 : 10;
     this.games.forEach((game, idx) => {
       const rowY = startRow + idx * rowSpacing;
       const isSelected = idx === this.selectedIndex;
-      const numLabel = `${idx + 1}.`;
+      const numLabel = idx === 9 ? '0.' : `${idx + 1}.`;
       const tag = game.available ? '[READY]' : '[COMING SOON]';
       const lineText = ` ${numLabel} ${game.title.padEnd(22, ' ')} ${game.subtitle.padEnd(17, ' ')} ${tag.padStart(14, ' ')} `;
 

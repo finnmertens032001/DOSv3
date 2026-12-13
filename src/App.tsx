@@ -29,6 +29,7 @@ import { AsciiAquariumGame } from './games/asciiAquarium/game';
 import { LastSectorGame } from './games/lastSector/game';
 import { AsciiGalaxyGame } from './games/asciiGalaxy/game';
 import { presentToCanvas } from './games/asciiGalaxy/cellRenderer';
+import { CryptOfEchoes3Game } from './games/cryptOfEchoes3/game';
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -50,7 +51,8 @@ export default function App() {
       autoParam === 'flash' ||
       autoParam === 'aquarium' ||
       autoParam === 'lastsector' ||
-      autoParam === 'asciigalaxy';
+      autoParam === 'asciigalaxy' ||
+      autoParam === 'crypt3';
 
     let currentPhosphor: PhosphorMode = CRT_CONFIG.defaultPhosphor;
     let systemSettings: DosSystemSettings = loadSystemSettings();
@@ -73,6 +75,7 @@ export default function App() {
     const aquariumGame = new AsciiAquariumGame();
     const lastSectorGame = new LastSectorGame();
     const asciiGalaxyGame = new AsciiGalaxyGame();
+    const crypt3Game = new CryptOfEchoes3Game();
     const games = [
       cryptGame,
       crypt2Game,
@@ -83,6 +86,7 @@ export default function App() {
       aquariumGame,
       lastSectorGame,
       asciiGalaxyGame,
+      crypt3Game,
     ];
 
     if (isStandalone) {
@@ -281,6 +285,13 @@ export default function App() {
           ds.floor = asciiGalaxyGame.getScaleLevel();
           ds.phase = asciiGalaxyGame.modal;
           ds.state = 'playing';
+        } else if (activeId === 'crypt3') {
+          ds.floor = crypt3Game.buffer.mode.id;
+          ds.phase = crypt3Game.screen;
+          ds.state =
+            crypt3Game.screen === 'title' || crypt3Game.screen === 'create' || crypt3Game.screen === 'preview'
+              ? 'title'
+              : 'playing';
         }
       }
     };
@@ -332,6 +343,9 @@ export default function App() {
       launcher.launchSelected(true);
     } else if (autoParam === 'asciigalaxy') {
       launcher.selectedIndex = games.indexOf(asciiGalaxyGame);
+      launcher.launchSelected(true);
+    } else if (autoParam === 'crypt3') {
+      launcher.selectedIndex = games.indexOf(crypt3Game);
       launcher.launchSelected(true);
     }
 
@@ -472,7 +486,9 @@ export default function App() {
                                 ? lastSectorGame.save.currentScene
                                 : active?.id === 'asciigalaxy'
                                   ? asciiGalaxyGame.getScaleLevel()
-                                  : '';
+                                  : active?.id === 'crypt3'
+                                    ? crypt3Game.buffer.mode.id
+                                    : '';
             const pStr =
               active?.id === 'crypt'
                 ? cryptGame.core.phase
@@ -492,7 +508,9 @@ export default function App() {
                               ? lastSectorGame.screen
                               : active?.id === 'asciigalaxy'
                                 ? asciiGalaxyGame.modal
-                                : '';
+                                : active?.id === 'crypt3'
+                                  ? crypt3Game.screen
+                                  : '';
             if (fStr !== lastFloor || pStr !== lastPhase) {
               lastFloor = fStr;
               lastPhase = pStr;
