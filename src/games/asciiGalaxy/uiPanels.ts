@@ -43,8 +43,10 @@ import {
   provenanceBadge,
   provenanceShort,
 } from './formatters';
+import { classifyTargetLandability } from './landingConfig';
 import { computeGravityMetrics, computeOrbitalState, orbitalPeriodSeconds } from './physics';
 import type { EclipseStatus } from './planetRenderer';
+import { getLandingLogForBody } from './surfaceMode';
 import {
   getBlackHoleKind,
   isBlackHoleAccreting,
@@ -73,6 +75,9 @@ export interface PanelLine {
   childIndex?: number; // clickable/selectable child index
   provTag?: ProvenanceTag;
   isMoreInfoButton?: boolean;
+  isLandButton?: boolean;
+  landable?: boolean;
+  isProbe?: boolean;
 }
 
 export interface NearbyEntry {
@@ -251,6 +256,29 @@ export function buildSelectedObjectLines(
       isMoreInfoButton: true,
     });
   };
+  const pushLandButton = (): void => {
+    const landInfo = classifyTargetLandability(target);
+    const bodyId =
+      target?.type === 'planet'
+        ? target.planet.id
+        : target?.type === 'moon'
+          ? target.moon.id
+          : null;
+    if (bodyId) {
+      const visits = getLandingLogForBody(bodyId);
+      if (visits.length > 0) {
+        kvDot('Landing log', [`${visits.length} visit${visits.length > 1 ? 's' : ''}`], VGA.BRIGHT_GREEN, 'Land log');
+      }
+    }
+    lines.push({
+      text: fitTextWithMarker(landInfo.buttonLabel, w),
+      fg: landInfo.landable ? (landInfo.isAtmosphericProbe ? VGA.YELLOW : VGA.WHITE) : VGA.DARK_GRAY,
+      bg: landInfo.landable ? (landInfo.isAtmosphericProbe ? VGA.BROWN : VGA.GREEN) : VGA.BLACK,
+      isLandButton: true,
+      landable: landInfo.landable,
+      isProbe: landInfo.isAtmosphericProbe,
+    });
+  };
 
   if (!target) {
     pushFitted('No object selected.', VGA.DARK_GRAY);
@@ -281,6 +309,7 @@ export function buildSelectedObjectLines(
     const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
     if (viewLine) pushFitted(viewLine.text, viewLine.fg);
     pushMoreInfoButton();
+    pushLandButton();
 
     return {
       headerTitle: fitTextWithMarker(`${r.kind.toUpperCase()}: ${r.name}`, w),
@@ -320,6 +349,7 @@ export function buildSelectedObjectLines(
       const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
       if (viewLine) pushFitted(viewLine.text, viewLine.fg);
       pushMoreInfoButton();
+      pushLandButton();
       const keyFactCount = lines.length;
 
       pushFitted(`── CHILDREN (${comps.length}) ──`, VGA.WHITE);
@@ -371,6 +401,7 @@ export function buildSelectedObjectLines(
     const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
     if (viewLine) pushFitted(viewLine.text, viewLine.fg);
     pushMoreInfoButton();
+    pushLandButton();
     const keyFactCount = lines.length;
 
     const childHdr = `── CHILDREN (${planets.length}) ──`;
@@ -421,6 +452,7 @@ export function buildSelectedObjectLines(
     const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
     if (viewLine) pushFitted(viewLine.text, viewLine.fg);
     pushMoreInfoButton();
+    pushLandButton();
 
     return {
       headerTitle: fitTextWithMarker(`STAR (COMP): ${c.name}`, w),
@@ -477,6 +509,7 @@ export function buildSelectedObjectLines(
     const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
     if (viewLine) pushFitted(viewLine.text, viewLine.fg);
     pushMoreInfoButton();
+    pushLandButton();
     const keyFactCount = lines.length;
 
     if (!isMinor || p.moons.length > 0) {
@@ -522,6 +555,7 @@ export function buildSelectedObjectLines(
   const viewLine = buildViewOrEclipseLine(w, view3dInfo, eclipseStatus);
   if (viewLine) pushFitted(viewLine.text, viewLine.fg);
   pushMoreInfoButton();
+  pushLandButton();
 
   return {
     headerTitle: fitTextWithMarker(`MOON: ${m.name}`, w),
@@ -728,11 +762,13 @@ export function renderRightDataPanel(
   view3dInfo?: View3DPanelInfo | null,
   eclipseStatus?: EclipseStatus | null,
   moreInfoHover = false,
-  bhJetsActive?: boolean
+  bhJetsActive?: boolean,
+  landButtonHover = false
 ): {
   childRowMap: Map<number, number>;
   nearbyRowMap: Map<number, number>;
   moreInfoRow: number | null;
+  landButtonRow: number | null;
   maxScroll: number;
 } {
   const { panelX, panelY, panelW, panelH } = rects;
@@ -786,6 +822,7 @@ export function renderRightDataPanel(
 
   const childRowMap = new Map<number, number>();
   let moreInfoRow: number | null = null;
+  let landButtonRow: number | null = null;
   for (let i = 0; i < scrollAreaH; i++) {
     const lineIdx = clampedScroll + i;
     if (lineIdx >= lines.length) break;
@@ -801,6 +838,28 @@ export function renderRightDataPanel(
       buf.text(panelX + 1 + padLeft, rY, ln.text, btnFg, btnBg, innerW - padLeft);
       if (!moreInfoHover && ln.text.startsWith('[I]')) {
         buf.text(panelX + 1 + padLeft, rY, '[I]', VGA.YELLOW, btnBg, Math.max(0, innerW - padLeft));
+      }
+      continue;
+    }
+
+    if (ln.isLandButton) {
+      landButtonRow = rY;
+      const canAct = Boolean(ln.landable);
+      const btnBg: VgaColor = !canAct
+        ? VGA.BLACK
+        : landButtonHover
+          ? (ln.isProbe ? VGA.YELLOW : VGA.BRIGHT_GREEN)
+          : (ln.isProbe ? VGA.BROWN : VGA.GREEN);
+      const btnFg: VgaColor = !canAct
+        ? VGA.DARK_GRAY
+        : landButtonHover
+          ? VGA.BLACK
+          : VGA.WHITE;
+      buf.fill(panelX + 1, rY, innerW, 1, ' ', btnFg, btnBg);
+      const padLeft = Math.max(0, Math.floor((innerW - ln.text.length) / 2));
+      buf.text(panelX + 1 + padLeft, rY, ln.text, btnFg, btnBg, innerW - padLeft);
+      if (canAct && !landButtonHover && ln.text.startsWith('[Sh+L]')) {
+        buf.text(panelX + 1 + padLeft, rY, '[Sh+L]', VGA.YELLOW, btnBg, Math.max(0, innerW - padLeft));
       }
       continue;
     }
@@ -893,7 +952,7 @@ export function renderRightDataPanel(
     }
   }
 
-  return { childRowMap, nearbyRowMap, moreInfoRow, maxScroll };
+  return { childRowMap, nearbyRowMap, moreInfoRow, landButtonRow, maxScroll };
 }
 
 export function renderBottomStatusBar(
@@ -996,6 +1055,8 @@ export function renderLegendOverlay(
     ['  [L] Layer mode (SLICE / SLICE+GHOST / PROJECTION)   [Z] Auto-snap Z to selection', VGA.LIGHT_GRAY],
     ['  [SPACE] Pause  [,/.] Time speed  [R] Reverse  [=] 1x Real Time  [T] Jump to Date', VGA.LIGHT_GRAY],
     ['  [F] Follow  [ENTER] Dive in  [BACKSPACE] Parent level  [HOME] Sol  [F1] Galaxy', VGA.LIGHT_GRAY],
+    ['  [Sh+L] LAND / PROBE: Pick site, Horizon [TAB] Map, W/S/A/D/Q/E Thrusters, P Chute, G Gear', VGA.BRIGHT_GREEN],
+    ['    Surface: Walk/Rover [R] + Shift fast | Plant Flag [F] | Assist [T] | Liftoff [U]', VGA.GREEN],
     ['  [/] Search  [TAB] Nearby Catalog  [C] Near Sel/View  [M] Minimap  [N] N-Body', VGA.LIGHT_GRAY],
     ['  [O] Orbits  [H] Habitable  [G] Labels  [K] BH Jets  [F7] FlatColor  [F8] Feats(' + (showSurfaceFeatures ? 'ON' : 'OFF') + ')  [B] City', VGA.LIGHT_GRAY],
     ['  [F3] Debug  [F5] Load CSV  [F6] Monochrome  [F4] Stars: ' + totalStarsBillion + 'B  Seed: ' + seed, VGA.BRIGHT_CYAN],
@@ -1128,6 +1189,17 @@ export interface DebugOverlayDiag {
   terminatorMode: TerminatorMode;
   terminatorHalfWidth: number | null;
   terminatorAmbient: number | null;
+  landingDiag?: {
+    stateLabel: string;
+    altM: number;
+    vzMs: number;
+    vhMs: number;
+    tilesLoaded: number;
+    cacheMb: number;
+    raycasterMs: number;
+    activeRamp: string;
+    bodyName: string;
+  } | null;
 }
 
 export function renderDebugOverlay(
@@ -1149,8 +1221,9 @@ export function renderDebugOverlay(
   speedScale: number,
   diag?: DebugOverlayDiag
 ): void {
-  const w = Math.min(66, Math.max(46, buf.cols - x - 2));
-  const h = diag ? 15 : 11;
+  const hasLand = Boolean(diag?.landingDiag);
+  const w = Math.min(68, Math.max(46, buf.cols - x - 2));
+  const h = diag ? (hasLand ? 19 : 15) : 11;
   const maxX = Math.max(0, Math.min(x, buf.cols - w - 1));
   const maxY = Math.max(0, Math.min(y, buf.rows - h - 2));
 
@@ -1201,6 +1274,12 @@ export function renderDebugOverlay(
     `Term: ${diag.terminatorMode} w=${wStr} amb=${ambStr}  [[ / ] tune w]`,
     `J2000+d: ${daysSinceJ2000.toFixed(3)}  Time:${speedScale}x`,
   ];
+  if (diag.landingDiag) {
+    const ld = diag.landingDiag;
+    lines.push(`Landing: ${ld.stateLabel}  Body:${ld.bodyName}  Ramp:${ld.activeRamp}`);
+    lines.push(`Lander Alt:${ld.altM.toFixed(1)}m  Vz:${ld.vzMs.toFixed(2)}m/s  Vh:${ld.vhMs.toFixed(2)}m/s`);
+    lines.push(`Tiles:${ld.tilesLoaded}  TileCache:${ld.cacheMb.toFixed(2)}MB  Ray:${ld.raycasterMs.toFixed(2)}ms/f`);
+  }
   lines.forEach((l, i) => {
     buf.text(maxX + 2, maxY + 1 + i, l.slice(0, w - 4), VGA.BRIGHT_GREEN, VGA.BLACK);
   });

@@ -131,6 +131,36 @@ export class AsciiCellBuffer {
     }
   }
 
+  public textClipped(
+    col: number,
+    row: number,
+    str: string,
+    fg: VgaColor,
+    bg: VgaColor,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number
+  ): void {
+    const iy = Math.floor(row);
+    if (iy < y0 || iy >= y1 || iy < 0 || iy >= this.rows) return;
+    const startX = Math.floor(col);
+    const minX = Math.max(0, x0);
+    const maxX = Math.min(this.cols, x1);
+    const f = fg & 15;
+    const b = bg & 15;
+    for (let i = 0; i < str.length; i++) {
+      const cx = startX + i;
+      if (cx >= maxX) break;
+      if (cx >= minX) {
+        const idx = iy * this.cols + cx;
+        this.chars[idx] = str[i]!;
+        this.fgs[idx] = f;
+        this.bgs[idx] = b;
+      }
+    }
+  }
+
   /**
    * Attempts to place a non-overlapping label inside clip bounds.
    * Returns true if placed.

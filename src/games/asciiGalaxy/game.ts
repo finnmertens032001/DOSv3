@@ -41,6 +41,7 @@ import {
   DAY_SEC,
   formatDistanceMeters,
   formatSci,
+  formatUtcFromJ2000Days,
   G_CONST,
   type GalacticSectorCoord,
   LY_M,
@@ -70,7 +71,28 @@ import {
   raymarchGalaxy3D,
   type RaymarchStats,
 } from './galaxyDensityGrid';
+import { type HorizonCameraMode, type HorizonFrameStats, renderHorizonView } from './horizonRenderer';
 import { type LiveDataCtx, MoreInfoWindow } from './infoWindow';
+import {
+  classifyTargetLandability,
+  getRealSitesForBody,
+  getTerrainConfigForBody,
+  LANDER_CONFIG,
+} from './landingConfig';
+import {
+  createInitialLanderState,
+  type LanderControlsInput,
+  type LanderState,
+  stepLanderPhysics,
+  triggerLiftoff,
+} from './landerPhysics';
+import {
+  type LandingHudActionRows,
+  renderLandingHudPanel,
+  renderSitePickerPanel,
+  type SitePickerCursorReadout,
+  type SitePickerRenderResult,
+} from './landingUI';
 import {
   computeOrbitalState,
   evolveGalacticStarPosition,
@@ -80,16 +102,43 @@ import {
   stepNBodySimulation,
 } from './physics';
 import {
+  buildBodySpinBasis,
+  buildCameraBasis,
   buildPlanetMoonShadowSpheres,
   classifyTerminatorParams,
   computeBodyEclipseStatus,
   descriptorFromMoon,
   descriptorFromPlanet,
   descriptorFromStar,
+  dot3,
+  norm3,
   renderBodyDiscAndRings,
   SurfaceMapCache,
 } from './planetRenderer';
+import type { SurfaceBodyDescriptor } from './planetSurface';
 import { StarCellCache } from './starCache';
+import {
+  computeLocalSurvey,
+  createSurfaceExplorer,
+  getLandingLogForBody,
+  plantSurfaceFlag,
+  stepSurfaceExplorer,
+  type SurfaceExplorerState,
+} from './surfaceMode';
+import {
+  buildEnuFrame,
+  enuOffsetToUnitVec,
+  evalTerrainAtEnu,
+  latLonFromUnitVec,
+  unitVecFromLatLon,
+} from './terrainFunction';
+import {
+  getTerrainMapCursorInfo,
+  renderTerrainMapView,
+  screenCellToTerrainEnu,
+  type TerrainMapOptions,
+} from './terrainMap';
+import { TerrainTileCache } from './terrainTiles';
 import {
   computeLayout,
   type NearbyEntry,
@@ -109,6 +158,7 @@ import {
   isBlackHoleAccreting,
   isBlackHoleRecord,
   type LayerMode,
+  type MoonRecord,
   type NBodySimState,
   type PlanetRecord,
   type RegionFeature,
@@ -257,6 +307,7 @@ export class AsciiGalaxyGame implements GameModule {
   public surfaceCache = new SurfaceMapCache();
   public galaxyGridCache = new GalaxyDensityGridCache();
   public blackHoleCache = new BlackHoleRenderCache();
+  public terrainTiles = new TerrainTileCache();
   private depthBuffer: AsciiDepthBuffer | null = null;
   public regions: RegionFeature[] = [];
   public clusterImbhs: StarRecord[] = [];
@@ -364,6 +415,43 @@ export class AsciiGalaxyGame implements GameModule {
   private nearbyRowMap = new Map<number, number>();
   private moreInfoRow: number | null = null;
   private moreInfoHover = false;
+  private landButtonRow: number | null = null;
+  private landButtonHover = false;
+
+  // Landing & Surface exploration state
+  public landingPhase: 'NONE' | 'SITE_PICK' | 'ACTIVE' = 'NONE';
+  public landingView: 'HORIZON' | 'TERRAIN_MAP' = 'HORIZON';
+  public horizonCameraMode: HorizonCameraMode = 'SITE';
+  public pickerView: 'GLOBE' | 'TERRAIN_MAP' = 'GLOBE';
+  public landingTarget: { star: StarRecord; planet: PlanetRecord; moon: MoonRecord | null } | null = null;
+  private savedBeforeLanding: {
+    cam: CameraRecoverySnapshot;
+    view3d: boolean;
+    speedIndex: number;
+    speedDir: 1 | -1;
+    paused: boolean;
+    following: boolean;
+    selected: SelectionTarget | null;
+  } | null = null;
+  public siteLatDeg = 0;
+  public siteLonDeg = 0;
+  public siteName: string | null = null;
+  private realSiteIdx = -1;
+  private terrainMapMetersPerCell = 80;
+  private terrainMapPanE = 0;
+  private terrainMapPanN = 0;
+  public landerState: LanderState | null = null;
+  public surfaceExplorer: SurfaceExplorerState | null = null;
+  private horizonStats: HorizonFrameStats | null = null;
+  private landingHudRows: LandingHudActionRows | null = null;
+  private sitePickerRows: SitePickerRenderResult | null = null;
+  private pickerDiscGeom: {
+    cx: number;
+    cy: number;
+    radCols: number;
+    desc: SurfaceBodyDescriptor;
+    parentDirWorld?: { x: number; y: number; z: number };
+  } | null = null;
   public infoWindow = new MoreInfoWindow({
     onJumpToTarget: (target) => {
       this.flyToTarget(target, true);
@@ -447,6 +535,13 @@ export class AsciiGalaxyGame implements GameModule {
     this.panelScroll = 0;
     this.moreInfoRow = null;
     this.moreInfoHover = false;
+    this.landButtonRow = null;
+    this.landButtonHover = false;
+    this.landingPhase = 'NONE';
+    this.landingTarget = null;
+    this.landerState = null;
+    this.surfaceExplorer = null;
+    this.savedBeforeLanding = null;
     this.infoWindow.close();
     this.nbody = null;
     this.recoveryBannerText = null;
@@ -507,6 +602,7 @@ export class AsciiGalaxyGame implements GameModule {
     this.surfaceCache.dispose();
     this.galaxyGridCache.dispose();
     this.blackHoleCache.dispose();
+    this.terrainTiles.dispose();
     this.depthBuffer = null;
     if (this.fileInputEl && this.fileInputEl.parentElement) {
       this.fileInputEl.parentElement.removeChild(this.fileInputEl);
@@ -528,6 +624,12 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.modal !== 'none') {
       this.modal = 'none';
       this.ctx?.audio.playMenuMove();
+      return true;
+    }
+    if (this.landingPhase !== 'NONE') {
+      this.abortLandingMode();
+      this.ctx?.audio.playMenuMove();
+      this.frameDirty = true;
       return true;
     }
     if (this.nearbyFocused) {
@@ -1635,6 +1737,631 @@ export class AsciiGalaxyGame implements GameModule {
     this.searchSelectedIdx = Math.max(0, Math.min(this.searchSelectedIdx, this.searchHits.length - 1));
   }
 
+  private getTargetDescriptor(t: {
+    star: StarRecord;
+    planet: PlanetRecord;
+    moon: MoonRecord | null;
+  }): SurfaceBodyDescriptor {
+    const lumW = t.star.luminosityW ?? SOLAR_LUM_W;
+    return t.moon ? descriptorFromMoon(t.moon, t.planet, lumW) : descriptorFromPlanet(t.planet, lumW);
+  }
+
+  private getTargetBodyId(t: { planet: PlanetRecord; moon: MoonRecord | null }): string {
+    return t.moon ? t.moon.id : t.planet.id;
+  }
+
+  private getTargetBodyName(t: { planet: PlanetRecord; moon: MoonRecord | null }): string {
+    return t.moon ? t.moon.name : t.planet.name;
+  }
+
+  private getTargetSunDirWorld(t: {
+    star: StarRecord;
+    planet: PlanetRecord;
+    moon: MoonRecord | null;
+  }): { x: number; y: number; z: number } {
+    const pSv = this.getPlanetPosMeters(t.star, t.planet);
+    if (t.moon) {
+      const mSv = computeOrbitalState(t.moon.orbit, t.planet.massKg ?? 1e24, this.daysSinceJ2000);
+      return norm3({ x: -(pSv.x + mSv.x), y: -(pSv.y + mSv.y), z: -(pSv.z + mSv.z) });
+    }
+    return norm3({ x: -pSv.x, y: -pSv.y, z: -pSv.z });
+  }
+
+  private getTargetParentDirWorld(t: {
+    star: StarRecord;
+    planet: PlanetRecord;
+    moon: MoonRecord | null;
+  }): { x: number; y: number; z: number } | undefined {
+    if (!t.moon) return undefined;
+    const mSv = computeOrbitalState(t.moon.orbit, t.planet.massKg ?? 1e24, this.daysSinceJ2000);
+    return norm3({ x: -mSv.x, y: -mSv.y, z: -mSv.z });
+  }
+
+  private getDiscSiteMarkers(
+    bodyId: string,
+    includePickerTarget: boolean
+  ): { latDeg: number; lonDeg: number; label?: string; fg?: VgaColor; glyph?: string }[] {
+    const markers: { latDeg: number; lonDeg: number; label?: string; fg?: VgaColor; glyph?: string }[] = [];
+    const logs = getLandingLogForBody(bodyId);
+    for (const lg of logs) {
+      markers.push({
+        latDeg: lg.latDeg,
+        lonDeg: lg.lonDeg,
+        label: lg.siteName ?? undefined,
+        fg: VGA.BRIGHT_GREEN,
+        glyph: 'P',
+      });
+    }
+    if (includePickerTarget) {
+      const realSites = getRealSitesForBody(bodyId);
+      for (const rs of realSites) {
+        markers.push({
+          latDeg: rs.latDeg,
+          lonDeg: rs.lonDeg,
+          label: rs.name.split(' ')[0],
+          fg: VGA.YELLOW,
+          glyph: '*',
+        });
+      }
+      markers.push({
+        latDeg: this.siteLatDeg,
+        lonDeg: this.siteLonDeg,
+        label: this.siteName ? this.siteName.split(' ')[0] : 'SITE',
+        fg: VGA.BRIGHT_GREEN,
+        glyph: 'P',
+      });
+    }
+    return markers;
+  }
+
+  public tryEnterLandingFromSelection(): boolean {
+    if (!this.selected) {
+      this.toast('Select a planet, moon, dwarf planet, asteroid, or comet first [Shift+L]');
+      return false;
+    }
+    const land = classifyTargetLandability(this.selected);
+    if (!land.landable) {
+      this.toast(land.reason);
+      return false;
+    }
+    if (this.selected.type !== 'planet' && this.selected.type !== 'moon') {
+      this.toast(land.reason);
+      return false;
+    }
+
+    const target =
+      this.selected.type === 'moon'
+        ? { star: this.selected.star, planet: this.selected.planet, moon: this.selected.moon }
+        : { star: this.selected.star, planet: this.selected.planet, moon: null };
+
+    // Snapshot previous orbital/galaxy view so ESC / Backspace restores it verbatim
+    this.savedBeforeLanding = {
+      cam: this.captureCameraSnapshot(),
+      view3d: this.view3d,
+      speedIndex: this.speedIndex,
+      speedDir: this.speedDir,
+      paused: this.paused,
+      following: this.following,
+      selected: this.selected,
+    };
+
+    this.landingTarget = target;
+    const desc = this.getTargetDescriptor(target);
+    const bodyId = desc.id;
+    const realSites = getRealSitesForBody(bodyId);
+    if (realSites.length > 0) {
+      const first = realSites[0]!;
+      this.siteLatDeg = first.latDeg;
+      this.siteLonDeg = first.lonDeg;
+      this.siteName = first.name;
+      this.realSiteIdx = 0;
+    } else {
+      // Default sunlit near-equatorial site
+      const sunDir = this.getTargetSunDirWorld(target);
+      const parentDir = this.getTargetParentDirWorld(target);
+      const { Bx, By } = buildBodySpinBasis(desc, this.daysSinceJ2000, parentDir);
+      const subSolarLon = (Math.atan2(dot3(sunDir, By), dot3(sunDir, Bx)) * 180) / Math.PI;
+      this.siteLatDeg = 8;
+      this.siteLonDeg = subSolarLon;
+      this.siteName = null;
+      this.realSiteIdx = -1;
+    }
+
+    this.terrainMapMetersPerCell = Math.max(12, Math.min(1800, desc.radiusM / 2200));
+    this.terrainMapPanE = 0;
+    this.terrainMapPanN = 0;
+    this.pickerView = 'GLOBE';
+    this.landingPhase = 'SITE_PICK';
+    this.landerState = null;
+    this.surfaceExplorer = null;
+    this.pickerDiscGeom = null;
+
+    if (land.isAtmosphericProbe) {
+      this.toast(`${desc.name}: Atmospheric probe ready [ENTER]`);
+    } else {
+      this.toast(`Site Selection: click disc or [TAB] Terrain Map -> [ENTER] Land`);
+    }
+    this.ctx?.audio.playMenuSelect();
+    return true;
+  }
+
+  public confirmSiteAndLaunch(): void {
+    if (!this.landingTarget) return;
+    const desc = this.getTargetDescriptor(this.landingTarget);
+    const bodyMassKg = this.landingTarget.moon
+      ? (this.landingTarget.moon.massKg ?? 1e20)
+      : (this.landingTarget.planet.massKg ?? 5.9722e24);
+    this.landerState = createInitialLanderState(
+      desc,
+      bodyMassKg,
+      this.siteLatDeg,
+      this.siteLonDeg,
+      this.terrainTiles,
+      true
+    );
+    this.surfaceExplorer = null;
+    this.landingPhase = 'ACTIVE';
+    this.landingView = 'HORIZON';
+    this.horizonCameraMode = 'SITE';
+    this.speedDir = 1;
+    this.paused = false;
+    // Start coast in 1x (or user may speed up to 3600x during coast, auto-slowing before entry)
+    this.speedIndex = 0;
+    this.terrainMapMetersPerCell = Math.max(8, Math.min(450, this.landerState.parkingOrbitAltM / 45));
+    this.terrainMapPanE = 0;
+    this.terrainMapPanN = 0;
+    this.ctx?.audio.playMenuSelect();
+    this.toast(
+      this.landerState.atmo.isGasGiant
+        ? `Probe atmospheric entry started on ${desc.name}`
+        : `Parking orbit above ${this.siteName ?? `${this.siteLatDeg.toFixed(1)}°, ${this.siteLonDeg.toFixed(1)}°`}`
+    );
+  }
+
+  public abortLandingMode(): void {
+    this.landingPhase = 'NONE';
+    this.landerState = null;
+    this.surfaceExplorer = null;
+    this.landingTarget = null;
+    this.pickerDiscGeom = null;
+    this.horizonCameraMode = 'SITE';
+    if (this.savedBeforeLanding) {
+      this.restoreCameraSnapshot(this.savedBeforeLanding.cam);
+      this.view3d = this.savedBeforeLanding.view3d;
+      this.speedIndex = this.savedBeforeLanding.speedIndex;
+      this.speedDir = this.savedBeforeLanding.speedDir;
+      this.paused = this.savedBeforeLanding.paused;
+      this.following = this.savedBeforeLanding.following;
+      this.selected = this.savedBeforeLanding.selected;
+      this.savedBeforeLanding = null;
+    }
+    this.toast('Returned to orbital map view');
+  }
+
+  private computeCursorOnPickerDisc(col: number, row: number): SitePickerCursorReadout | null {
+    const geom = this.pickerDiscGeom;
+    const target = this.landingTarget;
+    if (!geom || !target) return null;
+    const aspect = this.getCellAspectRatio();
+    const px = (col + 0.5 - geom.cx) / geom.radCols;
+    const pyUp = -((row + 0.5 - geom.cy) * aspect) / geom.radCols;
+    const r2 = px * px + pyUp * pyUp;
+    if (r2 > 1.0) return null;
+    const pz = Math.sqrt(Math.max(0, 1.0 - r2));
+
+    const { R, U, C } = buildCameraBasis(target.moon !== null, geom.parentDirWorld);
+    const { Bz, Bx, By } = buildBodySpinBasis(geom.desc, this.daysSinceJ2000, geom.parentDirWorld);
+    const w = {
+      x: px * R.x + pyUp * U.x + pz * C.x,
+      y: px * R.y + pyUp * U.y + pz * C.y,
+      z: px * R.z + pyUp * U.z + pz * C.z,
+    };
+    const bx = dot3(w, Bx);
+    const by = dot3(w, By);
+    const bz = dot3(w, Bz);
+    const ll = latLonFromUnitVec(bx, by, bz);
+
+    const frame = buildEnuFrame(ll.latDeg, ll.lonDeg);
+    const sample = evalTerrainAtEnu(geom.desc, frame, 0, 0, Math.max(80, geom.desc.radiusM * 0.002), 6);
+
+    const sunDir = this.getTargetSunDirWorld(target);
+    const subSolarLonDeg = (Math.atan2(dot3(sunDir, By), dot3(sunDir, Bx)) * 180) / Math.PI;
+    const hourAngle = (((ll.lonDeg - subSolarLonDeg) % 360) + 360) % 360;
+    const localHours = ((12 + hourAngle / 15) % 24 + 24) % 24;
+    const hh = Math.floor(localHours);
+    const mm = Math.floor((localHours - hh) * 60);
+
+    return {
+      valid: true,
+      latDeg: ll.latDeg,
+      lonDeg: ll.lonDeg,
+      elevationM: sample.heightM,
+      slopeDeg: sample.slopeDeg,
+      localTimeStr: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} LT`,
+      isLiquid: sample.isLiquid,
+    };
+  }
+
+  private clampLandingTimeSpeed(): void {
+    this.speedDir = 1;
+    if (!this.landerState) {
+      this.speedIndex = Math.min(2, Math.max(0, this.speedIndex));
+      return;
+    }
+    const st = this.landerState;
+    if (st.stage === 'LANDED' || st.stage === 'HARD_LANDING') {
+      // Surface mode allows pause, 1x..600x
+      this.speedIndex = Math.min(3, Math.max(0, this.speedIndex));
+    } else if (st.stage === 'COAST' && st.isCoastPhase && st.assistMode === 'AUTO' && st.altRadarM > Math.max(800, st.parkingOrbitAltM * 0.42)) {
+      // Autopilot coast may use up to 3600x (index 4), auto-slowing before entry
+      this.speedIndex = Math.min(4, Math.max(0, this.speedIndex));
+    } else {
+      // Powered descent & final approach limited to pause, 1x (0), 10x (1)
+      this.speedIndex = Math.min(1, Math.max(0, this.speedIndex));
+    }
+  }
+
+  private updateLandingMode(input: InputState, dt: number): void {
+    const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
+    const shift = input.isCodeHeld('ShiftLeft') || input.isCodeHeld('ShiftRight');
+    const ctrl = input.isCodeHeld('ControlLeft') || input.isCodeHeld('ControlRight');
+
+    // Global overlays allowed inside landing mode
+    if (input.wasCodeJustPressed('Escape') || input.wasCodeJustPressed('Backspace')) {
+      this.abortLandingMode();
+      this.ctx?.audio.playMenuMove();
+      return;
+    }
+    if (input.wasCodeJustPressed('F2')) {
+      this.modal = 'displayOptions';
+      this.ctx?.audio.playMenuMove();
+      return;
+    }
+    if (input.wasCodeJustPressed('F3')) {
+      this.showDebug = !this.showDebug;
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('F6')) {
+      this.toggleMonochrome();
+    } else if (input.wasCodeJustPressed('F7')) {
+      this.flatColorMode = !this.flatColorMode;
+      this.toast(`Flat color mode [F7]: ${this.flatColorMode ? 'ON' : 'OFF'}`);
+    } else if (input.wasCodeJustPressed('F8')) {
+      this.showSurfaceFeatures = !this.showSurfaceFeatures;
+      this.toast(`Surface features [F8]: ${this.showSurfaceFeatures ? 'ON' : 'OFF'}`);
+    } else if (input.wasCodeJustPressed('Slash') && (shift || input.wasCodeShifted?.('Slash'))) {
+      this.modal = 'legend';
+      this.ctx?.audio.playMenuMove();
+      return;
+    } else if (input.wasCodeJustPressed('KeyI') && this.landingTarget) {
+      const selTarget: SelectionTarget = this.landingTarget.moon
+        ? { type: 'moon', star: this.landingTarget.star, planet: this.landingTarget.planet, moon: this.landingTarget.moon }
+        : { type: 'planet', star: this.landingTarget.star, planet: this.landingTarget.planet };
+      this.infoWindow.open(selTarget, this.buildLiveDataCtx());
+      this.ctx?.audio.playMenuSelect();
+      return;
+    }
+
+    // Time speed controls (restricted appropriately for descent/coast/surface)
+    this.clampLandingTimeSpeed();
+    if (input.wasCodeJustPressed('Space')) {
+      this.paused = !this.paused;
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('Period')) {
+      this.speedIndex = this.speedIndex + 1;
+      this.paused = false;
+      this.clampLandingTimeSpeed();
+      this.ctx?.audio.playMenuMove();
+    } else if (input.wasCodeJustPressed('Comma')) {
+      this.speedIndex = Math.max(0, this.speedIndex - 1);
+      this.ctx?.audio.playMenuMove();
+    }
+
+    const simScale = this.paused ? 0 : TIME_SPEED_STEPS[this.speedIndex]!.scale;
+    const simDt = Math.min(4.0, dt * simScale);
+    if (!this.paused) {
+      this.daysSinceJ2000 += (dt * simScale) / DAY_SEC;
+    }
+
+    if (!this.landingTarget) {
+      this.abortLandingMode();
+      return;
+    }
+    const desc = this.getTargetDescriptor(this.landingTarget);
+
+    // Phase 1: Site picking
+    if (this.landingPhase === 'SITE_PICK') {
+      const landInfo = classifyTargetLandability(
+        this.landingTarget.moon
+          ? { type: 'moon', star: this.landingTarget.star, planet: this.landingTarget.planet, moon: this.landingTarget.moon }
+          : { type: 'planet', star: this.landingTarget.star, planet: this.landingTarget.planet }
+      );
+      if (input.wasCodeJustPressed('Tab') && !landInfo.isAtmosphericProbe) {
+        this.pickerView = this.pickerView === 'GLOBE' ? 'TERRAIN_MAP' : 'GLOBE';
+        this.terrainMapPanE = 0;
+        this.terrainMapPanN = 0;
+        this.ctx?.audio.playMenuMove();
+      }
+      if (input.wasCodeJustPressed('Enter')) {
+        this.confirmSiteAndLaunch();
+        return;
+      }
+
+      const realSites = getRealSitesForBody(desc.id);
+      if (realSites.length > 0 && (input.wasCodeJustPressed('ArrowUp') || input.wasCodeJustPressed('ArrowDown'))) {
+        const dir = input.wasCodeJustPressed('ArrowUp') ? -1 : 1;
+        this.realSiteIdx = ((this.realSiteIdx < 0 ? 0 : this.realSiteIdx) + dir + realSites.length) % realSites.length;
+        const rs = realSites[this.realSiteIdx]!;
+        this.siteLatDeg = rs.latDeg;
+        this.siteLonDeg = rs.lonDeg;
+        this.siteName = rs.name;
+        this.ctx?.audio.playMenuMove();
+      }
+
+      if (this.pickerView === 'TERRAIN_MAP') {
+        if (input.wasCodeJustPressed('NumpadAdd') || (input.wasCodeJustPressed('Equal') && shift)) {
+          this.terrainMapMetersPerCell = Math.max(2, this.terrainMapMetersPerCell * 0.72);
+        } else if (input.wasCodeJustPressed('Minus') || input.wasCodeJustPressed('NumpadSubtract')) {
+          this.terrainMapMetersPerCell = Math.min(8000, this.terrainMapMetersPerCell * 1.38);
+        }
+      }
+
+      while (this.pendingWheelTicks.length > 0) {
+        const w = this.pendingWheelTicks.shift()!;
+        if (this.pickerView === 'TERRAIN_MAP' && w.col < rects.panelX) {
+          this.terrainMapMetersPerCell = Math.max(
+            2,
+            Math.min(8000, this.terrainMapMetersPerCell * (w.deltaY > 0 ? 1.25 : 0.8))
+          );
+        }
+      }
+
+      while (this.pendingClicks.length > 0) {
+        const click = this.pendingClicks.shift()!;
+        if (click.button === 2) {
+          this.abortLandingMode();
+          return;
+        }
+        if (click.col >= rects.panelX && this.sitePickerRows) {
+          if (this.sitePickerRows.launchButtonRow === click.row) {
+            this.confirmSiteAndLaunch();
+            return;
+          }
+          if (this.sitePickerRows.toggleViewButtonRow === click.row && !landInfo.isAtmosphericProbe) {
+            this.pickerView = this.pickerView === 'GLOBE' ? 'TERRAIN_MAP' : 'GLOBE';
+            this.ctx?.audio.playMenuMove();
+            continue;
+          }
+          if (this.sitePickerRows.abortButtonRow === click.row) {
+            this.abortLandingMode();
+            return;
+          }
+          const rsIdx = this.sitePickerRows.realSiteRowMap.get(click.row);
+          if (rsIdx !== undefined && realSites[rsIdx]) {
+            this.realSiteIdx = rsIdx;
+            this.siteLatDeg = realSites[rsIdx]!.latDeg;
+            this.siteLonDeg = realSites[rsIdx]!.lonDeg;
+            this.siteName = realSites[rsIdx]!.name;
+            this.ctx?.audio.playMenuSelect();
+          }
+        } else if (click.col < rects.panelX && click.row < rects.bottomY) {
+          if (this.pickerView === 'GLOBE') {
+            const c = this.computeCursorOnPickerDisc(click.col, click.row);
+            if (c && c.valid) {
+              this.siteLatDeg = c.latDeg;
+              this.siteLonDeg = c.lonDeg;
+              this.siteName = null;
+              this.realSiteIdx = -1;
+              this.ctx?.audio.playMenuSelect();
+            }
+          } else {
+            const mapOpts: TerrainMapOptions = {
+              x: rects.innerX,
+              y: rects.innerY,
+              w: rects.innerW,
+              h: rects.innerH,
+              cellAspectRatio: this.getCellAspectRatio(),
+              metersPerCell: this.terrainMapMetersPerCell,
+              centerEastM: this.terrainMapPanE,
+              centerNorthM: this.terrainMapPanN,
+              siteLatDeg: this.siteLatDeg,
+              siteLonDeg: this.siteLonDeg,
+              flatColorMode: this.flatColorMode,
+            };
+            const { eastM, northM } = screenCellToTerrainEnu(click.col, click.row, mapOpts);
+            const frame = buildEnuFrame(this.siteLatDeg, this.siteLonDeg);
+            const u = enuOffsetToUnitVec(frame, desc.radiusM, eastM, northM);
+            const ll = latLonFromUnitVec(u.x, u.y, u.z);
+            this.siteLatDeg = ll.latDeg;
+            this.siteLonDeg = ll.lonDeg;
+            this.siteName = null;
+            this.realSiteIdx = -1;
+            this.terrainMapPanE = 0;
+            this.terrainMapPanN = 0;
+            this.ctx?.audio.playMenuSelect();
+          }
+        }
+      }
+      return;
+    }
+
+    // Phase 2: Active Descent & Surface Exploration
+    const lander = this.landerState;
+    if (!lander) {
+      this.abortLandingMode();
+      return;
+    }
+
+    if (input.wasCodeJustPressed('Tab') && !lander.atmo.isGasGiant) {
+      this.landingView = this.landingView === 'HORIZON' ? 'TERRAIN_MAP' : 'HORIZON';
+      this.ctx?.audio.playMenuMove();
+    }
+    if (input.wasCodeJustPressed('KeyC') && !lander.atmo.isGasGiant && this.landingView === 'HORIZON') {
+      const order: HorizonCameraMode[] = ['SITE', 'PROGRADE', 'NADIR', 'HORIZON'];
+      const curIdx = order.indexOf(this.horizonCameraMode);
+      this.horizonCameraMode = order[(curIdx + 1) % order.length]!;
+      this.toast(`Camera mode: ${this.horizonCameraMode}`);
+      this.ctx?.audio.playMenuMove();
+    }
+
+    if (this.landingView === 'TERRAIN_MAP') {
+      if (input.wasCodeJustPressed('NumpadAdd') || (input.wasCodeJustPressed('Equal') && shift)) {
+        this.terrainMapMetersPerCell = Math.max(2, this.terrainMapMetersPerCell * 0.72);
+      } else if (input.wasCodeJustPressed('Minus') || input.wasCodeJustPressed('NumpadSubtract')) {
+        this.terrainMapMetersPerCell = Math.min(8000, this.terrainMapMetersPerCell * 1.38);
+      }
+    }
+    while (this.pendingWheelTicks.length > 0) {
+      const w = this.pendingWheelTicks.shift()!;
+      if (this.landingView === 'TERRAIN_MAP' && w.col < rects.panelX) {
+        this.terrainMapMetersPerCell = Math.max(
+          2,
+          Math.min(8000, this.terrainMapMetersPerCell * (w.deltaY > 0 ? 1.25 : 0.8))
+        );
+      }
+    }
+
+    while (this.pendingClicks.length > 0) {
+      const click = this.pendingClicks.shift()!;
+      if (click.button === 2) {
+        this.abortLandingMode();
+        return;
+      }
+      if (click.col >= rects.panelX && this.landingHudRows) {
+        if (this.landingHudRows.tabViewButtonRow === click.row && !lander.atmo.isGasGiant) {
+          this.landingView = this.landingView === 'HORIZON' ? 'TERRAIN_MAP' : 'HORIZON';
+          this.ctx?.audio.playMenuMove();
+        } else if (this.landingHudRows.assistButtonRow === click.row) {
+          lander.assistMode =
+            lander.assistMode === 'AUTO' ? 'ASSISTED' : lander.assistMode === 'ASSISTED' ? 'MANUAL' : 'AUTO';
+          this.ctx?.audio.playMenuMove();
+        } else if (this.landingHudRows.retryButtonRow === click.row) {
+          this.confirmSiteAndLaunch();
+          return;
+        } else if (this.landingHudRows.abortButtonRow === click.row) {
+          this.abortLandingMode();
+          return;
+        } else if (this.landingHudRows.plantFlagButtonRow === click.row && this.surfaceExplorer) {
+          plantSurfaceFlag(this.surfaceExplorer, lander, this.daysSinceJ2000, this.siteName ?? undefined);
+          this.toast('FLAG PLANTED & RECORDED IN LANDING LOG');
+          this.ctx?.audio.playMenuSelect();
+        } else if (this.landingHudRows.liftoffButtonRow === click.row) {
+          if (triggerLiftoff(lander)) {
+            this.surfaceExplorer = null;
+            this.toast('ASCENT BURN TO ORBIT!');
+            this.ctx?.audio.playMenuSelect();
+          }
+        }
+      }
+    }
+
+    // Retry from crash / signal lost
+    if (lander.stage === 'CRASH' || lander.stage === 'SIGNAL_LOST') {
+      if (input.wasCodeJustPressed('Enter') || input.wasCodeJustPressed('KeyR')) {
+        this.confirmSiteAndLaunch();
+        return;
+      }
+      stepLanderPhysics(lander, desc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, this.terrainTiles, dt);
+      return;
+    }
+
+    // Surface mode active
+    if (lander.stage === 'LANDED' || lander.stage === 'HARD_LANDING') {
+      if (!this.surfaceExplorer) {
+        this.surfaceExplorer = createSurfaceExplorer(lander);
+      }
+      if (input.wasCodeJustPressed('KeyR')) {
+        this.surfaceExplorer.mode = this.surfaceExplorer.mode === 'ROVER' ? 'WALK' : 'ROVER';
+        this.toast(`Surface locomotion: ${this.surfaceExplorer.mode}`);
+        this.ctx?.audio.playMenuMove();
+      }
+      if (input.wasCodeJustPressed('KeyF')) {
+        plantSurfaceFlag(this.surfaceExplorer, lander, this.daysSinceJ2000, this.siteName ?? undefined);
+        this.toast('FLAG PLANTED & RECORDED IN LANDING LOG');
+        this.ctx?.audio.playMenuSelect();
+      }
+      if (input.wasCodeJustPressed('KeyU')) {
+        if (triggerLiftoff(lander)) {
+          this.surfaceExplorer = null;
+          this.speedIndex = 0;
+          this.toast('IGNITION: ASCENT TO PARKING ORBIT!');
+          this.ctx?.audio.playMenuSelect();
+          return;
+        }
+      }
+
+      const fwd =
+        (input.isCodeHeld('KeyW') || input.isCodeHeld('ArrowUp') ? 1 : 0) -
+        (input.isCodeHeld('KeyS') || input.isCodeHeld('ArrowDown') ? 1 : 0);
+      const strafe = (input.isCodeHeld('KeyE') ? 1 : 0) - (input.isCodeHeld('KeyQ') ? 1 : 0);
+      const turn =
+        (input.isCodeHeld('KeyD') || input.isCodeHeld('ArrowRight') ? 1 : 0) -
+        (input.isCodeHeld('KeyA') || input.isCodeHeld('ArrowLeft') ? 1 : 0);
+      const pitchLook = (input.isCodeHeld('PageUp') ? 1 : 0) - (input.isCodeHeld('PageDown') ? 1 : 0);
+
+      stepSurfaceExplorer(
+        this.surfaceExplorer,
+        lander,
+        desc,
+        this.terrainTiles,
+        fwd,
+        strafe,
+        turn * 75,
+        pitchLook * 35,
+        shift,
+        dt
+      );
+      stepLanderPhysics(
+        lander,
+        desc,
+        { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 },
+        this.terrainTiles,
+        simDt
+      );
+      return;
+    }
+
+    // In-flight / Descent / Ascent controls
+    const controls: LanderControlsInput = {
+      pitchCmd: (input.isCodeHeld('KeyW') ? 1 : 0) - (input.isCodeHeld('KeyS') ? 1 : 0),
+      rollCmd: (input.isCodeHeld('KeyD') ? 1 : 0) - (input.isCodeHeld('KeyA') ? 1 : 0),
+      yawCmd: (input.isCodeHeld('KeyE') ? 1 : 0) - (input.isCodeHeld('KeyQ') ? 1 : 0),
+      throttleDelta: (shift ? 1 : 0) - (ctrl ? 1 : 0),
+      fullThrottle: input.wasCodeJustPressed('KeyZ'),
+      cutEngine: input.wasCodeJustPressed('KeyX'),
+      rcsEast: (input.isCodeHeld('ArrowRight') ? 1 : 0) - (input.isCodeHeld('ArrowLeft') ? 1 : 0),
+      rcsNorth: (input.isCodeHeld('ArrowUp') ? 1 : 0) - (input.isCodeHeld('ArrowDown') ? 1 : 0),
+      toggleGear: input.wasCodeJustPressed('KeyG'),
+      deployChute: input.wasCodeJustPressed('KeyP'),
+      cycleAssist: input.wasCodeJustPressed('KeyT'),
+    };
+
+    const wasCoast = lander.isCoastPhase;
+    // Allow faster coast simulation step when time warp is active
+    const subCount = simDt > 1.5 ? Math.min(24, Math.ceil(simDt / 1.5)) : 1;
+    const subStepDt = simDt / subCount;
+    for (let i = 0; i < subCount; i++) {
+      stepLanderPhysics(lander, desc, i === 0 ? controls : { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, this.terrainTiles, subStepDt);
+      if (wasCoast && !lander.isCoastPhase) {
+        this.speedIndex = Math.min(1, this.speedIndex);
+        break;
+      }
+      const stNow: string = lander.stage;
+      if (stNow === 'LANDED' || stNow === 'HARD_LANDING' || stNow === 'CRASH' || stNow === 'SIGNAL_LOST' || stNow === 'ORBIT_RETURN') {
+        break;
+      }
+    }
+
+    if ((lander.stage as string) === 'LANDED' || (lander.stage as string) === 'HARD_LANDING') {
+      this.surfaceExplorer = createSurfaceExplorer(lander);
+      this.speedIndex = 0;
+      this.toast(`${lander.outcomeReason} — [F] Plant Flag & Log`);
+      this.ctx?.audio.playMenuSelect();
+    } else if (lander.stage === 'ORBIT_RETURN') {
+      this.toast('Parking orbit achieved — returning to orbital map');
+      this.abortLandingMode();
+    }
+  }
+
   public update(input: InputState, dt: number): void {
     this.frameDirty = true;
     this.clock += dt;
@@ -1642,7 +2369,7 @@ export class AsciiGalaxyGame implements GameModule {
       const instFps = 1 / Math.max(0.001, dt);
       this.fps = this.fps * 0.9 + instFps * 0.1;
     }
-    if (this.blackHoleCache.consumeReady()) {
+    if (this.blackHoleCache.consumeReady() || this.terrainTiles.consumeReady()) {
       this.frameDirty = true;
     }
 
@@ -1741,6 +2468,11 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.modal === 'search' || this.modal === 'dateJump') {
       this.handleModalTyping(input);
       this.stepSimulation(dt);
+      return;
+    }
+
+    if (this.landingPhase !== 'NONE') {
+      this.updateLandingMode(input, dt);
       return;
     }
 
@@ -1851,13 +2583,17 @@ export class AsciiGalaxyGame implements GameModule {
       this.showLabels = !this.showLabels;
       this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('KeyL')) {
-      this.layerMode =
-        this.layerMode === 'SLICE'
-          ? 'SLICE_GHOST'
-          : this.layerMode === 'SLICE_GHOST'
-            ? 'PROJECTION'
-            : 'SLICE';
-      this.ctx?.audio.playMenuMove();
+      if (shift || input.wasCodeShifted?.('KeyL')) {
+        this.tryEnterLandingFromSelection();
+      } else {
+        this.layerMode =
+          this.layerMode === 'SLICE'
+            ? 'SLICE_GHOST'
+            : this.layerMode === 'SLICE_GHOST'
+              ? 'PROJECTION'
+              : 'SLICE';
+        this.ctx?.audio.playMenuMove();
+      }
     } else if (input.wasCodeJustPressed('KeyZ')) {
       this.autoSnapZ = !this.autoSnapZ;
       this.toast(`Auto-snap Z: ${this.autoSnapZ ? 'ON' : 'OFF'}`);
@@ -2038,14 +2774,18 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // Hover state for nearby catalog rows, [I] MORE INFO button, and map pickables
+    // Hover state for nearby catalog rows, [I] MORE INFO / [Sh+L] LAND buttons, and map pickables
     this.nearbyHoverIdx = -1;
     this.moreInfoHover = false;
+    this.landButtonHover = false;
     if (this.pointerCell.col >= rects.panelX && this.pointerCell.col < rects.panelX + rects.panelW) {
       const idx = this.nearbyRowMap.get(this.pointerCell.row);
       if (idx !== undefined) this.nearbyHoverIdx = idx;
       if (this.moreInfoRow !== null && this.pointerCell.row === this.moreInfoRow) {
         this.moreInfoHover = true;
+      }
+      if (this.landButtonRow !== null && this.pointerCell.row === this.landButtonRow) {
+        this.landButtonHover = true;
       }
     }
     this.hoveredPickable = this.findNearestPickable(this.pointerCell.col, this.pointerCell.row);
@@ -2066,6 +2806,10 @@ export class AsciiGalaxyGame implements GameModule {
         if (this.moreInfoRow !== null && click.row === this.moreInfoRow && this.selected) {
           this.infoWindow.open(this.selected, this.buildLiveDataCtx());
           this.ctx?.audio.playMenuSelect();
+          continue;
+        }
+        if (this.landButtonRow !== null && click.row === this.landButtonRow && this.selected) {
+          this.tryEnterLandingFromSelection();
           continue;
         }
         if (
@@ -2667,6 +3411,7 @@ export class AsciiGalaxyGame implements GameModule {
     const buf = this.cellBuffer;
     buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
     this.starCache.beginFrame();
+    this.terrainTiles.beginFrame();
     this.pickables = [];
     this.starsDrawn = 0;
     this.starsHidden = 0;
@@ -2690,6 +3435,12 @@ export class AsciiGalaxyGame implements GameModule {
         eclipseStatus,
       });
       this.infoWindow.render(buf);
+      presentToTextCellBuffer(buf, this.textBuffer);
+      return;
+    }
+
+    if (this.landingPhase !== 'NONE' && this.landingTarget) {
+      this.renderLandingView(buf, rects);
       presentToTextCellBuffer(buf, this.textBuffer);
       return;
     }
@@ -2905,11 +3656,13 @@ export class AsciiGalaxyGame implements GameModule {
       view3dInfo,
       eclipseStatus,
       this.moreInfoHover,
-      bhJetsActive
+      bhJetsActive,
+      this.landButtonHover
     );
     this.childRowMap = panelRes.childRowMap;
     this.nearbyRowMap = panelRes.nearbyRowMap;
     this.moreInfoRow = panelRes.moreInfoRow;
+    this.landButtonRow = panelRes.landButtonRow;
     this.maxPanelScroll = panelRes.maxScroll;
 
     // Bottom status bar
@@ -3030,6 +3783,328 @@ export class AsciiGalaxyGame implements GameModule {
     }
 
     presentToTextCellBuffer(buf, this.textBuffer);
+  }
+
+  private renderLandingView(
+    buf: AsciiCellBuffer,
+    rects: ReturnType<typeof computeLayout>
+  ): void {
+    const target = this.landingTarget!;
+    const desc = this.getTargetDescriptor(target);
+    const aspect = this.getCellAspectRatio();
+    const bodyName = this.getTargetBodyName(target);
+    const tcfg = getTerrainConfigForBody(desc);
+    const landInfo = classifyTargetLandability(
+      target.moon
+        ? { type: 'moon', star: target.star, planet: target.planet, moon: target.moon }
+        : { type: 'planet', star: target.star, planet: target.planet }
+    );
+
+    let titleStr = '';
+    let frameColor: VgaColor = VGA.BRIGHT_CYAN;
+
+    if (this.landingPhase === 'SITE_PICK') {
+      if (this.pickerView === 'TERRAIN_MAP' && !landInfo.isAtmosphericProbe) {
+        const mapOpts: TerrainMapOptions = {
+          x: rects.innerX,
+          y: rects.innerY,
+          w: rects.innerW,
+          h: rects.innerH,
+          cellAspectRatio: aspect,
+          metersPerCell: this.terrainMapMetersPerCell,
+          centerEastM: this.terrainMapPanE,
+          centerNorthM: this.terrainMapPanN,
+          siteLatDeg: this.siteLatDeg,
+          siteLonDeg: this.siteLonDeg,
+          cursorCol: this.pointerCell.col,
+          cursorRow: this.pointerCell.row,
+          flatColorMode: this.flatColorMode,
+          siteName: this.siteName ?? undefined,
+        };
+        renderTerrainMapView(buf, desc, null, null, this.terrainTiles, mapOpts);
+        const curInfo = getTerrainMapCursorInfo(desc, mapOpts);
+        const siteFrame = buildEnuFrame(this.siteLatDeg, this.siteLonDeg);
+        const siteSample = evalTerrainAtEnu(desc, siteFrame, 0, 0, 8, 6);
+        this.sitePickerRows = renderSitePickerPanel(
+          buf,
+          rects,
+          bodyName,
+          this.pickerView,
+          curInfo,
+          this.siteLatDeg,
+          this.siteLonDeg,
+          siteSample.heightM,
+          siteSample.slopeDeg,
+          this.siteName,
+          getRealSitesForBody(desc.id),
+          this.realSiteIdx,
+          landInfo.isAtmosphericProbe
+        );
+        titleStr = `SITE PICKER (CONTOUR MAP) - ${bodyName.toUpperCase()}`;
+      } else {
+        // Zoomed planetary globe disc with cursor picking
+        const cx = rects.innerX + rects.innerW * 0.5;
+        const cy = rects.innerY + rects.innerH * 0.5;
+        const radCols = Math.max(8, Math.min(rects.innerW * 0.42, rects.innerH * aspect * 0.43));
+        const sunDirWorld = this.getTargetSunDirWorld(target);
+        const parentDirWorld = this.getTargetParentDirWorld(target);
+        this.pickerDiscGeom = { cx, cy, radCols, desc, parentDirWorld };
+
+        renderBodyDiscAndRings(buf, this.surfaceCache, desc, {
+          cx,
+          cy,
+          radCols,
+          sunDirWorld,
+          daysSinceJ2000: this.daysSinceJ2000,
+          clipX0: rects.innerX,
+          clipY0: rects.innerY,
+          clipX1: rects.innerX + rects.innerW,
+          clipY1: rects.innerY + rects.innerH,
+          flatColorMode: this.flatColorMode,
+          showFeatures: this.showSurfaceFeatures,
+          showCityLights: this.showCityLights,
+          isFocusedMoon: target.moon !== null,
+          parentDirWorld,
+          detailMode: this.mapDetailMode,
+          terminatorMode: this.terminatorMode,
+          terminatorWidthOverride: this.terminatorWidthOverride,
+          cellAspectRatio: aspect,
+          siteMarkers: this.getDiscSiteMarkers(desc.id, true),
+        });
+
+        const curInfo = this.computeCursorOnPickerDisc(this.pointerCell.col, this.pointerCell.row);
+        if (curInfo?.valid && this.pointerCell.col >= rects.innerX && this.pointerCell.col < rects.innerX + rects.innerW) {
+          buf.putClipped(
+            this.pointerCell.col,
+            this.pointerCell.row,
+            '+',
+            VGA.BRIGHT_CYAN,
+            VGA.BLACK,
+            rects.innerX,
+            rects.innerY,
+            rects.innerX + rects.innerW,
+            rects.innerY + rects.innerH
+          );
+        }
+        const siteFrame = buildEnuFrame(this.siteLatDeg, this.siteLonDeg);
+        const siteSample = evalTerrainAtEnu(desc, siteFrame, 0, 0, 12, 6);
+        this.sitePickerRows = renderSitePickerPanel(
+          buf,
+          rects,
+          bodyName,
+          this.pickerView,
+          curInfo,
+          this.siteLatDeg,
+          this.siteLonDeg,
+          siteSample.heightM,
+          siteSample.slopeDeg,
+          this.siteName,
+          getRealSitesForBody(desc.id),
+          this.realSiteIdx,
+          landInfo.isAtmosphericProbe
+        );
+        titleStr = landInfo.isAtmosphericProbe
+          ? `ATMOSPHERIC PROBE TARGETING - ${bodyName.toUpperCase()}`
+          : `LANDING SITE PICKER - ${bodyName.toUpperCase()} (${tcfg.recipe.replace(/_/g, ' ').toUpperCase()})`;
+      }
+      this.activeRendererPath = `Landing-SitePick(${this.pickerView})`;
+    } else if (this.landerState) {
+      const lander = this.landerState;
+      const obsE = this.surfaceExplorer ? this.surfaceExplorer.eastM : lander.eastM;
+      const obsN = this.surfaceExplorer ? this.surfaceExplorer.northM : lander.northM;
+      const obsAlt = this.surfaceExplorer ? this.surfaceExplorer.altAslM : lander.altAslM;
+      const survey = computeLocalSurvey(
+        desc,
+        target.star,
+        target.planet,
+        target.moon,
+        lander,
+        obsE,
+        obsN,
+        obsAlt,
+        this.daysSinceJ2000
+      );
+
+      if (this.landingView === 'TERRAIN_MAP' && !lander.atmo.isGasGiant) {
+        const mapOpts: TerrainMapOptions = {
+          x: rects.innerX,
+          y: rects.innerY,
+          w: rects.innerW,
+          h: rects.innerH,
+          cellAspectRatio: aspect,
+          metersPerCell: this.terrainMapMetersPerCell,
+          centerEastM: obsE,
+          centerNorthM: obsN,
+          siteLatDeg: lander.targetLatDeg,
+          siteLonDeg: lander.targetLonDeg,
+          cursorCol: this.pointerCell.col,
+          cursorRow: this.pointerCell.row,
+          flatColorMode: this.flatColorMode,
+          siteName: this.siteName ?? undefined,
+        };
+        renderTerrainMapView(buf, desc, lander, this.surfaceExplorer, this.terrainTiles, mapOpts);
+        this.activeRendererPath = 'Landing-TerrainMap';
+        titleStr = `TERRAIN MAP - ${bodyName.toUpperCase()} [${lander.stage}]`;
+      } else {
+        this.horizonStats = renderHorizonView(
+          buf,
+          desc,
+          lander,
+          this.surfaceExplorer,
+          survey,
+          this.terrainTiles,
+          {
+            x: rects.innerX,
+            y: rects.innerY,
+            w: rects.innerW,
+            h: rects.innerH,
+            cellAspectRatio: aspect,
+            highDetail: this.mapDetailMode !== 'STANDARD',
+            flatColorMode: this.flatColorMode,
+            simTimeSec: lander.elapsedSec,
+            siteName: this.siteName ?? undefined,
+            cameraMode: this.horizonCameraMode,
+            daysSinceJ2000: this.daysSinceJ2000,
+          }
+        );
+        this.activeRendererPath = lander.atmo.isGasGiant ? 'Probe-AtmoCloud' : 'Landing-HorizonRay';
+        titleStr = lander.atmo.isGasGiant
+          ? `ATMOSPHERIC DESCENT - ${bodyName.toUpperCase()}`
+          : this.surfaceExplorer
+            ? `SURFACE HORIZON VIEW - ${bodyName.toUpperCase()} [CAM:${this.horizonCameraMode}]`
+            : `HORIZON VIEW - ${bodyName.toUpperCase()} [${lander.stage}] [CAM:${this.horizonCameraMode}]`;
+      }
+
+      frameColor =
+        lander.stage === 'CRASH' || lander.stage === 'SIGNAL_LOST'
+          ? VGA.BRIGHT_RED
+          : lander.stage === 'LANDED'
+            ? VGA.BRIGHT_GREEN
+            : VGA.BRIGHT_CYAN;
+
+      this.landingHudRows = renderLandingHudPanel(
+        buf,
+        rects,
+        lander,
+        this.surfaceExplorer,
+        survey,
+        this.landingView,
+        this.siteName
+      );
+    }
+
+    // Frame around left viewport
+    buf.box(rects.mapX, rects.mapY, rects.mapW, rects.mapH, {
+      fg: frameColor,
+      bg: VGA.BLACK,
+      double: true,
+      title: titleStr,
+      titleFg: VGA.WHITE,
+    });
+
+    // Bottom status bar with landing/surface hints
+    const dateStr = formatUtcFromJ2000Days(this.daysSinceJ2000);
+    const spd = TIME_SPEED_STEPS[this.speedIndex]!;
+    const spdText = this.paused ? 'PAUSED' : spd.shortLabel;
+    const isSurface = Boolean(this.surfaceExplorer);
+    const barHints =
+      this.landingPhase === 'SITE_PICK'
+        ? '[LClick] Pick Site  [TAB] Map/Disc  [ENTER] Begin Descent  [ESC/BKSP] Orbit'
+        : isSurface
+          ? '[WASD] Move [Shift]Fast [R]Walk/Rover [F]Plant Flag [U]Liftoff [TAB]Map [ESC]Orbit'
+          : '[W/S/A/D/Q/E]Att [Sh/Ct]Thr [Z/X]Max/Cut [C]Cam [P]Chute [G]Gear [T]Ast [TAB]Map [ESC]Orb';
+    buf.fill(0, rects.bottomY, buf.cols, 1, ' ', VGA.LIGHT_GRAY, VGA.BLACK);
+    const barLeft = ` ${dateStr} | ${spdText} | `;
+    buf.text(0, rects.bottomY, barLeft, VGA.BRIGHT_CYAN, VGA.BLACK);
+    buf.text(barLeft.length, rects.bottomY, barHints, VGA.DARK_GRAY, VGA.BLACK, Math.max(0, buf.cols - barLeft.length));
+
+    if (this.statusToast) {
+      const tx = rects.innerX + 2;
+      const ty = rects.innerY + rects.innerH - 2;
+      buf.text(tx, ty, ` ${this.statusToast} `, VGA.BLACK, VGA.YELLOW, Math.max(12, rects.innerW - 4));
+    }
+
+    if (this.modal === 'legend') {
+      renderLegendOverlay(
+        buf,
+        this.totalStarsBillion,
+        this.seed,
+        this.monochrome,
+        this.flatColorMode,
+        this.showSurfaceFeatures,
+        this.view3d,
+        this.perspective3d,
+        this.showDropLines,
+        this.showLightShadowGuides,
+        this.showGridBox3D,
+        this.mapDetailMode,
+        this.terminatorMode,
+        this.displayMode
+      );
+    } else if (this.modal === 'displayOptions') {
+      renderDisplayOptionsModal(
+        buf,
+        this.displayMode,
+        this.mapDetailMode,
+        this.terminatorMode,
+        this.displayModalCursor
+      );
+    }
+
+    if (this.showDebug) {
+      const spdScale = this.paused ? 0 : TIME_SPEED_STEPS[this.speedIndex]!.scale;
+      renderDebugOverlay(
+        buf,
+        rects.innerX + 2,
+        rects.innerY + 2,
+        this.fps,
+        this.starsDrawn,
+        this.starsHidden,
+        this.starCache.totalCellsGenerated,
+        this.starCache.size,
+        this.terrainTiles.inFlightCount,
+        'PLANET',
+        this.terrainMapMetersPerCell,
+        0,
+        0,
+        0,
+        this.daysSinceJ2000,
+        spdScale,
+        {
+          detailMode: this.mapDetailMode,
+          displayMode: this.displayMode,
+          activeRendererPath: this.activeRendererPath,
+          camDistanceText: this.landerState ? `${Math.round(this.landerState.altRadarM)}m` : '-',
+          nearCells: 1,
+          farCells: 240,
+          visibleCount: rects.innerW * rects.innerH,
+          nanInfCount: this.frameNaNInfCount,
+          rayEntryMin: null,
+          rayExitMax: null,
+          marchedRays: this.horizonStats?.raysCast ?? 0,
+          galWorkerBusy: false,
+          galWorkerAgeSec: null,
+          starWorkerAgeSec: null,
+          bhWorkerInFlight: 0,
+          bhWorkerAgeSec: null,
+          surfWorkerInFlight: this.terrainTiles.inFlightCount,
+          terminatorMode: this.terminatorMode,
+          terminatorHalfWidth: null,
+          terminatorAmbient: null,
+          landingDiag: {
+            stateLabel: this.landerState ? this.landerState.stage : 'SITE_PICK',
+            altM: this.landerState ? this.landerState.altRadarM : 0,
+            vzMs: this.landerState ? this.landerState.vz : 0,
+            vhMs: this.landerState ? Math.hypot(this.landerState.ve, this.landerState.vn) : 0,
+            tilesLoaded: this.terrainTiles.tileCount,
+            cacheMb: this.terrainTiles.cacheBytes / (1024 * 1024),
+            raycasterMs: this.horizonStats?.lastRenderMs ?? 0,
+            activeRamp: this.horizonStats?.activeRamp ?? tcfg.primaryRamp,
+            bodyName,
+          },
+        }
+      );
+    }
   }
 
   private renderMapChrome(
@@ -4123,6 +5198,7 @@ export class AsciiGalaxyGame implements GameModule {
             terminatorMode: this.terminatorMode,
             terminatorWidthOverride: this.terminatorWidthOverride,
             cellAspectRatio: cellAspect,
+            siteMarkers: pRadCols >= 3.0 ? this.getDiscSiteMarkers(p.id, false) : undefined,
           });
         } else {
           const glyph =
@@ -4252,6 +5328,7 @@ export class AsciiGalaxyGame implements GameModule {
             terminatorMode: this.terminatorMode,
             terminatorWidthOverride: this.terminatorWidthOverride,
             cellAspectRatio: cellAspect,
+            siteMarkers: mRadCols >= 3.0 ? this.getDiscSiteMarkers(m.id, false) : undefined,
           });
         } else {
           buf.putClipped(
@@ -5374,6 +6451,7 @@ export class AsciiGalaxyGame implements GameModule {
             terminatorMode: this.terminatorMode,
             terminatorWidthOverride: this.terminatorWidthOverride,
             cellAspectRatio: cellAspect,
+            siteMarkers: pRadCols >= 3.0 ? this.getDiscSiteMarkers(p.id, false) : undefined,
           });
         } else {
           const glyph =
@@ -5499,6 +6577,7 @@ export class AsciiGalaxyGame implements GameModule {
             terminatorMode: this.terminatorMode,
             terminatorWidthOverride: this.terminatorWidthOverride,
             cellAspectRatio: cellAspect,
+            siteMarkers: mRadCols >= 3.0 ? this.getDiscSiteMarkers(m.id, false) : undefined,
           });
         } else {
           db.put3D(mProj.col, mProj.row, mProj.depth, '·', VGA.WHITE, VGA.BLACK, innerX, innerY, x1, y1);

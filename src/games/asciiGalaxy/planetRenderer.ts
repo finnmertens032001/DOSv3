@@ -102,13 +102,14 @@ export interface DiscRenderOptions {
   terminatorWidthOverride?: number | null;
   cellAspectRatio?: number;
   halfRes?: boolean;
+  siteMarkers?: readonly { latDeg: number; lonDeg: number; label?: string; fg?: VgaColor; glyph?: string }[];
 }
 
-function dot3(a: Vec3, b: Vec3): number {
+export function dot3(a: Vec3, b: Vec3): number {
   return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-function cross3(a: Vec3, b: Vec3): Vec3 {
+export function cross3(a: Vec3, b: Vec3): Vec3 {
   return {
     x: a.y * b.z - a.z * b.y,
     y: a.z * b.x - a.x * b.z,
@@ -116,7 +117,7 @@ function cross3(a: Vec3, b: Vec3): Vec3 {
   };
 }
 
-function norm3(v: Vec3): Vec3 {
+export function norm3(v: Vec3): Vec3 {
   const len = Math.hypot(v.x, v.y, v.z);
   if (len < 1e-12) return { x: 0, y: 0, z: 1 };
   return { x: v.x / len, y: v.y / len, z: v.z / len };
@@ -387,7 +388,7 @@ export function descriptorFromMoon(
   };
 }
 
-function buildCameraBasis(
+export function buildCameraBasis(
   isFocusedMoon: boolean,
   parentDirWorld?: Vec3
 ): { R: Vec3; U: Vec3; C: Vec3 } {
@@ -409,7 +410,7 @@ function buildCameraBasis(
   return { R, U, C };
 }
 
-function buildBodySpinBasis(
+export function buildBodySpinBasis(
   desc: SurfaceBodyDescriptor,
   daysSinceJ2000: number,
   parentDirWorld?: Vec3
@@ -1293,6 +1294,36 @@ export function renderBodyDiscAndRings(
       const lblColor = flatColorMode ? VGA.WHITE : feat.fg ?? VGA.BRIGHT_CYAN;
       if (placeMapLabelWithMargin(buf, fCol + 1, fRow, feat.name, lblColor, clipX0, clipY0, clipX1, clipY1)) {
         buf.putClipped(fCol, fRow, '+', lblColor, VGA.BLACK, clipX0, clipY0, clipX1, clipY1);
+      }
+    }
+  }
+
+  // 6. Landing site & Landing Log flag markers (drawn only when siteMarkers are passed)
+  if (opts.siteMarkers && opts.siteMarkers.length > 0 && radCols >= 4.0) {
+    for (let i = 0; i < opts.siteMarkers.length; i++) {
+      const m = opts.siteMarkers[i]!;
+      const latR = (m.latDeg * Math.PI) / 180;
+      const lonR = (m.lonDeg * Math.PI) / 180;
+      const cl = Math.cos(latR);
+      const bpx = cl * Math.cos(lonR);
+      const bpy = cl * Math.sin(lonR);
+      const bpz = Math.sin(latR);
+      const wPos: Vec3 = {
+        x: bpx * Bx.x + bpy * By.x + bpz * Bz.x,
+        y: bpx * Bx.y + bpy * By.y + bpz * Bz.y,
+        z: bpx * Bx.z + bpy * By.z + bpz * Bz.z,
+      };
+      if (dot3(wPos, C) < 0.08) continue;
+
+      const fCol = Math.round(cx + dot3(wPos, R) * radCols);
+      const fRow = Math.round(cy - (dot3(wPos, U) * radCols) / cellAspect);
+      if (fCol < clipX0 || fCol >= clipX1 || fRow < clipY0 || fRow >= clipY1) continue;
+
+      const fg = flatColorMode ? VGA.WHITE : (m.fg ?? VGA.BRIGHT_GREEN);
+      const glyph = m.glyph ?? 'P';
+      buf.putClipped(fCol, fRow, glyph, fg, VGA.BLACK, clipX0, clipY0, clipX1, clipY1);
+      if (m.label && radCols >= 8.0) {
+        buf.textClipped(fCol + 1, fRow, m.label, fg, VGA.BLACK, clipX0, clipY0, clipX1, clipY1);
       }
     }
   }

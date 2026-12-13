@@ -86,8 +86,39 @@ import {
   SURFACE_FLAG_SELF_LUMINOUS,
 } from './planetSurface';
 import { formatDotLeaderLine } from './formatters';
+import { renderHorizonView } from './horizonRenderer';
 import { MoreInfoWindow } from './infoWindow';
+import {
+  classifyTargetLandability,
+  getRealSitesForBody,
+  getTerrainConfigForBody,
+  LANDER_CONFIG,
+  REAL_LANDING_SITES,
+  TERRAIN_LOD_CONFIG,
+} from './landingConfig';
+import {
+  createInitialLanderState,
+  stepLanderPhysics,
+  triggerLiftoff,
+} from './landerPhysics';
 import { SOLAR_SYSTEM_PLANETS, SOL_STAR } from './solarSystemData';
+import {
+  clearLandingLogForTest,
+  computeLocalSurvey,
+  createSurfaceExplorer,
+  getLandingLogForBody,
+  plantSurfaceFlag,
+  stepSurfaceExplorer,
+} from './surfaceMode';
+import {
+  buildEnuFrame,
+  evalTerrainAtEnu,
+  height,
+  unitVecFromLatLon,
+} from './terrainFunction';
+import { renderTerrainMapView } from './terrainMap';
+import { TerrainTileCache } from './terrainTiles';
+import { buildTerrainTileData } from './terrainTileWorker';
 import { isBlackHoleRecord, getBlackHoleKind } from './types';
 import { buildSelectedObjectLines, computeLayout, renderRightDataPanel } from './uiPanels';
 
@@ -2068,4 +2099,458 @@ test('Part 3: Soft terminator ramp (airless 0.10, Earth 0.25, Venus 0.45), [Shif
   surfCache.dispose();
   game.exit();
 });
+
+test('Landing (a)(b)(c): Landability classification, spherical height() seam-free continuity, coarse alignment, and 40MB LRU tile cache', () => {
+  clearLandingLogForTest();
+  const earth = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_earth')!;
+  const luna = earth.moons[0]!;
+  const mars = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_mars')!;
+  const jupiter = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_jupiter')!;
+  const neptune = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_neptune')!;
+  const pluto = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_pluto')!;
+  const comet67p = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_67p')!;
+  assert.ok(comet67p, 'Comet 67P must exist in Solar System catalog for Philae site');
+
+  // (a) Landability & panel button classification
+  const starRes = classifyTargetLandability({ type: 'star', star: SOL_STAR });
+  assert.equal(starRes.landable, false);
+  assert.equal(starRes.buttonLabel, 'STAR: no surface');
+
+  const catalog = new RealStarCatalog();
+  const bhRes = classifyTargetLandability({ type: 'star', star: catalog.byId.get('star_sgra')! });
+  assert.equal(bhRes.landable, false);
+  assert.equal(bhRes.buttonLabel, 'BLACK HOLE: no surface');
+
+  const jupRes = classifyTargetLandability({ type: 'planet', star: SOL_STAR, planet: jupiter });
+  assert.equal(jupRes.landable, true);
+  assert.equal(jupRes.isAtmosphericProbe, true);
+  assert.equal(jupRes.buttonLabel, 'GAS GIANT: no surface');
+
+  const nepRes = classifyTargetLandability({ type: 'planet', star: SOL_STAR, planet: neptune });
+  assert.equal(nepRes.landable, true);
+  assert.equal(nepRes.isAtmosphericProbe, true);
+  assert.equal(nepRes.buttonLabel, 'ICE GIANT: no surface');
+
+  const moonRes = classifyTargetLandability({ type: 'moon', star: SOL_STAR, planet: earth, moon: luna });
+  assert.equal(moonRes.landable, true);
+  assert.equal(moonRes.isAtmosphericProbe, false);
+  assert.equal(moonRes.buttonLabel, '[Sh+L] LAND >>');
+
+  // (b) Unified height(bodyId, unitVector) has zero seam across +-180 deg and +-90 deg poles
+  const bodies = ['sol_earth', 'moon_luna', 'sol_mars', 'moon_europa', 'moon_io', 'moon_titan', 'sol_pluto', 'sol_67p'];
+  for (const id of bodies) {
+    const uEastSeam = unitVecFromLatLon(12, 179.9999);
+    const uWestSeam = unitVecFromLatLon(12, -179.9999);
+    const diffSeam = Math.abs(height(id, uEastSeam) - height(id, uWestSeam));
+    assert.ok(diffSeam < 50, `${id} antimeridian height difference must be smooth (<50m), got ${diffSeam}`);
+
+    const uPoleA = unitVecFromLatLon(89.9999, 0);
+    const uPoleB = unitVecFromLatLon(89.9999, 137);
+    const diffPole = Math.abs(height(id, uPoleA) - height(id, uPoleB));
+    assert.ok(diffPole < 50, `${id} north pole height difference must have no pinching (<50m), got ${diffPole}`);
+  }
+
+  // Coarse orbital alignment: Himalaya peaks higher than central Pacific Ocean on Earth; Olympus Mons > Valles Marineris on Mars
+  const hHimalaya = height('sol_earth', unitVecFromLatLon(28, 87), 5);
+  const hPacific = height('sol_earth', unitVecFromLatLon(0, -160), 5);
+  assert.ok(hHimalaya > 1200 && hPacific <= 0, `Earth Himalaya (${hHimalaya}m) must exceed sea-level Pacific (${hPacific}m)`);
+
+  const hOlympus = height('sol_mars', unitVecFromLatLon(18.65, -133.8), 5);
+  const hValles = height('sol_mars', unitVecFromLatLon(-13.9, -59.2), 5);
+  assert.ok(hOlympus > hValles + 4000, `Olympus Mons (${hOlympus}m) must tower over Valles Marineris (${hValles}m)`);
+
+  // Sputnik Planitia nitrogen plain on Pluto is low and smooth (center lobe around +22 deg lat, +15 deg lon)
+  const plutoDesc = descriptorFromPlanet(pluto, 3.828e26);
+  const spFrame = buildEnuFrame(22, 15);
+  const s1 = evalTerrainAtEnu(plutoDesc, spFrame, 0, 0, 20, 6);
+  const s2 = evalTerrainAtEnu(plutoDesc, spFrame, 250, 150, 20, 6);
+  assert.ok(s1.rampKey === 'nitrogenIce' && Math.abs(s1.heightM - s2.heightM) < 400, `Pluto Sputnik Planitia must be flat nitrogen ice, got ${s1.rampKey} dH=${Math.abs(s1.heightM - s2.heightM)}`);
+
+  // (c) TerrainTileCache: 64x64 samples across 4 LOD rings & 40 MB LRU cap
+  const tiles = new TerrainTileCache();
+  const marsDesc = descriptorFromPlanet(mars, 3.828e26);
+  const jezeroFrame = buildEnuFrame(18.38, 77.58);
+  tiles.prewarmRings(marsDesc, jezeroFrame, 0, 0, true);
+  assert.ok(tiles.tileCount >= 4, 'Prewarming LOD rings must populate cached 64x64 tiles');
+  const loc = tiles.sampleLocal(marsDesc, jezeroFrame, 0, 0, 0, true);
+  assert.ok(Number.isFinite(loc.heightM) && loc.slopeDeg >= 0 && loc.slopeDeg <= 90);
+  assert.ok(tiles.cacheBytes > 0 && tiles.cacheBytes <= TERRAIN_LOD_CONFIG.cacheMaxBytes);
+
+  // Regression test: worker and cache must never throw on missing or malformed desc
+  const builtSafe = buildTerrainTileData({
+    key: 'sol_mars|0.000,0.000|0|0,0',
+    desc: undefined as any,
+    frameLatDeg: 0,
+    frameLonDeg: 0,
+    lod: 0,
+    tx: 0,
+    ty: 0,
+    stepM: 100,
+    samples: 4,
+  });
+  assert.ok(builtSafe && builtSafe.heights.length === 16);
+
+  const locSafe = tiles.sampleLocal(undefined as any, jezeroFrame, 0, 0, 0, true);
+  assert.ok(Number.isFinite(locSafe.heightM) && locSafe.slopeDeg >= 0 && locSafe.slopeDeg <= 90);
+
+  tiles.dispose();
+});
+
+test('Landing (d)(e): Moon & Mars AUTO soft touchdowns, Horizon raycaster <16.6ms (>=60fps), Terrain Map, and [F6] monochrome', () => {
+  clearLandingLogForTest();
+  const earth = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_earth')!;
+  const luna = earth.moons[0]!;
+  const mars = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_mars')!;
+
+  const tiles = new TerrainTileCache();
+  const lunaDesc = descriptorFromMoon(luna, earth, 3.828e26);
+  const apollo11 = REAL_LANDING_SITES.find((s) => s.id === 'site_apollo11')!;
+  const lunaLander = createInitialLanderState(lunaDesc, luna.massKg ?? 7.342e22, apollo11.latDeg, apollo11.lonDeg, tiles, false);
+  lunaLander.assistMode = 'AUTO';
+  lunaLander.isCoastPhase = false;
+
+  for (let i = 0; i < 1600; i++) {
+    stepLanderPhysics(lunaLander, lunaDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 0.2);
+    if (lunaLander.stage === 'LANDED' || lunaLander.stage === 'HARD_LANDING' || lunaLander.stage === 'CRASH') break;
+  }
+  assert.equal(lunaLander.stage, 'LANDED', `Luna AUTO landing expected LANDED, got ${lunaLander.stage}: ${lunaLander.outcomeReason}`);
+  assert.ok(lunaLander.touchdownVzMs < LANDER_CONFIG.maxSafeVzMs, `Luna |vz|=${lunaLander.touchdownVzMs}`);
+  assert.ok(lunaLander.touchdownVhMs < LANDER_CONFIG.maxSafeVhMs, `Luna vh=${lunaLander.touchdownVhMs}`);
+  assert.equal(lunaLander.gearDown, true);
+
+  // Mars Jezero crater AUTO touchdown with atmosphere + chute
+  const marsDesc = descriptorFromPlanet(mars, 3.828e26);
+  const jezero = getRealSitesForBody('sol_mars').find((s) => s.id === 'site_perseverance')!;
+  const marsLander = createInitialLanderState(marsDesc, mars.massKg ?? 6.417e23, jezero.latDeg, jezero.lonDeg, tiles, false);
+  marsLander.assistMode = 'AUTO';
+  marsLander.isCoastPhase = false;
+  for (let i = 0; i < 2000; i++) {
+    stepLanderPhysics(marsLander, marsDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 0.2);
+    if (marsLander.stage === 'LANDED' || marsLander.stage === 'HARD_LANDING' || marsLander.stage === 'CRASH') break;
+  }
+  assert.equal(marsLander.stage, 'LANDED', `Mars AUTO landing expected LANDED, got ${marsLander.stage}: ${marsLander.outcomeReason}`);
+  assert.ok(marsLander.touchdownVzMs < LANDER_CONFIG.maxSafeVzMs);
+
+  // Horizon raycaster benchmark (<16.6ms steady-state >=60fps) & Terrain Map & Monochrome
+  const buf = new AsciiCellBuffer(132, 50);
+  const explorer = createSurfaceExplorer(marsLander);
+  const survey = computeLocalSurvey(marsDesc, SOL_STAR, mars, null, marsLander, explorer.eastM, explorer.northM, explorer.altAslM, 0);
+  // Warm up initial coarse tiles once (matching prewarm on mode entry)
+  renderHorizonView(buf, marsDesc, marsLander, explorer, survey, tiles, {
+    x: 1, y: 1, w: 98, h: 46, cellAspectRatio: 2.0, highDetail: true, flatColorMode: false, simTimeSec: 0, siteName: jezero.name,
+  });
+  const t0 = performance.now();
+  for (let f = 0; f < 10; f++) {
+    explorer.headingDeg = (explorer.headingDeg + 5) % 360;
+    renderHorizonView(buf, marsDesc, marsLander, explorer, survey, tiles, {
+      x: 1,
+      y: 1,
+      w: 98,
+      h: 46,
+      cellAspectRatio: 2.0,
+      highDetail: true,
+      flatColorMode: false,
+      simTimeSec: f * 0.05,
+      siteName: jezero.name,
+    });
+  }
+  const avgMs = (performance.now() - t0) / 10;
+  assert.ok(avgMs < 16.6, `Horizon raycaster per-frame render time should achieve >=60fps (<16.6ms, got ${avgMs.toFixed(2)}ms)`);
+
+  // Verify Horizon rendered non-blank terrain glyphs
+  let horizonNonSpace = 0;
+  for (let r = 20; r < 45; r++) {
+    for (let c = 2; c < 95; c++) {
+      if (buf.chars[r * buf.cols + c] !== ' ') horizonNonSpace++;
+    }
+  }
+  assert.ok(horizonNonSpace > 200, 'Horizon view must draw solid terrain foreground');
+
+  // Verify Terrain Map renders scale bar and contours cleanly
+  buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
+  renderTerrainMapView(buf, marsDesc, marsLander, explorer, tiles, {
+    x: 1,
+    y: 1,
+    w: 98,
+    h: 46,
+    cellAspectRatio: 2.0,
+    metersPerCell: 20,
+    centerEastM: explorer.eastM,
+    centerNorthM: explorer.northM,
+    siteLatDeg: jezero.latDeg,
+    siteLonDeg: jezero.lonDeg,
+    flatColorMode: false,
+    siteName: jezero.name,
+  });
+  const mapText = buf.chars.join('');
+  assert.ok(mapText.includes('Contour:') && mapText.includes('N ^') && mapText.includes('[+/-]Zoom'), 'Terrain Map overlay markers missing');
+
+  tiles.dispose();
+});
+
+test('Landing (f)(g): Special bodies (Earth water, Io lava, Titan methane, Europa/Enceladus, 67P low-g, Venus 60m, Jupiter/Neptune probe)', () => {
+  const tiles = new TerrainTileCache();
+  const earth = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_earth')!;
+  const venus = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_venus')!;
+  const jupiter = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_jupiter')!;
+  const neptune = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_neptune')!;
+  const comet67p = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_67p')!;
+  const io = jupiter.moons.find((m) => m.id === 'moon_io')!;
+  const europa = jupiter.moons.find((m) => m.id === 'moon_europa')!;
+  const saturn = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_saturn')!;
+  const enceladus = saturn.moons.find((m) => m.id === 'moon_enceladus')!;
+  const titan = saturn.moons.find((m) => m.id === 'moon_titan')!;
+
+  assert.equal(getTerrainConfigForBody(descriptorFromMoon(europa, jupiter, 3.828e26)).recipe, 'ice_cracks');
+  assert.equal(getTerrainConfigForBody(descriptorFromMoon(enceladus, saturn, 3.828e26)).recipe, 'tiger_stripes');
+
+  // 1. Earth Pacific Ocean splashdown
+  const earthDesc = descriptorFromPlanet(earth, 3.828e26);
+  const earthWet = createInitialLanderState(earthDesc, earth.massKg!, 0, -160, tiles, false);
+  earthWet.assistMode = 'AUTO';
+  earthWet.isCoastPhase = false;
+  for (let i = 0; i < 8000; i++) {
+    stepLanderPhysics(earthWet, earthDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 0.25);
+    if (earthWet.stage === 'LANDED' || earthWet.stage === 'CRASH') break;
+  }
+  assert.equal(earthWet.stage, 'LANDED', `Earth splashdown expected LANDED, got ${earthWet.stage} alt=${earthWet.altRadarM.toFixed(1)}m: ${earthWet.outcomeReason}`);
+  assert.ok(earthWet.outcomeReason.includes('SPLASHDOWN'), `Expected Pacific splashdown, got ${earthWet.outcomeReason}`);
+
+  // 2. Io molten lava lake destruction: locate a lava spot on Io
+  const ioDesc = descriptorFromMoon(io, jupiter, 3.828e26);
+  let ioLavaLat = 0;
+  let ioLavaLon = 0;
+  outer: for (let lat = -60; lat <= 60; lat += 6) {
+    for (let lon = -180; lon < 180; lon += 6) {
+      const f = buildEnuFrame(lat, lon);
+      const s = evalTerrainAtEnu(ioDesc, f, 0, 0, 20, 6);
+      if (s.isLiquid && s.liquidType === 'lava') {
+        ioLavaLat = lat;
+        ioLavaLon = lon;
+        break outer;
+      }
+    }
+  }
+  const ioLander = createInitialLanderState(ioDesc, io.massKg!, ioLavaLat, ioLavaLon, tiles, false);
+  ioLander.eastM = 0;
+  ioLander.northM = 0;
+  ioLander.ve = 0;
+  ioLander.vn = 0;
+  ioLander.vz = -2;
+  ioLander.altAslM = ioLander.groundElevationM + 1;
+  ioLander.altRadarM = 1;
+  ioLander.gearDown = true;
+  stepLanderPhysics(ioLander, ioDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 1.0);
+  assert.equal(ioLander.stage, 'CRASH');
+  assert.equal(ioLander.outcomeReason, 'DESTROYED IN MOLTEN LAVA');
+
+  // 3. Titan Kraken Mare methane sea floating
+  const titanDesc = descriptorFromMoon(titan, saturn, 3.828e26);
+  let titLat = 70;
+  let titLon = -50;
+  outerTit: for (let lat = 50; lat <= 85; lat += 5) {
+    for (let lon = -180; lon < 180; lon += 10) {
+      const s = evalTerrainAtEnu(titanDesc, buildEnuFrame(lat, lon), 0, 0, 20, 6);
+      if (s.isLiquid && s.liquidType === 'methane') {
+        titLat = lat;
+        titLon = lon;
+        break outerTit;
+      }
+    }
+  }
+  const titLander = createInitialLanderState(titanDesc, titan.massKg!, titLat, titLon, tiles, false);
+  titLander.eastM = 0;
+  titLander.northM = 0;
+  titLander.ve = 0;
+  titLander.vn = 0;
+  titLander.vz = -1.5;
+  titLander.altAslM = titLander.groundElevationM + 1;
+  titLander.altRadarM = 1;
+  titLander.gearDown = true;
+  stepLanderPhysics(titLander, titanDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 1.0);
+  assert.equal(titLander.stage, 'LANDED');
+  assert.ok(titLander.outcomeReason.includes('METHANE'), `Expected methane sea float, got ${titLander.outcomeReason}`);
+
+  // 4. Comet 67P ultra-low escape velocity warning & anchored touchdown
+  const c67Desc = descriptorFromPlanet(comet67p, 3.828e26);
+  const philae = getRealSitesForBody('sol_67p')[0]!;
+  assert.ok(philae && philae.name.includes('Philae'));
+  const c67Lander = createInitialLanderState(c67Desc, comet67p.massKg!, philae.latDeg, philae.lonDeg, tiles, false);
+  assert.equal(c67Lander.lowEscapeWarning, true, 'Comet 67P must flag lowEscapeWarning');
+  assert.ok(c67Lander.escapeVelocityMs < 5);
+
+  // 5. Venus 60-minute (3600s) surface thermal survival limit
+  const venusDesc = descriptorFromPlanet(venus, 3.828e26);
+  const venera = getRealSitesForBody('sol_venus')[0]!;
+  const venusLander = createInitialLanderState(venusDesc, venus.massKg!, venera.latDeg, venera.lonDeg, tiles, false);
+  assert.ok(venusLander.atmo.p0Bar >= 85 && venusLander.atmo.tSurfK >= 720);
+  venusLander.stage = 'LANDED';
+  venusLander.altAslM = venusLander.groundElevationM;
+  venusLander.altRadarM = 0;
+  venusLander.venusTimerSec = 5;
+  for (let step = 0; step < 3; step++) {
+    stepLanderPhysics(venusLander, venusDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 2.0);
+  }
+  assert.equal(venusLander.stage, 'SIGNAL_LOST', 'Venus timer reaching 0 must result in SIGNAL_LOST');
+
+  // (g) Jupiter & Neptune atmospheric probe adiabatic compression -> SIGNAL_LOST
+  for (const [planet, minCrushBar] of [[jupiter, 20], [neptune, 80]] as const) {
+    const gDesc = descriptorFromPlanet(planet, 3.828e26);
+    const probe = createInitialLanderState(gDesc, planet.massKg!, 0, 0, tiles, false);
+    assert.equal(probe.stage, 'ATMO_DESCENT');
+    const pInit = probe.localPressureBar;
+    const tInit = probe.localTempK;
+    for (let i = 0; i < 12000; i++) {
+      stepLanderPhysics(probe, gDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 2.0);
+      const stProbe: string = probe.stage;
+      if (stProbe === 'SIGNAL_LOST') break;
+    }
+    assert.equal(probe.stage, 'SIGNAL_LOST', `${planet.name} probe must reach crush depth`);
+    assert.ok(probe.localPressureBar > pInit && probe.localTempK > tInit, 'Adiabatic P and T must rise monotonically with depth');
+    assert.ok(probe.localPressureBar >= minCrushBar);
+    assert.ok(probe.outcomeReason.includes('SIGNAL LOST at') && probe.outcomeReason.includes('below the 1-bar level'));
+  }
+
+  tiles.dispose();
+});
+
+test('Landing (h)(i)(j)(k)(l): Surface walk/rover, tether, flag & log, disc P marker, liftoff orbit return, [I] MORE INFO, [TAB]/[F3]/[F6], and Esc abort', () => {
+  clearLandingLogForTest();
+  const game = new AsciiGalaxyGame();
+  const audio = new RetroAudio();
+  const grid = new CharGrid();
+  game.init({ audio, requestExitToLauncher: () => {} });
+  game.paused = true;
+
+  const earth = SOLAR_SYSTEM_PLANETS.find((p) => p.id === 'sol_earth')!;
+  const luna = earth.moons[0]!;
+  const lunaTarget = { type: 'moon' as const, star: SOL_STAR, planet: earth, moon: luna };
+  game.flyToTarget(lunaTarget, true);
+  game.speedIndex = 4; // non-1x speed prior to entering landing mode
+  const prevCamDist = game.metersPerCell;
+
+  // Compact panel shows [Sh+L] LAND >> for Luna
+  const rects = computeLayout(game.cellBuffer.cols, game.cellBuffer.rows);
+  const panelInfo = buildSelectedObjectLines(lunaTarget, 0, null, Math.max(20, rects.panelW - 4), null, null);
+  assert.ok(panelInfo.lines.some((l) => l.isLandButton && l.text.includes('LAND >>')));
+
+  // Enter Site Selection via Shift+L
+  game.update(makeInput(['KeyL'], [], ['ShiftLeft']), 0.016);
+  assert.equal(game.landingPhase, 'SITE_PICK');
+  game.render(grid);
+  assert.ok(game.cellBuffer.chars.join('').includes('SITE SELECTION'));
+
+  // Toggle [TAB] to Terrain Map during site picking and back
+  game.update(makeInput(['Tab']), 0.016);
+  assert.equal(game.pickerView, 'TERRAIN_MAP');
+  game.render(grid);
+  assert.ok(game.cellBuffer.chars.join('').includes('CONTOUR MAP'));
+  game.update(makeInput(['Tab']), 0.016);
+  assert.equal(game.pickerView, 'GLOBE');
+
+  // Esc aborts cleanly and restores camera & previous time speed
+  game.update(makeInput(['Escape']), 0.016);
+  assert.equal(game.landingPhase, 'NONE');
+  assert.equal(game.speedIndex, 4);
+  assert.ok(Math.abs(game.metersPerCell - prevCamDist) < 1e-6);
+
+  // Re-enter and launch into orbit / descent -> land on Luna
+  game.update(makeInput(['KeyL'], [], ['ShiftLeft']), 0.016);
+  game.confirmSiteAndLaunch();
+  assert.equal(game.landingPhase, 'ACTIVE');
+  assert.ok(game.landerState !== null);
+
+  // Toggle [TAB] during active landing between HORIZON and TERRAIN_MAP
+  game.update(makeInput(['Tab']), 0.016);
+  assert.equal(game.landingView, 'TERRAIN_MAP');
+  game.render(grid);
+  game.update(makeInput(['Tab']), 0.016);
+  assert.equal(game.landingView, 'HORIZON');
+
+  // [F3] Debug overlay shows landingDiag; [F6] monochrome works cleanly
+  game.update(makeInput(['F3']), 0.016);
+  game.update(makeInput(['F6']), 0.016);
+  game.render(grid);
+  const hudDbgText = game.cellBuffer.chars.join('');
+  assert.ok(hudDbgText.includes('Tiles:') && hudDbgText.includes('Lander Alt:'));
+  assert.equal(game.cellBuffer.monochrome, true);
+  game.update(makeInput(['F6']), 0.016);
+  game.update(makeInput(['F3']), 0.016);
+
+  // Settle lander to LANDED and explore surface
+  const lunaDesc = descriptorFromMoon(luna, earth, 3.828e26);
+  const lander = game.landerState!;
+  lander.isCoastPhase = false;
+  lander.stage = 'LANDED';
+  lander.altAslM = lander.groundElevationM;
+  lander.altRadarM = 0;
+  lander.ve = 0;
+  lander.vn = 0;
+  lander.vz = 0;
+  lander.gearDown = true;
+  game.surfaceExplorer = createSurfaceExplorer(lander);
+  const exp = game.surfaceExplorer;
+
+  // Rover movement & tether limit + breadcrumb trail
+  const tiles = game.terrainTiles;
+  for (let step = 0; step < 50; step++) {
+    stepSurfaceExplorer(exp, lander, lunaDesc, tiles, 1, 0, 0, 0, true, 1.0);
+  }
+  assert.ok(exp.distFromLanderM > 100 && exp.trail.length > 5);
+  assert.ok(exp.distFromLanderM <= LANDER_CONFIG.surfaceTetherRadiusM + 0.5);
+
+  // [F] Plant flag & verify Landing Log persistence
+  const logEntry = plantSurfaceFlag(exp, lander, game.daysSinceJ2000, 'Apollo 11');
+  assert.equal(exp.flagPlantedHere, true);
+  assert.equal(logEntry.plantedFlag, true);
+  assert.equal(getLandingLogForBody('moon_luna').length, 1);
+
+  // Trigger liftoff -> climb back to ORBIT_RETURN
+  assert.equal(triggerLiftoff(lander), true);
+  assert.equal(lander.stage, 'ASCENT');
+  for (let i = 0; i < 1200; i++) {
+    stepLanderPhysics(lander, lunaDesc, { pitchCmd: 0, rollCmd: 0, yawCmd: 0, throttleDelta: 0, rcsEast: 0, rcsNorth: 0 }, tiles, 0.25);
+    if ((lander.stage as string) === 'ORBIT_RETURN') break;
+  }
+  assert.equal(lander.stage, 'ORBIT_RETURN');
+
+  // Abort back to map and verify MORE INFO SURFACE section contains SURFACE AND LANDING + logged visit
+  game.abortLandingMode();
+  const infoWin = new MoreInfoWindow({ onJumpToTarget: () => {} });
+  infoWin.setTarget(lunaTarget, { daysSinceJ2000: game.daysSinceJ2000, nbody: null, view3dInfo: null, eclipseStatus: null }, true);
+  const surfJoined = infoWin.buildExportText(game.daysSinceJ2000);
+  assert.ok(surfJoined.includes('SURFACE') && surfJoined.includes('SURFACE AND LANDING') && surfJoined.includes('1 visit(s)'));
+
+  // Disc marker rendering places green 'P' flag marker on Luna disc after landing log entry
+  const discBuf = new AsciiCellBuffer(80, 40);
+  const surfCache = new SurfaceMapCache();
+  surfCache.getMap(lunaDesc);
+  renderBodyDiscAndRings(discBuf, surfCache, lunaDesc, {
+    cx: 40,
+    cy: 20,
+    radCols: 14,
+    sunDirWorld: { x: 0, y: 0, z: 1 },
+    daysSinceJ2000: 0,
+    clipX0: 0,
+    clipY0: 0,
+    clipX1: 80,
+    clipY1: 40,
+    flatColorMode: false,
+    showFeatures: false,
+    showCityLights: false,
+    isFocusedMoon: false,
+    cameraBasis: { R: { x: 0, y: 1, z: 0 }, U: { x: 0, y: 0, z: 1 }, C: { x: 1, y: 0, z: 0 } },
+    siteMarkers: [{ latDeg: logEntry.latDeg, lonDeg: logEntry.lonDeg, label: 'Apollo', fg: VGA.BRIGHT_GREEN, glyph: 'P' }],
+    detailMode: 'HIGH',
+  });
+  let sawFlagP = false;
+  for (let i = 0; i < discBuf.chars.length; i++) {
+    if (discBuf.chars[i] === 'P' && discBuf.fgs[i] === VGA.BRIGHT_GREEN) sawFlagP = true;
+  }
+  assert.equal(sawFlagP, true, 'Visited landing site flag glyph P must render on zoomed body disc');
+
+  surfCache.dispose();
+  game.exit();
+});
+
 

@@ -1187,6 +1187,37 @@ export const SOLAR_SYSTEM_PLANETS: PlanetRecord[] = [
     totalMoonCount: 0,
     notableFeatures: 'Great Comet of 1997; ~2,533-year eccentric high-inclination orbit',
   },
+  {
+    id: 'sol_67p',
+    name: 'Comet 67P',
+    designation: '67P/Churyumov-Gerasimenko',
+    starId: 'star_sol',
+    kind: 'comet',
+    provenance: 'REAL',
+    massKg: 9.982e12,
+    radiusM: 2_000,
+    orbit: {
+      aM: 3.4628 * AU_M,
+      e: 0.64102,
+      iRad: deg(7.0405),
+      omegaNodeRad: deg(50.147),
+      argPeriRad: deg(12.78),
+      m0Rad: deg(0.0),
+      epochJd: 2457247.58, // 2015-Aug-13 perihelion
+      provenance: 'REAL',
+    },
+    rotationPeriodHr: 12.404,
+    axialTiltDeg: 52.0,
+    albedo: 0.06,
+    surfaceTempK: [90, 230],
+    atmosphere: { pressureAtm: 0, gases: [{ formula: 'H2O', pct: 75 }, { formula: 'CO2', pct: 15 }, { formula: 'CO', pct: 10 }], note: 'Rosetta/Philae target; outgassing jets near 1.24 AU perihelion' },
+    composition: 'Porous water/CO2/CO ices, refractory organics, silicate dust (bilobed)',
+    magneticField: 'None (Rosetta/ROMAP < 2 nT)',
+    rings: null,
+    moons: [],
+    totalMoonCount: 0,
+    notableFeatures: 'Bilobed Jupiter-family comet visited by ESA Rosetta & Philae lander (2014)',
+  },
 ];
 
 export const SOLAR_SYSTEM_BELTS: MinorBeltSpec[] = [

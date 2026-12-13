@@ -35,12 +35,18 @@ import {
 } from './physics';
 import { NAMED_SURFACE_FEATURES } from './planetMaps';
 import {
+  classifyTargetLandability,
+  getRealSitesForBody,
+  getTerrainConfigForBody,
+} from './landingConfig';
+import {
   computeBodyViewMetrics,
   descriptorFromMoon,
   descriptorFromPlanet,
   descriptorFromStar,
   type EclipseStatus,
 } from './planetRenderer';
+import { getLandingLogForBody } from './surfaceMode';
 import {
   type CompanionStarSpec,
   getBlackHoleKind,
@@ -2426,6 +2432,74 @@ function buildPlanetSections(star: StarRecord, p: PlanetRecord, ctx: LiveDataCtx
       surfRows.push(kvRow(`ft_${f.name}`, f.name, `${f.latDeg >= 0 ? 'N' : 'S'}${Math.abs(f.latDeg)} deg, ${f.lonDeg >= 0 ? 'E' : 'W'}${Math.abs(f.lonDeg)} deg`, '[F8] on-disc label', 'REAL', `Real mapped planetary landmark at ${f.latDeg} deg lat, ${f.lonDeg} deg lon`));
     }
   }
+  {
+    const pTarget: SelectionTarget = { type: 'planet', star, planet: p };
+    const land = classifyTargetLandability(pTarget);
+    const tcfg = getTerrainConfigForBody(descriptorFromPlanet(p, star.luminosityW ?? SOLAR_LUM_W));
+    const reliefTag: ProvenanceTag = tcfg.approx ? 'DERIVED' : pTag;
+    const realSites = getRealSitesForBody(p.id);
+    const logs = getLandingLogForBody(p.id);
+    surfRows.push(headingRow('h_pl_land', 'SURFACE AND LANDING'));
+    surfRows.push(
+      kvRow(
+        'sf_lnd',
+        'Landing capability',
+        land.landable ? 'SOLID SURFACE [Shift+L]' : land.isAtmosphericProbe ? 'PROBE DESCENT [Shift+L]' : `NO (${land.reason})`,
+        land.landable ? 'Horizon & Terrain Map' : land.reason,
+        pTag,
+        'Whether a lander can touch down on a solid crust or execute an atmospheric probe descent'
+      )
+    );
+    surfRows.push(
+      kvRow(
+        'sf_rcp',
+        'Terrain recipe',
+        tcfg.recipe.replace(/_/g, ' ').toUpperCase(),
+        tcfg.liquidType !== 'none' ? `Liquid: ${tcfg.liquidType}` : 'Dry crust',
+        reliefTag,
+        '3D spherical terrain synthesis recipe and liquid sea layer'
+      )
+    );
+    surfRows.push(
+      kvRow(
+        'sf_rel',
+        'Sea level & Max relief',
+        `${(tcfg.maxReliefM / 1000).toFixed(2)} km peak relief`,
+        `Sea lvl ${tcfg.seaLevelM} m | Rough ${tcfg.roughness.toFixed(2)}${tcfg.approx ? ' [approx]' : ''}`,
+        reliefTag,
+        'Gravity-scaled peak-to-trough topographic relief and baseline datum'
+      )
+    );
+    if (realSites.length > 0) {
+      surfRows.push(
+        textRow(
+          'sf_rsites',
+          `Historic landing sites (${realSites.length})`,
+          realSites.map((s) => `${s.name} (${s.agencyYear})`).join(', '),
+          'REAL',
+          'Real spacecraft touchdown coordinates selectable in Landing Site Picker'
+        )
+      );
+    }
+    if (logs.length === 0) {
+      surfRows.push(kvRow('sf_log0', 'Visited landing log', '0 visits recorded', '[Shift+L] to land', 'DERIVED', 'Persistent per-body log of player touchdowns and surface flags'));
+    } else {
+      surfRows.push(kvRow('sf_logn', 'Visited landing log', `${logs.length} visit(s)`, 'Persistent log', 'DERIVED', 'Logged player touchdowns and planted surface flags'));
+      for (let li = 0; li < Math.min(4, logs.length); li++) {
+        const lg = logs[li]!;
+        surfRows.push(
+          kvRow(
+            `sf_lg_${li}`,
+            `Visit ${li + 1} (${(lg.siteName ?? 'Site').slice(0, 14)})`,
+            `${lg.latDeg.toFixed(1)}°, ${lg.lonDeg.toFixed(1)}°`,
+            `${lg.outcome} | ${Math.round(lg.fuelUsedKg)} kg`,
+            'DERIVED',
+            `Recorded UTC ${lg.dateUtc} | Fuel used ${lg.fuelUsedKg.toFixed(1)} kg`
+          )
+        );
+      }
+    }
+  }
 
   // 10. SOURCES
   const srcRows = buildSourcesRows(pTag, [p.designation, p.name], initSurf.sourceLabel.includes('REAL'));
@@ -2604,6 +2678,74 @@ function buildMoonSections(star: StarRecord, planet: PlanetRecord, m: MoonRecord
   if (feats.length > 0) {
     for (const f of feats) {
       surfRows.push(kvRow(`mf_${f.name}`, f.name, `${f.latDeg} deg lat, ${f.lonDeg} deg lon`, '[F8] landmark', 'REAL', 'Real mapped crater, mare, volcano, or tectonic feature'));
+    }
+  }
+  {
+    const mTarget: SelectionTarget = { type: 'moon', star, planet, moon: m };
+    const land = classifyTargetLandability(mTarget);
+    const tcfg = getTerrainConfigForBody(descriptorFromMoon(m, planet, star.luminosityW ?? SOLAR_LUM_W));
+    const reliefTag: ProvenanceTag = tcfg.approx ? 'DERIVED' : pTag;
+    const realSites = getRealSitesForBody(m.id);
+    const logs = getLandingLogForBody(m.id);
+    surfRows.push(headingRow('h_mn_land', 'SURFACE AND LANDING'));
+    surfRows.push(
+      kvRow(
+        'ms_lnd',
+        'Landing capability',
+        land.landable ? 'SOLID SURFACE [Shift+L]' : `NO (${land.reason})`,
+        'Horizon & Terrain Map',
+        pTag,
+        'Satellite surface landing availability'
+      )
+    );
+    surfRows.push(
+      kvRow(
+        'ms_rcp',
+        'Terrain recipe',
+        tcfg.recipe.replace(/_/g, ' ').toUpperCase(),
+        tcfg.liquidType !== 'none' ? `Liquid: ${tcfg.liquidType}` : 'Dry crust',
+        reliefTag,
+        '3D spherical terrain synthesis recipe and liquid sea layer'
+      )
+    );
+    surfRows.push(
+      kvRow(
+        'ms_rel',
+        'Sea level & Max relief',
+        `${(tcfg.maxReliefM / 1000).toFixed(2)} km peak relief`,
+        `Sea lvl ${tcfg.seaLevelM} m | Rough ${tcfg.roughness.toFixed(2)}${tcfg.approx ? ' [approx]' : ''}`,
+        reliefTag,
+        'Gravity-scaled peak-to-trough topographic relief and baseline datum'
+      )
+    );
+    if (realSites.length > 0) {
+      surfRows.push(
+        textRow(
+          'ms_rsites',
+          `Historic landing sites (${realSites.length})`,
+          realSites.map((s) => `${s.name} (${s.agencyYear})`).join(', '),
+          'REAL',
+          'Real spacecraft touchdown coordinates selectable in Landing Site Picker'
+        )
+      );
+    }
+    if (logs.length === 0) {
+      surfRows.push(kvRow('ms_log0', 'Visited landing log', '0 visits recorded', '[Shift+L] to land', 'DERIVED', 'Persistent per-body log of player touchdowns and surface flags'));
+    } else {
+      surfRows.push(kvRow('ms_logn', 'Visited landing log', `${logs.length} visit(s)`, 'Persistent log', 'DERIVED', 'Logged player touchdowns and planted surface flags'));
+      for (let li = 0; li < Math.min(4, logs.length); li++) {
+        const lg = logs[li]!;
+        surfRows.push(
+          kvRow(
+            `ms_lg_${li}`,
+            `Visit ${li + 1} (${(lg.siteName ?? 'Site').slice(0, 14)})`,
+            `${lg.latDeg.toFixed(1)}°, ${lg.lonDeg.toFixed(1)}°`,
+            `${lg.outcome} | ${Math.round(lg.fuelUsedKg)} kg`,
+            'DERIVED',
+            `Recorded UTC ${lg.dateUtc} | Fuel used ${lg.fuelUsedKg.toFixed(1)} kg`
+          )
+        );
+      }
     }
   }
 
