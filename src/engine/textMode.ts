@@ -18,7 +18,7 @@ import type { FramebufferFrame } from './gameInterface';
  * ============================================================================
  */
 
-export type TextModeId = '80x25' | '80x50' | '132x25' | '132x50';
+export type TextModeId = '80x25' | '80x50' | '132x25' | '132x50' | '132x60';
 
 export interface TextModeSpec {
   readonly id: TextModeId;
@@ -87,9 +87,23 @@ export const TEXT_MODES: Record<TextModeId, TextModeSpec> = {
     vSyncHz: 70.0,
     label: '132x50 (1056x400, 8x8)',
   },
+  '132x60': {
+    id: '132x60',
+    cols: 132,
+    rows: 60,
+    fontKey: 'vga8x8',
+    cellW: 8,
+    cellH: 8,
+    width: 1056,
+    height: 480,
+    hSyncKhz: 31.5,
+    vSyncHz: 70.0,
+    label: '132x60 (1056x480, 8x8)',
+  },
 };
 
 export const TEXT_MODE_ORDER: readonly TextModeId[] = [
+  '132x60',
   '132x50',
   '132x25',
   '80x50',

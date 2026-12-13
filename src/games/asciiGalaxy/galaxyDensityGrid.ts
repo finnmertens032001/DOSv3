@@ -4,7 +4,8 @@ import {
   dimVgaColor,
   type Vec3,
 } from './camera3d';
-import { DENSITY_RAMP, GALAXY_CONFIG, VGA, type VgaColor } from './config';
+import { DENSITY_RAMP, type MapDetailMode, VGA, type VgaColor } from './config';
+import { lookupSubSample3x2Glyph, solveBlockCell3x2 } from './detailRenderer';
 import { computeStellarDensityPerLy3, evaluateSpiralStructure } from './galaxyModel';
 import type { LayerMode } from './types';
 
@@ -144,6 +145,7 @@ export class GalaxyDensityGridCache {
   private current: GalaxyDensityGridData | null = null;
   private pendingKey: string | null = null;
   private worker: Worker | null = null;
+  private lastResultTsMs = 0;
 
   constructor() {
     this.initWorker();
@@ -158,6 +160,7 @@ export class GalaxyDensityGridCache {
       this.worker.onmessage = (ev: MessageEvent<GalaxyGridWorkerResponse>) => {
         const d = ev.data;
         this.pendingKey = null;
+        this.lastResultTsMs = Date.now();
         this.current = {
           key: d.key,
           nx: GRID_NX,
@@ -195,6 +198,14 @@ export class GalaxyDensityGridCache {
     this.current = null;
   }
 
+  public get isBusy(): boolean {
+    return this.pendingKey !== null;
+  }
+
+  public get lastResultAgeSec(): number | null {
+    return this.lastResultTsMs > 0 ? (Date.now() - this.lastResultTsMs) / 1000 : null;
+  }
+
   public getGrid(seed: number, totalStarsBillion: number): GalaxyDensityGridData {
     const key = `${seed}:${totalStarsBillion}`;
     if (this.current && this.current.key === key) {
@@ -205,6 +216,7 @@ export class GalaxyDensityGridCache {
       const built = buildGalaxyDensityGrid(seed, totalStarsBillion);
       this.current = built;
       this.pendingKey = null;
+      this.lastResultTsMs = Date.now();
       return built;
     }
 
@@ -217,25 +229,8 @@ export class GalaxyDensityGridCache {
   }
 }
 
-/**
- * Clips a ray O + t*D against a sphere of radius R centered at the Galactic Center.
- */
-function intersectSphere(
-  ox: number,
-  oy: number,
-  oz: number,
-  dx: number,
-  dy: number,
-  dz: number,
-  radius: number
-): [number, number] | null {
-  const b = ox * dx + oy * dy + oz * dz;
-  const c = ox * ox + oy * oy + oz * oz - radius * radius;
-  const disc = b * b - c;
-  if (disc <= 0) return null;
-  const sq = Math.sqrt(disc);
-  return [-b - sq, -b + sq];
-}
+const R_CYL_CUTOFF_SQ = 55_000 * 55_000;
+const BOUND_SPHERE_R_SQ = BOUND_SPHERE_R_LY * BOUND_SPHERE_R_LY;
 
 function colorForGalaxySample(
   rCyl: number,
@@ -283,10 +278,51 @@ function cellJitterHash(col: number, row: number): number {
   return h / 4294967296;
 }
 
+export interface RaymarchStats {
+  rayEntryMin: number | null;
+  rayExitMax: number | null;
+  marchedRays: number;
+  drawnCells: number;
+  nanGuards: number;
+}
+
+const GALAXY_BLOCK_RAMP: readonly VgaColor[] = [
+  VGA.WHITE,
+  VGA.YELLOW,
+  VGA.BROWN,
+  VGA.BRIGHT_CYAN,
+  VGA.CYAN,
+  VGA.BRIGHT_BLUE,
+  VGA.BLUE,
+  VGA.BRIGHT_MAGENTA,
+  VGA.MAGENTA,
+  VGA.DARK_GRAY,
+];
+
+let tmpGridW = 0;
+let tmpGridH = 0;
+let tmpLuma = new Float32Array(0);
+let tmpFg = new Uint8Array(0);
+let tmpDepth = new Float32Array(0);
+
+function ensureScratch(w: number, h: number): void {
+  const n = w * h;
+  if (w !== tmpGridW || h !== tmpGridH || tmpLuma.length < n) {
+    tmpGridW = w;
+    tmpGridH = h;
+    tmpLuma = new Float32Array(n);
+    tmpFg = new Uint8Array(n);
+    tmpDepth = new Float32Array(n);
+  } else {
+    tmpLuma.fill(0, 0, n);
+  }
+}
+
 /**
  * Ray-marches the cached 64x64x32 Milky Way 3D density grid front-to-back.
- * Uses bounding-sphere clipping, circular radial falloff, trilinear voxel
- * interpolation, per-cell jitter, and 2D-calibrated optical depth accumulation.
+ * Uses bounding-sphere clipping (clamped to camera origin when inside),
+ * circular radial falloff, trilinear voxel interpolation, per-cell jitter,
+ * and 2D-calibrated optical depth accumulation.
  */
 export function raymarchGalaxy3D(
   db: AsciiDepthBuffer,
@@ -301,8 +337,28 @@ export function raymarchGalaxy3D(
   x0: number,
   y0: number,
   x1: number,
-  y1: number
-): void {
+  y1: number,
+  detailMode: MapDetailMode = 'STANDARD'
+): RaymarchStats {
+  const stats: RaymarchStats = {
+    rayEntryMin: null,
+    rayExitMax: null,
+    marchedRays: 0,
+    drawnCells: 0,
+    nanGuards: 0,
+  };
+
+  if (
+    !Number.isFinite(cam.unitsPerCell) ||
+    cam.unitsPerCell <= 0 ||
+    !Number.isFinite(camTargetLy.x) ||
+    !Number.isFinite(camTargetLy.y) ||
+    !Number.isFinite(camTargetLy.z)
+  ) {
+    stats.nanGuards++;
+    return stats;
+  }
+
   const { R, U, E } = cam.basis;
   const lyPerCell = cam.unitsPerCell;
   const focalLy = cam.focalCells * lyPerCell;
@@ -331,15 +387,28 @@ export function raymarchGalaxy3D(
   const invStepXY = nx / (GRID_HALF_XY_LY * 2);
   const invStepZ = nz / (GRID_HALF_Z_LY * 2);
 
-  // Narrow Z marching interval to non-zero disk height (infinite horizontal slab, never introduces XY corners!)
-  const activeZMin = isSlice ? Math.max(-15_500, slabCenterZLy - slabHalfThickLy) : -15_500;
-  const activeZMax = isSlice ? Math.min(15_500, slabCenterZLy + slabHalfThickLy) : 15_500;
-  if (activeZMax <= activeZMin) return;
+  // Clamp slab bounds cleanly even if slabCenterZLy drifted far out of galactic plane
+  const effSlabCenter = Number.isFinite(slabCenterZLy)
+    ? Math.max(-15_000, Math.min(15_000, slabCenterZLy))
+    : 0;
+  const effSlabHalf = Number.isFinite(slabHalfThickLy) && slabHalfThickLy > 10 ? slabHalfThickLy : 1500;
+  const activeZMin = isSlice ? Math.max(-15_500, effSlabCenter - effSlabHalf) : -15_500;
+  const activeZMax = isSlice ? Math.min(15_500, effSlabCenter + effSlabHalf) : 15_500;
+  if (activeZMax <= activeZMin) return stats;
+
+  const boxW = Math.max(1, x1 - x0);
+  const boxH = Math.max(1, y1 - y0);
+  const useSubDetail = !halfRes && detailMode !== 'STANDARD';
+  if (useSubDetail) {
+    ensureScratch(boxW, boxH);
+  }
 
   for (let row = y0; row < y1; row += stepStride) {
     const yCells = -(row - cam.centerRow) * cam.cellAspect;
+    const localR = row - y0;
     for (let col = x0; col < x1; col += stepStride) {
       const xCells = col - cam.centerCol;
+      const localC = col - x0;
 
       let rayOx: number;
       let rayOy: number;
@@ -356,9 +425,11 @@ export function raymarchGalaxy3D(
         rayDx = -E.x;
         rayDy = -E.y;
         rayDz = -E.z;
-        rayOx = planeX;
-        rayOy = planeY;
-        rayOz = planeZ;
+        // Start slightly behind bounding sphere when camera target sits inside galaxy sphere
+        // so orthographic 3D view integrates the full column cleanly along -E
+        rayOx = planeX + E.x * BOUND_SPHERE_R_LY;
+        rayOy = planeY + E.y * BOUND_SPHERE_R_LY;
+        rayOz = planeZ + E.z * BOUND_SPHERE_R_LY;
       } else {
         const eyeX = camTargetLy.x + E.x * focalLy;
         const eyeY = camTargetLy.y + E.y * focalLy;
@@ -366,38 +437,67 @@ export function raymarchGalaxy3D(
         const vx = planeX - eyeX;
         const vy = planeY - eyeY;
         const vz = planeZ - eyeZ;
-        const vLen = Math.hypot(vx, vy, vz) || 1;
-        rayDx = vx / vLen;
-        rayDy = vy / vLen;
-        rayDz = vz / vLen;
+        const vLen = Math.sqrt(vx * vx + vy * vy + vz * vz);
+        if (!Number.isFinite(vLen) || vLen < 1e-12) continue;
+        const invV = 1 / vLen;
+        rayDx = vx * invV;
+        rayDy = vy * invV;
+        rayDz = vz * invV;
         rayOx = eyeX;
         rayOy = eyeY;
         rayOz = eyeZ;
       }
 
-      // Clip against bounding sphere first (never an AABB cube)
-      const hit = intersectSphere(rayOx, rayOy, rayOz, rayDx, rayDy, rayDz, BOUND_SPHERE_R_LY);
-      if (!hit) continue;
+      // Clip against bounding sphere (never an AABB cube) without array allocation
+      const sb = rayOx * rayDx + rayOy * rayDy + rayOz * rayDz;
+      const sc = rayOx * rayOx + rayOy * rayOy + rayOz * rayOz - BOUND_SPHERE_R_SQ;
+      const disc = sb * sb - sc;
+      if (disc <= 0) continue;
+      const sq = Math.sqrt(disc);
+      const hit0 = -sb - sq;
+      const hit1 = -sb + sq;
 
-      let tStart = cam.perspective ? Math.max(0, hit[0]) : hit[0];
-      let tEnd = hit[1];
+      // Skip rays whose exit point is strictly behind the camera
+      if (hit1 <= 0) continue;
 
-      // Intersect with active horizontal Z-slab interval so steps don't waste in empty halo void
+      // Clamp entry to 0 whenever camera is inside bounding sphere (tEnter < 0)
+      let tStart = hit0 > 0 ? hit0 : 0;
+      let tEnd = hit1;
+
       if (Math.abs(rayDz) > 1e-6) {
-        const tz1 = (activeZMin - rayOz) / rayDz;
-        const tz2 = (activeZMax - rayOz) / rayDz;
-        const zMinT = Math.min(tz1, tz2);
-        const zMaxT = Math.max(tz1, tz2);
-        tStart = Math.max(tStart, zMinT);
-        tEnd = Math.min(tEnd, zMaxT);
+        const invDz = 1 / rayDz;
+        const tz1 = (activeZMin - rayOz) * invDz;
+        const tz2 = (activeZMax - rayOz) * invDz;
+        const zMinT = tz1 < tz2 ? tz1 : tz2;
+        const zMaxT = tz1 > tz2 ? tz1 : tz2;
+        if (zMinT > tStart) tStart = zMinT;
+        if (zMaxT < tEnd) tEnd = zMaxT;
       } else if (rayOz < activeZMin || rayOz > activeZMax) {
         continue;
       }
 
       if (tEnd <= tStart) continue;
 
+      stats.marchedRays++;
+      if (stats.rayEntryMin === null || tStart < stats.rayEntryMin) stats.rayEntryMin = tStart;
+      if (stats.rayExitMax === null || tEnd > stats.rayExitMax) stats.rayExitMax = tEnd;
+
       const dt = (tEnd - tStart) / steps;
       const jitter = cellJitterHash(col, row);
+      const t0 = tStart + jitter * dt;
+
+      // Rotate ray origin & direction into galaxy coordinates once per ray
+      const gOx = rayOx * cosR - rayOy * sinR;
+      const gOy = rayOx * sinR + rayOy * cosR;
+      const gDx = rayDx * cosR - rayDy * sinR;
+      const gDy = rayDx * sinR + rayDy * cosR;
+
+      let gx = gOx + gDx * t0;
+      let gy = gOy + gDy * t0;
+      let wz = rayOz + rayDz * t0;
+      const stepGx = gDx * dt;
+      const stepGy = gDy * dt;
+      const stepWz = rayDz * dt;
 
       let accumCol = 0;
       let weightSum = 0;
@@ -411,27 +511,17 @@ export function raymarchGalaxy3D(
       let peakT = (tStart + tEnd) * 0.5;
       let sawInSlab = false;
 
-      for (let s = 0; s < steps; s++) {
-        const t = tStart + (s + jitter) * dt;
-        const wx = rayOx + rayDx * t;
-        const wy = rayOy + rayDy * t;
-        const wz = rayOz + rayDz * t;
+      for (let s = 0; s < steps; s++, gx += stepGx, gy += stepGy, wz += stepWz) {
+        const rSq = gx * gx + gy * gy;
+        if (rSq >= R_CYL_CUTOFF_SQ) continue;
 
-        const rCyl = Math.hypot(wx, wy);
-        if (rCyl >= 55_000) continue;
-
-        const absZ = Math.abs(wz);
+        const absZ = wz < 0 ? -wz : wz;
         if (absZ >= 15_500) continue;
 
-        const inSlab = !isGhost || Math.abs(wz - slabCenterZLy) <= slabHalfThickLy;
+        const inSlab = !isGhost || Math.abs(wz - effSlabCenter) <= effSlabHalf;
         if (isSlice && !inSlab) continue;
         if (inSlab) sawInSlab = true;
 
-        // Rotate into galactic pattern coordinates
-        const gx = wx * cosR - wy * sinR;
-        const gy = wx * sinR + wy * cosR;
-
-        // Continuous voxel coordinates centered on voxel midpoints
         const fx = (gx + GRID_HALF_XY_LY) * invStepXY - 0.5;
         const fy = (gy + GRID_HALF_XY_LY) * invStepXY - 0.5;
         const fz = (wz + GRID_HALF_Z_LY) * invStepZ - 0.5;
@@ -467,13 +557,18 @@ export function raymarchGalaxy3D(
           density[base + nyNx + 1]! * w101 +
           density[base + nyNx + nx]! * w011 +
           density[base + nyNx + nx + 1]! * w111;
-        if (rho <= 1e-6) continue;
+        if (!(rho > 1e-6)) continue;
 
         const slabWeight = inSlab ? 1.0 : 0.14;
         const dCol = rho * dt * slabWeight;
+        if (!Number.isFinite(dCol)) {
+          stats.nanGuards++;
+          continue;
+        }
         accumCol += dCol;
 
-        const r3d = Math.hypot(rCyl, wz);
+        const rCyl = Math.sqrt(rSq);
+        const r3d = Math.sqrt(rSq + wz * wz);
         weightSum += dCol;
         weightedGx += gx * dCol;
         weightedGy += gy * dCol;
@@ -484,20 +579,23 @@ export function raymarchGalaxy3D(
 
         if (dCol > peakWeight) {
           peakWeight = dCol;
-          peakT = t;
+          peakT = t0 + s * dt;
         }
-        if (accumCol > 2200) break; // Front-to-back soft saturation early exit
+        if (accumCol > 2200) break;
       }
 
       if (weightSum <= 0 || accumCol < 0.024) continue;
 
-      // Soft optical-depth saturation + slant-path normalization (1650 ly at pitch=90, wider edge-on)
       const colSat = accumCol / (1 + accumCol / 950);
       const slantFactor = 1 + 2.8 * (1 - Math.abs(rayDz));
       const effDensity = colSat / (1650 * slantFactor);
-      if (effDensity < 1.5e-5) continue;
+      if (!(effDensity >= 1.5e-5) || !Number.isFinite(effDensity)) continue;
 
       const logNorm = (Math.log10(effDensity + 1.5e-5) - Math.log10(1.5e-5)) / 4.2;
+      if (!Number.isFinite(logNorm)) {
+        stats.nanGuards++;
+        continue;
+      }
       const brightness = Math.max(0, Math.min(1, logNorm));
       if (brightness <= 0.03) continue;
 
@@ -515,10 +613,6 @@ export function raymarchGalaxy3D(
       const avgRCyl = weightedRCyl * invW;
       const avgAbsZ = weightedAbsZ * invW;
 
-      // Single trilinear lookup at weighted centroid for smooth spiral/HII/dust colors
-      let avgArm = 0;
-      let avgHii = 0;
-      let avgDust = 0;
       const cfx = (avgGx + GRID_HALF_XY_LY) * invStepXY - 0.5;
       const cfy = (avgGy + GRID_HALF_XY_LY) * invStepXY - 0.5;
       const cfz = (avgWz + GRID_HALF_Z_LY) * invStepZ - 0.5;
@@ -541,7 +635,7 @@ export function raymarchGalaxy3D(
       const cw011 = comx * cty * ctz;
       const cw111 = ctx * cty * ctz;
 
-      avgArm =
+      const avgArm =
         ((armPacked[cbase]! * cw000 +
           armPacked[cbase + 1]! * cw100 +
           armPacked[cbase + nx]! * cw010 +
@@ -552,7 +646,7 @@ export function raymarchGalaxy3D(
           armPacked[cbase + nyNx + nx + 1]! * cw111) /
           255) *
         1.6;
-      avgHii =
+      const avgHii =
         (hiiPacked[cbase]! * cw000 +
           hiiPacked[cbase + 1]! * cw100 +
           hiiPacked[cbase + nx]! * cw010 +
@@ -562,7 +656,7 @@ export function raymarchGalaxy3D(
           hiiPacked[cbase + nyNx + nx]! * cw011 +
           hiiPacked[cbase + nyNx + nx + 1]! * cw111) /
         255;
-      avgDust =
+      const avgDust =
         (dustPacked[cbase]! * cw000 +
           dustPacked[cbase + 1]! * cw100 +
           dustPacked[cbase + nx]! * cw010 +
@@ -573,11 +667,14 @@ export function raymarchGalaxy3D(
           dustPacked[cbase + nyNx + nx + 1]! * cw111) /
         255;
 
-      // Depth in camera cells (biased slightly behind star/Sol markers at same voxel)
       const peakX = rayOx + rayDx * peakT - camTargetLy.x;
       const peakY = rayOy + rayDy * peakT - camTargetLy.y;
       const peakZ = rayOz + rayDz * peakT - camTargetLy.z;
       const depthCells = (peakX * E.x + peakY * E.y + peakZ * E.z) / lyPerCell - 2.0;
+      if (!Number.isFinite(depthCells)) {
+        stats.nanGuards++;
+        continue;
+      }
 
       let fg = colorForGalaxySample(
         avgRCyl,
@@ -594,15 +691,90 @@ export function raymarchGalaxy3D(
         fg = dimVgaColor(fg, 1);
       }
 
-      if (halfRes) {
+      if (useSubDetail) {
+        const sIdx = localR * boxW + localC;
+        tmpLuma[sIdx] = brightness;
+        tmpFg[sIdx] = fg;
+        tmpDepth[sIdx] = depthCells;
+      } else if (halfRes) {
         for (let dr = 0; dr < 2 && row + dr < y1; dr++) {
           for (let dc = 0; dc < 2 && col + dc < x1; dc++) {
-            db.put3D(col + dc, row + dr, depthCells, ch, fg, VGA.BLACK, x0, y0, x1, y1);
+            if (db.put3D(col + dc, row + dr, depthCells, ch, fg, VGA.BLACK, x0, y0, x1, y1)) {
+              stats.drawnCells++;
+            }
           }
         }
       } else {
-        db.put3D(col, row, depthCells, ch, fg, VGA.BLACK, x0, y0, x1, y1);
+        if (db.put3D(col, row, depthCells, ch, fg, VGA.BLACK, x0, y0, x1, y1)) {
+          stats.drawnCells++;
+        }
       }
     }
   }
+
+  // Pass 2 (HIGH / BLOCK): reconstruct 3x2 sub-samples cleanly from neighbor gradient
+  if (useSubDetail) {
+    const subL = new Float32Array(6);
+    const subC: VgaColor[] = [0, 0, 0, 0, 0, 0];
+    for (let lr = 0; lr < boxH; lr++) {
+      const row = y0 + lr;
+      const upIdx = Math.max(0, lr - 1) * boxW;
+      const midIdx = lr * boxW;
+      const dnIdx = Math.min(boxH - 1, lr + 1) * boxW;
+      for (let lc = 0; lc < boxW; lc++) {
+        const idx = midIdx + lc;
+        const cCenter = tmpLuma[idx]!;
+        const cLeft = lc > 0 ? tmpLuma[midIdx + lc - 1]! : cCenter;
+        const cRight = lc + 1 < boxW ? tmpLuma[midIdx + lc + 1]! : cCenter;
+        const cUp = tmpLuma[upIdx + lc]!;
+        const cDn = tmpLuma[dnIdx + lc]!;
+
+        if (cCenter <= 0.01 && cLeft <= 0.01 && cRight <= 0.01 && cUp <= 0.01 && cDn <= 0.01) {
+          continue;
+        }
+
+        const cFg = tmpFg[idx]! as VgaColor;
+        const fgL = (lc > 0 && tmpLuma[midIdx + lc - 1]! > 0.01 ? tmpFg[midIdx + lc - 1]! : cFg) as VgaColor;
+        const fgR = (lc + 1 < boxW && tmpLuma[midIdx + lc + 1]! > 0.01 ? tmpFg[midIdx + lc + 1]! : cFg) as VgaColor;
+        const fgU = (tmpLuma[upIdx + lc]! > 0.01 ? tmpFg[upIdx + lc]! : cFg) as VgaColor;
+        const fgD = (tmpLuma[dnIdx + lc]! > 0.01 ? tmpFg[dnIdx + lc]! : cFg) as VgaColor;
+
+        // 3x2 interpolated sub-samples
+        subL[0] = (cCenter * 2 + cLeft + cUp) * 0.25;
+        subL[1] = (cCenter * 3 + cUp) * 0.25;
+        subL[2] = (cCenter * 2 + cRight + cUp) * 0.25;
+        subL[3] = (cCenter * 2 + cLeft + cDn) * 0.25;
+        subL[4] = (cCenter * 3 + cDn) * 0.25;
+        subL[5] = (cCenter * 2 + cRight + cDn) * 0.25;
+
+        const depth = cCenter > 0.01 ? tmpDepth[idx]! : -2.0;
+
+        if (detailMode === 'BLOCK') {
+          subC[0] = subL[0]! > 0.04 ? (cLeft > cCenter ? fgL : cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+          subC[1] = subL[1]! > 0.04 ? (cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+          subC[2] = subL[2]! > 0.04 ? (cRight > cCenter ? fgR : cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+          subC[3] = subL[3]! > 0.04 ? (cLeft > cCenter ? fgL : cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+          subC[4] = subL[4]! > 0.04 ? (cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+          subC[5] = subL[5]! > 0.04 ? (cRight > cCenter ? fgR : cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+
+          const blk = solveBlockCell3x2(subC, subL, GALAXY_BLOCK_RAMP, true);
+          if (blk.ch !== ' ' || blk.fg !== VGA.BLACK || blk.bg !== VGA.BLACK) {
+            if (db.put3D(x0 + lc, row, depth, blk.ch, blk.fg, blk.bg, x0, y0, x1, y1)) {
+              stats.drawnCells++;
+            }
+          }
+        } else {
+          const ch = lookupSubSample3x2Glyph(subL[0]!, subL[1]!, subL[2]!, subL[3]!, subL[4]!, subL[5]!);
+          if (ch !== ' ') {
+            const fg = cCenter > 0.01 ? cFg : fgL || fgR || fgU || fgD || VGA.DARK_GRAY;
+            if (db.put3D(x0 + lc, row, depth, ch, fg, VGA.BLACK, x0, y0, x1, y1)) {
+              stats.drawnCells++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return stats;
 }

@@ -1,4 +1,4 @@
-import type { VgaColor } from './config';
+import type { GalaxyDisplayMode, MapDetailMode, TerminatorMode, VgaColor } from './config';
 
 /**
  * ============================================================================
@@ -315,4 +315,7 @@ export interface SavedSettings {
   metersPerCell: number;
   speedIndex: number;
   speedDir: 1 | -1;
+  mapDetailMode?: MapDetailMode;
+  terminatorMode?: TerminatorMode;
+  displayMode?: GalaxyDisplayMode;
 }

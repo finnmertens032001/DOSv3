@@ -1,5 +1,14 @@
 import type { AsciiCellBuffer } from './cellRenderer';
-import { BLACK_HOLE_CONFIG, GALAXY_CONFIG, TIME_SPEED_STEPS, VGA, type VgaColor } from './config';
+import {
+  BLACK_HOLE_CONFIG,
+  GALAXY_CONFIG,
+  type GalaxyDisplayMode,
+  type MapDetailMode,
+  type TerminatorMode,
+  TIME_SPEED_STEPS,
+  VGA,
+  type VgaColor,
+} from './config';
 import {
   AU_M,
   C_LIGHT,
@@ -898,7 +907,8 @@ export function renderBottomStatusBar(
   slabZLy: number,
   selectedZLy: number | null,
   blurWarning: boolean,
-  view3dActive = false
+  view3dActive = false,
+  recoveryBanner: string | null = null
 ): void {
   buf.fill(0, y, buf.cols, 1, ' ', VGA.LIGHT_GRAY, VGA.BLACK);
   const dateStr = formatUtcFromJ2000Days(daysSinceJ2000);
@@ -911,13 +921,18 @@ export function renderBottomStatusBar(
   const modeTag = view3dActive ? ' | 3D' : '';
   const left = ` ${dateStr} | ${spdText}${warn} | ${lMode} Z:${Math.round(slabZLy)}ly${relZ}${modeTag}`;
   const hints = view3dActive
-    ? ` [I]Info [V]2D [X]Top [Sh+X]Side [P]Persp [Ctrl+Arw/RDrag]Rot [?]Help`
-    : ` [I]Info [SPACE]Pause [,/.]Spd [R]Rev [/]Find [F]Follow [?]Help [ESC]DOS`;
+    ? ` [I]Info [V]2D [X]Top [Sh+X]Side [P]Persp [F2]Opt [Sh+D]Det [?]Help`
+    : ` [I]Info [SPC]Pause [,/.]Spd [/]Find [F2]Opt [Sh+D]Det [?]Help [ESC]DOS`;
 
   buf.text(0, y, left, blurWarning && !paused ? VGA.YELLOW : VGA.BRIGHT_CYAN, VGA.BLACK);
-  const remain = buf.cols - left.length;
-  if (remain > 12) {
+  const recTag = recoveryBanner ? ` | ${recoveryBanner}` : '';
+  const remain = buf.cols - left.length - recTag.length;
+  if (remain > 8) {
     buf.text(left.length, y, hints.slice(0, remain), VGA.DARK_GRAY, VGA.BLACK);
+  }
+  if (recoveryBanner && buf.cols > recTag.length + 4) {
+    const rx = Math.max(left.length, buf.cols - recTag.length - 1);
+    buf.text(rx, y, recTag, VGA.YELLOW, VGA.BLACK, buf.cols - rx);
   }
 }
 
@@ -932,10 +947,13 @@ export function renderLegendOverlay(
   perspective3d = false,
   showDropLines = true,
   showLightShadowGuides = false,
-  showGridBox3D = false
+  showGridBox3D = false,
+  detailMode: MapDetailMode = 'HIGH',
+  terminatorMode: TerminatorMode = 'SOFT',
+  displayMode: GalaxyDisplayMode = '132x50'
 ): void {
-  const w = Math.min(86, buf.cols - 4);
-  const h = Math.min(38, buf.rows - 4);
+  const w = Math.min(88, buf.cols - 4);
+  const h = Math.min(41, buf.rows - 4);
   const x = Math.floor((buf.cols - w) / 2);
   const y = Math.floor((buf.rows - h) / 2);
 
@@ -947,6 +965,13 @@ export function renderLegendOverlay(
     titleFg: VGA.WHITE,
     fillChar: ' ',
   });
+
+  const detailDesc =
+    detailMode === 'BLOCK'
+      ? 'BLOCK (2-color CP437 block graphics)'
+      : detailMode === 'HIGH'
+        ? 'HIGH (3x2 CP437 LUT)'
+        : 'STANDARD (1x1 ASCII)';
 
   const rows: [string, VgaColor][] = [
     ['GLYPHS & SPECTRAL COLORS (Mono [F6]: ' + (monochrome ? 'ON' : 'OFF') + ' | Flat [F7]: ' + (flatColorMode ? 'ON' : 'OFF') + ')', VGA.YELLOW],
@@ -963,9 +988,11 @@ export function renderLegendOverlay(
     ['  [I] / DblClick Panel Header / "[I] MORE INFO >>": Full-Screen Scientific Data', VGA.BRIGHT_GREEN],
     ['    Inside MORE INFO: [Tab] Pane  [PgUp/Dn] Scroll  [P] Freeze  [E] Export TXT', VGA.GREEN],
     ['  Mouse: Wheel=Zoom at cursor | LDrag=Pan | Click=Select | DblClick=Dive | RClick=Up', VGA.LIGHT_GRAY],
+    ['  [F2] Display & Detail (' + displayMode + ') | [Sh+D] Detail: ' + detailDesc, VGA.BRIGHT_CYAN],
+    ['  [Sh+T] Terminator Shading: ' + terminatorMode + ' (soft atmospheric/airless gradient)', VGA.BRIGHT_CYAN],
     ['  3D View (' + (view3d ? 'ON' : 'OFF') + '): [V] Toggle 3D  |  Right-Drag / Ctrl+Arrows = Orbit camera', VGA.BRIGHT_CYAN],
     ['  3D Keys: [X] Top  [Sh+X] Side  [P] Persp(' + (perspective3d ? 'ON' : 'OFF') + ')  [D] Drops(' + (showDropLines ? 'ON' : 'OFF') + ')  [J] Cones(' + (showLightShadowGuides ? 'ON' : 'OFF') + ')  [F9] Box(' + (showGridBox3D ? 'ON' : 'OFF') + ')', VGA.BRIGHT_CYAN],
-    ['  Shift+Wheel / PgUp / PgDn: Move Z-slab   [ / ]: Shrink/Grow Z-slab thickness', VGA.LIGHT_GRAY],
+    ['  Shift+Wheel / PgUp / PgDn: Move Z-slab   [ / ]: Shrink/Grow Z-slab (or w if Debug)', VGA.LIGHT_GRAY],
     ['  [L] Layer mode (SLICE / SLICE+GHOST / PROJECTION)   [Z] Auto-snap Z to selection', VGA.LIGHT_GRAY],
     ['  [SPACE] Pause  [,/.] Time speed  [R] Reverse  [=] 1x Real Time  [T] Jump to Date', VGA.LIGHT_GRAY],
     ['  [F] Follow  [ENTER] Dive in  [BACKSPACE] Parent level  [HOME] Sol  [F1] Galaxy', VGA.LIGHT_GRAY],
@@ -979,6 +1006,68 @@ export function renderLegendOverlay(
       buf.text(x + 2, y + 2 + idx, txt.slice(0, w - 4), fg, VGA.BLACK);
     }
   });
+}
+
+export function renderDisplayOptionsModal(
+  buf: AsciiCellBuffer,
+  displayMode: GalaxyDisplayMode,
+  detailMode: MapDetailMode,
+  terminatorMode: TerminatorMode,
+  cursorIdx: number
+): void {
+  const w = Math.min(62, buf.cols - 4);
+  const h = 15;
+  const x = Math.floor((buf.cols - w) / 2);
+  const y = Math.floor((buf.rows - h) / 2);
+
+  buf.box(x, y, w, h, {
+    fg: VGA.BRIGHT_CYAN,
+    bg: VGA.BLACK,
+    double: true,
+    title: 'DISPLAY & RENDERER OPTIONS [F2]',
+    titleFg: VGA.WHITE,
+    fillChar: ' ',
+  });
+
+  const items: { label: string; value: string; hint: string }[] = [
+    {
+      label: 'Display Text Mode',
+      value: displayMode === '132x60' ? '132x60 (vga8x8 1056x480)' : '132x50 (vga8x8 1056x400)',
+      hint: 'Applies immediately + saved',
+    },
+    {
+      label: 'Map Detail Mode',
+      value:
+        detailMode === 'BLOCK'
+          ? 'BLOCK (CP437 2-color blocks)'
+          : detailMode === 'HIGH'
+            ? 'HIGH (3x2 sub-sample LUT)'
+            : 'STANDARD (1x1 classic)',
+      hint: 'Shortcut: [Shift+D]',
+    },
+    {
+      label: 'Terminator Shading',
+      value: terminatorMode === 'SOFT' ? 'SOFT (smooth twilight)' : 'SHARP (classic step)',
+      hint: 'Shortcut: [Shift+T]',
+    },
+  ];
+
+  buf.text(x + 2, y + 2, 'Up/Down: Select   Left/Right/Enter: Change   ESC/F2: Close', VGA.DARK_GRAY, VGA.BLACK, w - 4);
+  buf.text(x + 2, y + 3, '─'.repeat(w - 4), VGA.DARK_GRAY, VGA.BLACK, w - 4);
+
+  items.forEach((it, idx) => {
+    const rowY = y + 5 + idx * 2;
+    const active = idx === cursorIdx;
+    const bg: VgaColor = active ? VGA.BLUE : VGA.BLACK;
+    const fg: VgaColor = active ? VGA.WHITE : VGA.LIGHT_GRAY;
+    if (active) buf.fill(x + 2, rowY, w - 4, 1, ' ', fg, bg);
+    const line = `${active ? '>' : ' '} ${it.label.padEnd(20, ' ')} < ${it.value} >`;
+    buf.text(x + 2, rowY, line.slice(0, w - 4), fg, bg, w - 4);
+    buf.text(x + 5, rowY + 1, it.hint.slice(0, w - 7), VGA.DARK_GRAY, VGA.BLACK, w - 7);
+  });
+
+  const footer = 'Note: Press [F2] or [ESC] to return to Map View';
+  buf.text(x + 2, y + h - 2, footer.slice(0, w - 4), VGA.CYAN, VGA.BLACK, w - 4);
 }
 
 export function renderPromptModal(
@@ -1018,6 +1107,29 @@ export function renderPromptModal(
   }
 }
 
+export interface DebugOverlayDiag {
+  detailMode: MapDetailMode;
+  displayMode: GalaxyDisplayMode;
+  activeRendererPath: string;
+  camDistanceText: string;
+  nearCells: number;
+  farCells: number;
+  visibleCount: number;
+  nanInfCount: number;
+  rayEntryMin: number | null;
+  rayExitMax: number | null;
+  marchedRays: number;
+  galWorkerBusy: boolean;
+  galWorkerAgeSec: number | null;
+  starWorkerAgeSec: number | null;
+  bhWorkerInFlight: number;
+  bhWorkerAgeSec: number | null;
+  surfWorkerInFlight: number;
+  terminatorMode: TerminatorMode;
+  terminatorHalfWidth: number | null;
+  terminatorAmbient: number | null;
+}
+
 export function renderDebugOverlay(
   buf: AsciiCellBuffer,
   x: number,
@@ -1034,28 +1146,62 @@ export function renderDebugOverlay(
   camYLy: number,
   camZLy: number,
   daysSinceJ2000: number,
-  speedScale: number
+  speedScale: number,
+  diag?: DebugOverlayDiag
 ): void {
-  const w = 48;
-  const h = 11;
-  buf.box(x, y, w, h, {
+  const w = Math.min(66, Math.max(46, buf.cols - x - 2));
+  const h = diag ? 15 : 11;
+  const maxX = Math.max(0, Math.min(x, buf.cols - w - 1));
+  const maxY = Math.max(0, Math.min(y, buf.rows - h - 2));
+
+  buf.box(maxX, maxY, w, h, {
     fg: VGA.BRIGHT_GREEN,
     bg: VGA.BLACK,
     title: 'DEBUG [F3]',
     titleFg: VGA.BRIGHT_GREEN,
     fillChar: ' ',
   });
+
+  if (!diag) {
+    const lines = [
+      `FPS: ${fps.toFixed(1)}  Scale: ${scale}`,
+      `Stars drawn: ${starsDrawn}  Hidden: ${starsHidden}`,
+      `Cells gen: ${cellsGenerated}  LRU: ${cacheSize}  Q: ${inFlight}`,
+      `Zoom: ${formatSci(metersPerCell, 'm/cell', 3)}`,
+      `Cam (ly): ${camXLy.toFixed(2)}, ${camYLy.toFixed(2)}, ${camZLy.toFixed(2)}`,
+      `Frame: ${scale === 'SYSTEM' || scale === 'PLANET' ? 'SYSTEM-LOCAL (m)' : 'GALACTIC SECTOR (10ly+m)'}`,
+      `Sim J2000+d: ${daysSinceJ2000.toFixed(4)}`,
+      `Time scale: ${speedScale}x`,
+    ];
+    lines.forEach((l, i) => {
+      buf.text(maxX + 2, maxY + 1 + i, l.slice(0, w - 4), VGA.BRIGHT_GREEN, VGA.BLACK);
+    });
+    return;
+  }
+
+  const fmtAge = (a: number | null): string => (a === null ? '-' : `${a.toFixed(1)}s`);
+  const rayIn = diag.rayEntryMin === null ? '-' : `${Math.round(diag.rayEntryMin)}ly`;
+  const rayOut = diag.rayExitMax === null ? '-' : `${Math.round(diag.rayExitMax)}ly`;
+  const galState = diag.galWorkerBusy ? 'busy' : 'idle';
+  const subLabel = diag.detailMode === 'STANDARD' ? '1x1' : '3x2';
+  const wStr = diag.terminatorHalfWidth !== null ? diag.terminatorHalfWidth.toFixed(2) : '-';
+  const ambStr = diag.terminatorAmbient !== null ? diag.terminatorAmbient.toFixed(2) : '-';
+
   const lines = [
-    `FPS: ${fps.toFixed(1)}  Scale: ${scale}`,
-    `Stars drawn: ${starsDrawn}  Hidden: ${starsHidden}`,
-    `Cells gen: ${cellsGenerated}  LRU: ${cacheSize}  Q: ${inFlight}`,
-    `Zoom: ${formatSci(metersPerCell, 'm/cell', 3)}`,
+    `FPS:${fps.toFixed(1)} Scale:${scale} Mode:${diag.displayMode} Det:${diag.detailMode}(${subLabel})`,
+    `Renderer: ${diag.activeRendererPath}`,
+    `Visible: ${diag.visibleCount} (Stars:${starsDrawn} Hid:${starsHidden}) NaN/Inf:${diag.nanInfCount}`,
+    `Zoom: ${formatSci(metersPerCell, 'm/cell', 3)}  CamDist: ${diag.camDistanceText}`,
+    `Near/Far: ${diag.nearCells.toFixed(2)} / ${formatSci(diag.farCells, 'c', 2)}`,
+    `RayEnter/Exit: ${rayIn} .. ${rayOut} (Rays:${diag.marchedRays})`,
     `Cam (ly): ${camXLy.toFixed(2)}, ${camYLy.toFixed(2)}, ${camZLy.toFixed(2)}`,
-    `Frame: ${scale === 'SYSTEM' || scale === 'PLANET' ? 'SYSTEM-LOCAL (m)' : 'GALACTIC SECTOR (10ly+m)'}`,
-    `Sim J2000+d: ${daysSinceJ2000.toFixed(4)}`,
-    `Time scale: ${speedScale}x`,
+    `Frame: ${scale === 'SYSTEM' || scale === 'PLANET' ? 'SYSTEM-LOCAL (m)' : 'GALACTIC SECTOR'}`,
+    `Wrk: Gal=${galState}(${fmtAge(diag.galWorkerAgeSec)}) Star=${inFlight}(${fmtAge(diag.starWorkerAgeSec)})`,
+    `     BH=${diag.bhWorkerInFlight}(${fmtAge(diag.bhWorkerAgeSec)}) Srf=${diag.surfWorkerInFlight} Gen:${cellsGenerated}/${cacheSize}`,
+    `Term: ${diag.terminatorMode} w=${wStr} amb=${ambStr}  [[ / ] tune w]`,
+    `J2000+d: ${daysSinceJ2000.toFixed(3)}  Time:${speedScale}x`,
   ];
   lines.forEach((l, i) => {
-    buf.text(x + 2, y + 1 + i, l.slice(0, w - 4), VGA.BRIGHT_GREEN, VGA.BLACK);
+    buf.text(maxX + 2, maxY + 1 + i, l.slice(0, w - 4), VGA.BRIGHT_GREEN, VGA.BLACK);
   });
 }

@@ -16,12 +16,12 @@ import type { PlanetKind, ProvenanceTag, RingSpec, SpectralLetter } from './type
  *
  * Pure worker-safe module (no DOM, no canvas, no game loop references).
  * Evaluates coherent 3D spherical noise, craters, bands, and coarse real maps,
- * and bakes cached 128x64 equirectangular surface maps.
+ * and bakes cached 256x128 equirectangular surface maps.
  * ============================================================================
  */
 
-export const SURFACE_MAP_W = 128;
-export const SURFACE_MAP_H = 64;
+export const SURFACE_MAP_W = 256;
+export const SURFACE_MAP_H = 128;
 
 export const SURFACE_FLAG_CITY = 1 << 0;
 export const SURFACE_FLAG_CRATER_RIM = 1 << 1;
@@ -96,6 +96,46 @@ function fade(t: number): number {
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
+}
+
+function smoothstepBand(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
+
+function sampleBandsSmooth(
+  bands: readonly { minLatDeg: number; maxLatDeg: number; isBelt: boolean; tone: number; turbulence: number }[],
+  warpedLat: number,
+  blendHalfDeg: number
+): { tone: number; turbulence: number; beltWeight: number } {
+  let idx = 0;
+  for (let i = 0; i < bands.length; i++) {
+    const b = bands[i]!;
+    if (warpedLat >= b.minLatDeg && warpedLat <= b.maxLatDeg) {
+      idx = i;
+      break;
+    }
+  }
+  const cur = bands[idx]!;
+  let tone = cur.tone;
+  let turb = cur.turbulence;
+  let beltW = cur.isBelt ? 1.0 : 0.0;
+
+  // Smoothstep blend into upper neighbor near maxLatDeg
+  if (idx > 0 && cur.maxLatDeg - warpedLat < blendHalfDeg) {
+    const up = bands[idx - 1]!;
+    const t = 0.5 * (1 - smoothstepBand(cur.maxLatDeg - blendHalfDeg, cur.maxLatDeg, warpedLat));
+    tone = lerp(tone, up.tone, t);
+    turb = lerp(turb, up.turbulence, t);
+    beltW = lerp(beltW, up.isBelt ? 1.0 : 0.0, t);
+  } else if (idx + 1 < bands.length && warpedLat - cur.minLatDeg < blendHalfDeg) {
+    const dn = bands[idx + 1]!;
+    const t = 0.5 * (1 - smoothstepBand(cur.minLatDeg, cur.minLatDeg + blendHalfDeg, warpedLat));
+    tone = lerp(tone, dn.tone, t);
+    turb = lerp(turb, dn.turbulence, t);
+    beltW = lerp(beltW, dn.isBelt ? 1.0 : 0.0, t);
+  }
+  return { tone, turbulence: turb, beltWeight: beltW };
 }
 
 /**
@@ -381,18 +421,35 @@ export function evaluateSurfacePoint(
     };
   }
 
-  // 2. EARTH [REAL coarse map]
+  // 2. EARTH [REAL coarse map + coherent shoreline upsampling near coastlines]
   if (id === 'sol_earth') {
-    const code = sampleEarthCoarseMap(latDeg, lonDeg);
+    let code = sampleEarthCoarseMap(latDeg, lonDeg);
     const detail = fbm3(nx * 6, ny * 6, nz * 6, seed, octaves);
     const fine = octaves > 4 ? fbm3(nx * 18, ny * 18, nz * 18, seed + 55, octaves - 2) : detail;
+
+    // Coherent shoreline refinement ONLY within ~2.5 deg of a coarse land/ocean transition
+    const baseIsOcean = code === '.';
+    const nNorth = sampleEarthCoarseMap(latDeg + 2.4, lonDeg);
+    const nSouth = sampleEarthCoarseMap(latDeg - 2.4, lonDeg);
+    const nEast = sampleEarthCoarseMap(latDeg, lonDeg + 2.8);
+    const nWest = sampleEarthCoarseMap(latDeg, lonDeg - 2.8);
+    const nearCoast =
+      (nNorth === '.') !== baseIsOcean ||
+      (nSouth === '.') !== baseIsOcean ||
+      (nEast === '.') !== baseIsOcean ||
+      (nWest === '.') !== baseIsOcean;
+    if (nearCoast) {
+      const wLat = (fbm3(nx * 14, ny * 14, nz * 14, seed + 31, Math.min(octaves + 1, 6)) - 0.5) * 3.4;
+      const wLon = (fbm3(nx * 14, ny * 14, nz * 14, seed + 71, Math.min(octaves + 1, 6)) - 0.5) * 3.8;
+      code = sampleEarthCoarseMap(latDeg + wLat, lonDeg + wLon);
+    }
 
     // Polar & Greenland ice
     if (code === 'i' || absLat > 78 + (detail - 0.5) * 8) {
       return { shade: 0.88 + detail * 0.12, color: VGA.WHITE, flags: 0, glyphHint: 0 };
     }
     if (code === '.') {
-      const shelf = detail > 0.68;
+      const shelf = nearCoast ? detail > 0.42 : detail > 0.68;
       return {
         shade: 0.35 + detail * 0.28,
         color: shelf ? VGA.BRIGHT_BLUE : VGA.BLUE,
@@ -533,15 +590,9 @@ export function evaluateSurfacePoint(
 
   // 7. JUPITER [REAL band table + Great Red Spot]
   if (id === 'sol_jupiter') {
-    const turb = fbm3(nx * 3.5, ny * 3.5, nz * 9.5, seed, Math.min(octaves, 4));
+    const turb = fbm3(nx * 3.5, ny * 3.5, nz * 9.5, seed, Math.min(octaves, 5));
     const warpedLat = latDeg + (turb - 0.5) * 7.5;
-    let band = JUPITER_BANDS[0]!;
-    for (const b of JUPITER_BANDS) {
-      if (warpedLat >= b.minLatDeg && warpedLat <= b.maxLatDeg) {
-        band = b;
-        break;
-      }
-    }
+    const band = sampleBandsSmooth(JUPITER_BANDS, warpedLat, 3.2);
     // Great Red Spot near -22 deg S, lon 18 deg (with subtle real drift)
     const grsLon = (((18 - daysSinceJ2000 * 0.025) + 180) % 360 + 360) % 360 - 180;
     const dLat = (latDeg + 22) / 6.5;
@@ -553,17 +604,17 @@ export function evaluateSurfacePoint(
     if (grsDist2 <= 1.0) {
       const inner = grsDist2 < 0.45;
       return {
-        shade: inner ? 0.72 : 0.62,
+        shade: inner ? 0.74 : 0.62,
         color: inner ? VGA.BRIGHT_RED : VGA.RED,
         flags: SURFACE_FLAG_FEATURE_ACCENT,
         glyphHint: 0,
       };
     }
-    const edgeRip = fbm3(nx * 6, ny * 6, nz * 14, seed + 44, Math.min(octaves, 4));
+    const edgeRip = fbm3(nx * 6, ny * 6, nz * 14, seed + 44, Math.min(octaves, 5));
     const tone = Math.max(0.22, Math.min(0.96, band.tone + (edgeRip - 0.5) * 0.18 * band.turbulence));
     return {
       shade: tone,
-      color: band.isBelt ? VGA.BROWN : VGA.YELLOW,
+      color: band.beltWeight > 0.5 ? VGA.BROWN : VGA.YELLOW,
       flags: 0,
       glyphHint: 0,
     };
@@ -571,22 +622,16 @@ export function evaluateSurfacePoint(
 
   // 8. SATURN [REAL soft bands + North Polar Hexagon]
   if (id === 'sol_saturn') {
-    const turb = fbm3(nx * 2.5, ny * 2.5, nz * 8, seed, 3);
+    const turb = fbm3(nx * 2.5, ny * 2.5, nz * 8, seed, Math.min(octaves, 4));
     // North polar hexagon near 78 N (6-lobed azimuthal modulation)
     const lonRad = (lonDeg * Math.PI) / 180;
     const hexWave = latDeg > 66 ? Math.cos(6 * lonRad) * 2.8 : 0;
     const warpedLat = latDeg + (turb - 0.5) * 2.5 + hexWave;
-    let band = SATURN_BANDS[0]!;
-    for (const b of SATURN_BANDS) {
-      if (warpedLat >= b.minLatDeg && warpedLat <= b.maxLatDeg) {
-        band = b;
-        break;
-      }
-    }
+    const band = sampleBandsSmooth(SATURN_BANDS, warpedLat, 4.0);
     const isHexEdge = latDeg > 73 && latDeg < 81 && Math.abs(Math.cos(6 * lonRad)) > 0.45;
     return {
       shade: isHexEdge ? 0.42 : band.tone,
-      color: band.tone > 0.78 ? VGA.YELLOW : band.isBelt ? VGA.BROWN : VGA.YELLOW,
+      color: band.tone > 0.78 ? VGA.YELLOW : band.beltWeight > 0.5 ? VGA.BROWN : VGA.YELLOW,
       flags: isHexEdge ? SURFACE_FLAG_FEATURE_ACCENT : 0,
       glyphHint: 0,
     };
@@ -904,9 +949,9 @@ export function evaluateSurfacePoint(
 }
 
 /**
- * Generates the cached 128x64 equirectangular surface map for a body.
+ * Generates the cached 256x128 equirectangular surface map for a body.
  */
-export function buildSurfaceMap128x64(desc: SurfaceBodyDescriptor): EquirectSurfaceMap {
+export function buildSurfaceMap256x128(desc: SurfaceBodyDescriptor): EquirectSurfaceMap {
   const w = SURFACE_MAP_W;
   const h = SURFACE_MAP_H;
   const n = w * h;
@@ -931,3 +976,6 @@ export function buildSurfaceMap128x64(desc: SurfaceBodyDescriptor): EquirectSurf
 
   return { width: w, height: h, shade, color, flags, glyphHint };
 }
+
+// Backward-compatible alias for existing callers/workers/tests
+export const buildSurfaceMap128x64 = buildSurfaceMap256x128;

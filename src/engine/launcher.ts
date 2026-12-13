@@ -74,6 +74,7 @@ export class DosLauncher {
   private clock = 0;
   private statusNotice = '';
   private statusNoticeTimer = 0;
+  private galaxyDisplayMode: '132x50' | '132x60' = '132x50';
 
   constructor(
     games: GameModule[],
@@ -84,6 +85,7 @@ export class DosLauncher {
     this.games = games;
     this.audio = audio;
     this.callbacks = callbacks;
+    this.galaxyDisplayMode = this.loadGalaxyDisplayMode();
 
     if (autostart) {
       const firstAvailable = this.games.findIndex((g) => g.available);
@@ -97,6 +99,24 @@ export class DosLauncher {
     } else {
       this.mode = 'standby';
       this.callbacks.onModeChange?.('standby', null);
+    }
+  }
+
+  private loadGalaxyDisplayMode(): '132x50' | '132x60' {
+    try {
+      const val = window.localStorage.getItem('ascii_galaxy_display_mode_v1');
+      return val === '132x60' ? '132x60' : '132x50';
+    } catch {
+      return '132x50';
+    }
+  }
+
+  private saveGalaxyDisplayMode(mode: '132x50' | '132x60'): void {
+    this.galaxyDisplayMode = mode;
+    try {
+      window.localStorage.setItem('ascii_galaxy_display_mode_v1', mode);
+    } catch {
+      // ignore storage errors
     }
   }
 
@@ -291,6 +311,12 @@ export class DosLauncher {
     } else if (input.has('num9') && this.games.length >= 9) {
       this.selectedIndex = 8;
       this.launchSelected();
+    } else if (input.wasCodeJustPressed('KeyV')) {
+      const next = this.galaxyDisplayMode === '132x50' ? '132x60' : '132x50';
+      this.saveGalaxyDisplayMode(next);
+      this.statusNotice = `DISPLAY MODE SET TO ${next} (FOR ASCII GALAXY)`;
+      this.statusNoticeTimer = 2.4;
+      this.playKeyClick();
     } else if (input.has('confirm')) {
       this.launchSelected();
     }
@@ -481,6 +507,12 @@ export class DosLauncher {
     grid.text(15, 20, promptLine.slice(0, 61), this.statusNotice ? 'bright' : 'normal');
 
     // Footer key hints & toggles
+    grid.text(
+      4,
+      21,
+      `[V] DISPLAY MODE: ${this.galaxyDisplayMode}  (VESA TEXT)`,
+      'dim'
+    );
     grid.text(3, 22, '──────────────────────────────────────────────────────────────────────────', 'dim');
     grid.text(
       4,

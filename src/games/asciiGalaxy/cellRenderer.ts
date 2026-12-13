@@ -36,7 +36,7 @@ export class AsciiCellBuffer {
   // Optional label collision occupancy bitset (per cell)
   private labelMask: Uint8Array;
 
-  constructor(cols = GALAXY_CONFIG.defaultCols, rows = GALAXY_CONFIG.defaultRows) {
+  constructor(cols: number = GALAXY_CONFIG.defaultCols, rows: number = GALAXY_CONFIG.defaultRows) {
     this.cols = cols;
     this.rows = rows;
     const n = cols * rows;
@@ -165,6 +165,36 @@ export class AsciiCellBuffer {
     }
     this.text(ix, iy, label, fg, bg);
     return true;
+  }
+
+  public canPlaceLabel(
+    col: number,
+    row: number,
+    labelLen: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number
+  ): boolean {
+    const iy = Math.floor(row);
+    const ix = Math.floor(col);
+    if (iy < y0 || iy >= y1) return false;
+    if (ix < x0 || ix + labelLen > x1) return false;
+    const padStart = Math.max(x0, ix - 1);
+    const padEnd = Math.min(x1 - 1, ix + labelLen);
+    for (let c = padStart; c <= padEnd; c++) {
+      if (this.labelMask[iy * this.cols + c] !== 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  public isLabelReserved(col: number, row: number): boolean {
+    const ix = Math.floor(col);
+    const iy = Math.floor(row);
+    if (ix < 0 || ix >= this.cols || iy < 0 || iy >= this.rows) return false;
+    return this.labelMask[iy * this.cols + ix] !== 0;
   }
 
   public reserveLabelRect(x: number, y: number, w: number, h: number): void {

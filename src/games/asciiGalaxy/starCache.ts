@@ -14,6 +14,7 @@ export class StarCellCache {
   private inFlight = new Set<string>();
   private worker: Worker | null = null;
   private syncBudgetUsed = 0;
+  private lastResultTsMs = 0;
   public totalCellsGenerated = 0;
 
   constructor() {
@@ -31,6 +32,7 @@ export class StarCellCache {
         this.inFlight.delete(key);
         this.put(key, stars);
         this.totalCellsGenerated++;
+        this.lastResultTsMs = Date.now();
       };
       this.worker.onerror = () => {
         // Gracefully fall back to synchronous generation if worker fails
@@ -75,6 +77,10 @@ export class StarCellCache {
 
   public get inFlightCount(): number {
     return this.inFlight.size;
+  }
+
+  public get lastResultAgeSec(): number | null {
+    return this.lastResultTsMs > 0 ? (Date.now() - this.lastResultTsMs) / 1000 : null;
   }
 
   private makeKey(

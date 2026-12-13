@@ -1,11 +1,25 @@
+import { VGA16_RGB } from '../../engine/cp437Fonts';
 import type { AsciiDepthBuffer } from './camera3d';
 import type { AsciiCellBuffer } from './cellRenderer';
-import { GALAXY_CONFIG, VGA, type VgaColor } from './config';
+import {
+  GALAXY_CONFIG,
+  type MapDetailMode,
+  TERMINATOR_CONFIG,
+  type TerminatorMode,
+  VGA,
+  type VgaColor,
+} from './config';
 import { AU_M, SOLAR_LUM_W, SOLAR_MASS_KG, SOLAR_RADIUS_M } from './coordinates';
+import {
+  getVgaRampNearest,
+  lookupSubSample3x2Glyph,
+  placeMapLabelWithMargin,
+  solveBlockCell3x2,
+} from './detailRenderer';
 import { computeOrbitalState } from './physics';
 import { NAMED_SURFACE_FEATURES, SATURN_RING_ZONES } from './planetMaps';
 import {
-  buildSurfaceMap128x64,
+  buildSurfaceMap256x128,
   type EquirectSurfaceMap,
   evaluateSurfacePoint,
   fbm3,
@@ -23,14 +37,12 @@ import type { MoonRecord, PlanetRecord, SelectionTarget, StarRecord } from './ty
 
 /**
  * ============================================================================
- * ASCII GALAXY — ORTHOGRAPHIC SPHERE, RINGS, SHADOWS & ECLIPSE RENDERER
+ * ASCII GALAXY — ORTHOGRAPHIC SPHERE, RINGS, SOFT TERMINATOR & SUB-SAMPLE RENDERER
  *
  * Pure ASCII/CP437 renderer on AsciiCellBuffer + exact 16-color VGA palette.
  * Zero glow/blur, zero checkerboards, zero rainbow limb stepping.
  * ============================================================================
  */
-
-const SHADE_RAMP = ' .:-=+*#%@';
 
 interface Vec3 {
   x: number;
@@ -60,6 +72,12 @@ export interface BodyViewMetrics {
   sourceLabel: string;
 }
 
+export interface TerminatorDiagInfo {
+  atmoClass: 'airless' | 'thin' | 'thick' | 'star';
+  halfWidthW: number;
+  ambientBase: number;
+}
+
 export interface DiscRenderOptions {
   cx: number;
   cy: number;
@@ -79,6 +97,11 @@ export interface DiscRenderOptions {
   parentShadow?: ShadowSphere | null;
   cameraBasis?: { R: Vec3; U: Vec3; C: Vec3 };
   depthBuf?: { db: AsciiDepthBuffer; baseDepth: number };
+  detailMode?: MapDetailMode;
+  terminatorMode?: TerminatorMode;
+  terminatorWidthOverride?: number | null;
+  cellAspectRatio?: number;
+  halfRes?: boolean;
 }
 
 function dot3(a: Vec3, b: Vec3): number {
@@ -103,10 +126,79 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Deterministic spatial micro-bias in [-0.5, +0.5] based strictly on cell coordinates
+ * (never animates with time, zero checkerboard).
+ */
+function fixedCellSpatialBias(col: number, row: number): number {
+  let h = (Math.imul(col | 0, 374761393) + Math.imul(row | 0, 668265263)) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  h = (h ^ (h >>> 16)) >>> 0;
+  return (h / 4294967296 - 0.5) * 2;
+}
+
+export function classifyTerminatorParams(
+  desc: SurfaceBodyDescriptor,
+  terminatorMode: TerminatorMode = 'SOFT',
+  widthOverride?: number | null
+): TerminatorDiagInfo {
+  if (desc.kind === 'star') {
+    return { atmoClass: 'star', halfWidthW: 0, ambientBase: 1.0 };
+  }
+  const hasAtmo = desc.hasAtmosphere && desc.atmospherePressureAtm > 1e-6;
+  const isThick =
+    hasAtmo &&
+    (desc.atmospherePressureAtm >= 5.0 ||
+      desc.kind === 'gas giant' ||
+      desc.kind === 'hot Jupiter' ||
+      desc.kind === 'ice giant' ||
+      desc.id === 'sol_venus' ||
+      desc.id === 'moon_titan' ||
+      desc.id === 'sol_jupiter' ||
+      desc.id === 'sol_saturn' ||
+      desc.id === 'sol_uranus' ||
+      desc.id === 'sol_neptune');
+  const atmoClass = !hasAtmo ? 'airless' : isThick ? 'thick' : 'thin';
+
+  if (terminatorMode === 'SHARP') {
+    return {
+      atmoClass,
+      halfWidthW: 0.02,
+      ambientBase: 0.01,
+    };
+  }
+
+  const defaultW =
+    atmoClass === 'airless'
+      ? TERMINATOR_CONFIG.airlessHalfWidth
+      : atmoClass === 'thin'
+        ? TERMINATOR_CONFIG.thinAtmoHalfWidth
+        : TERMINATOR_CONFIG.thickAtmoHalfWidth;
+
+  return {
+    atmoClass,
+    halfWidthW:
+      widthOverride !== undefined && widthOverride !== null && Number.isFinite(widthOverride)
+        ? clamp(widthOverride, 0.02, 0.85)
+        : defaultW,
+    ambientBase:
+      atmoClass === 'thick'
+        ? TERMINATOR_CONFIG.ambientThickAtmo
+        : TERMINATOR_CONFIG.ambientDefault,
+  };
+}
+
 export class SurfaceMapCache {
   private cache = new Map<string, EquirectSurfaceMap>();
   private inFlight = new Set<string>();
   private worker: Worker | null = null;
+  private lastResultTsMs = 0;
   private readonly maxEntries = 96;
 
   constructor() {
@@ -122,6 +214,7 @@ export class SurfaceMapCache {
       this.worker.onmessage = (ev: MessageEvent<SurfaceWorkerResponse>) => {
         const d = ev.data;
         this.inFlight.delete(d.key);
+        this.lastResultTsMs = Date.now();
         this.put(d.key, {
           width: d.width,
           height: d.height,
@@ -151,6 +244,14 @@ export class SurfaceMapCache {
     if (!this.worker) this.initWorker();
   }
 
+  public get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
+  public get lastResultAgeSec(): number | null {
+    return this.lastResultTsMs > 0 ? (Date.now() - this.lastResultTsMs) / 1000 : null;
+  }
+
   public dispose(): void {
     this.disposeWorker();
     this.cache.clear();
@@ -175,8 +276,9 @@ export class SurfaceMapCache {
     }
 
     if (!this.worker) {
-      const baked = buildSurfaceMap128x64(desc);
+      const baked = buildSurfaceMap256x128(desc);
       this.put(desc.id, baked);
+      this.lastResultTsMs = Date.now();
       return baked;
     }
 
@@ -290,7 +392,6 @@ function buildCameraBasis(
   parentDirWorld?: Vec3
 ): { R: Vec3; U: Vec3; C: Vec3 } {
   if (isFocusedMoon && parentDirWorld) {
-    // View moon from parent-planet direction (pitched slightly northward for 3D)
     const C = norm3({
       x: parentDirWorld.x,
       y: parentDirWorld.y,
@@ -302,10 +403,9 @@ function buildCameraBasis(
     return { R, U, C };
   }
 
-  // Oblique ~17.5 deg elevated camera looking across ecliptic XY plane
   const U: Vec3 = norm3({ x: 0, y: 0.30, z: 0.954 });
   const R: Vec3 = { x: 1, y: 0, z: 0 };
-  const C: Vec3 = norm3(cross3(R, U)); // (0, -0.954, 0.30)
+  const C: Vec3 = norm3(cross3(R, U));
   return { R, U, C };
 }
 
@@ -321,7 +421,6 @@ function buildBodySpinBasis(
   let px: number;
   let py: number;
   if (desc.id === 'sol_saturn') {
-    // Classic tilted Saturn angle (~25 deg sideways + ~25 deg ring opening)
     px = sinT * 0.92;
     py = -sinT * 0.39;
   } else if (desc.id === 'sol_uranus') {
@@ -338,10 +437,8 @@ function buildBodySpinBasis(
   }
   const Bz = norm3({ x: px, y: py, z: cosT });
 
-  // Reference prime meridian perpendicular to Bz
   let Bx0: Vec3;
   if (desc.tidalLocked && parentDirWorld) {
-    // Near side (lon = 0 deg) locks toward parent planet
     const proj = {
       x: parentDirWorld.x - Bz.x * dot3(parentDirWorld, Bz),
       y: parentDirWorld.y - Bz.y * dot3(parentDirWorld, Bz),
@@ -375,9 +472,6 @@ function buildBodySpinBasis(
   return { Bz, Bx, By };
 }
 
-/**
- * Computes consistent Data Panel metrics (phase %, phase angle, sub-solar lat/lon, rotation text, source tag).
- */
 export function computeBodyViewMetrics(
   desc: SurfaceBodyDescriptor,
   daysSinceJ2000: number,
@@ -404,9 +498,10 @@ export function computeBodyViewMetrics(
     rotationLabel = `rotating (${((desc.rotationPeriodHr ?? 600) / 24).toFixed(1)} d)`;
   } else if (desc.tidalLocked) {
     const pHr = desc.rotationPeriodHr;
-    rotationLabel = pHr != null
-      ? `tidally locked (${Math.abs(pHr) >= 48 ? (Math.abs(pHr) / 24).toFixed(1) + ' d' : Math.abs(pHr).toFixed(1) + ' h'})`
-      : 'tidally locked';
+    rotationLabel =
+      pHr != null
+        ? `tidally locked (${Math.abs(pHr) >= 48 ? (Math.abs(pHr) / 24).toFixed(1) + ' d' : Math.abs(pHr).toFixed(1) + ' h'})`
+        : 'tidally locked';
   } else if (desc.rotationPeriodHr != null) {
     const absH = Math.abs(desc.rotationPeriodHr);
     const retro = desc.rotationPeriodHr < 0 ? ' retro' : '';
@@ -443,37 +538,43 @@ function sampleEquirect(
   };
 }
 
-function rayHitsSphere(origin: Vec3, dir: Vec3, center: Vec3, radiusNorm: number): boolean {
-  const ocX = origin.x - center.x;
-  const ocY = origin.y - center.y;
-  const ocZ = origin.z - center.z;
-  const b = ocX * dir.x + ocY * dir.y + ocZ * dir.z;
-  if (b > 0) return false; // Center is behind ray (away from Sun)
-  const c = ocX * ocX + ocY * ocY + ocZ * ocZ - radiusNorm * radiusNorm;
-  if (c <= 0) return true;
-  return b * b - c >= 0;
-}
-
 /**
- * Evaluates umbra + penumbra shadow from an occluder sphere along sun direction `dir`.
- * Returns 0 = full umbra, 1 = penumbra ring, 2 = unoccluded.
+ * Continuous soft shadow factor [0..1] cast by a spherical occluder (planet/moon) onto point `origin`.
+ * Smooth penumbra transition spans >= minPenumbraCells wide on screen.
  */
-function evalShadowUmbraPenumbra(
+function evalSoftSphereShadow(
   origin: Vec3,
   dir: Vec3,
   center: Vec3,
   umbraR: number,
   penumbraR: number
-): 0 | 1 | 2 {
+): number {
   const vx = center.x - origin.x;
   const vy = center.y - origin.y;
   const vz = center.z - origin.z;
   const proj = vx * dir.x + vy * dir.y + vz * dir.z;
-  if (proj <= 0) return 2;
-  const d2 = vx * vx + vy * vy + vz * vz - proj * proj;
-  if (d2 <= umbraR * umbraR) return 0;
-  if (d2 <= penumbraR * penumbraR) return 1;
-  return 2;
+  if (proj <= 0) return 1.0;
+  const d2 = Math.max(0, vx * vx + vy * vy + vz * vz - proj * proj);
+  const d = Math.sqrt(d2);
+  if (d <= umbraR) return 0.0;
+  if (d >= penumbraR) return 1.0;
+  return smoothstep(umbraR, penumbraR, d);
+}
+
+/**
+ * Continuous soft shadow factor cast by planet sphere onto its ring plane at `origin`.
+ */
+function evalSoftPlanetRingShadow(
+  origin: Vec3,
+  dir: Vec3,
+  penumbraWorldNorm: number
+): number {
+  const b = origin.x * dir.x + origin.y * dir.y + origin.z * dir.z;
+  if (b > 0) return 1.0; // Away from Sun
+  const closestDistSq = Math.max(0, origin.x * origin.x + origin.y * origin.y + origin.z * origin.z - b * b);
+  const d = Math.sqrt(closestDistSq);
+  const halfP = Math.max(0.03, penumbraWorldNorm * 0.5);
+  return smoothstep(1.0 - halfP, 1.0 + halfP, d);
 }
 
 function ringZoneAtRadius(
@@ -488,7 +589,7 @@ function ringZoneAtRadius(
   if (desc.id === 'sol_saturn') {
     for (const z of SATURN_RING_ZONES) {
       if (rNorm >= z.innerRj && rNorm <= z.outerRj) {
-        if (z.opacity <= 0) return null; // Cassini Division or Encke Gap!
+        if (z.opacity <= 0) return null;
         return { color: z.color, glyph: z.glyph, opacity: z.opacity };
       }
     }
@@ -496,24 +597,20 @@ function ringZoneAtRadius(
   }
 
   if (desc.id === 'sol_jupiter') {
-    // Extremely faint micron dust ring
     return { color: VGA.DARK_GRAY, glyph: '.', opacity: 0.14 };
   }
   if (desc.id === 'sol_uranus') {
-    // 13 narrow dark rings modeled as 3 sharp narrow bands
     const t = (rNorm - inner) / Math.max(0.05, outer - inner);
     const band = Math.sin(t * Math.PI * 10);
     if (band < 0.2) return null;
     return { color: VGA.CYAN, glyph: '-', opacity: 0.35 };
   }
   if (desc.id === 'sol_neptune') {
-    // Faint Adams/Le Verrier rings
     const t = (rNorm - inner) / Math.max(0.05, outer - inner);
     if (t > 0.25 && t < 0.72) return null;
     return { color: VGA.BLUE, glyph: ':', opacity: 0.22 };
   }
 
-  // Procedural or Haumea ring with clean gap
   const t = (rNorm - inner) / Math.max(0.05, outer - inner);
   if (t > 0.52 && t < 0.59) return null;
   return {
@@ -523,8 +620,44 @@ function ringZoneAtRadius(
   };
 }
 
+interface SubSampleResult {
+  hit: boolean;
+  isNightSpaceRim: boolean;
+  isNightInterior: boolean;
+  isCityLight: boolean;
+  isSelfLum: boolean;
+  isCloud: boolean;
+  isRing: boolean;
+  cloudGlyph: string;
+  glyphHint: number;
+  rawLambert: number;
+  nz: number;
+  zDepth: number;
+  luma: number;
+  fg: VgaColor;
+  rampKeyColor: VgaColor;
+}
+
+const EMPTY_SUB_RES: SubSampleResult = {
+  hit: false,
+  isNightSpaceRim: false,
+  isNightInterior: false,
+  isCityLight: false,
+  isSelfLum: false,
+  isCloud: false,
+  isRing: false,
+  cloudGlyph: '.',
+  glyphHint: 0,
+  rawLambert: 0,
+  nz: 0,
+  zDepth: -1,
+  luma: 0,
+  fg: VGA.BLACK,
+  rampKeyColor: VGA.BLACK,
+};
+
 /**
- * Renders a planet, moon, or star disc + tilted occluded rings + shadows + [F8] labels.
+ * Renders a planet, moon, or star disc + tilted occluded rings + soft terminator & eclipses + [F8] labels.
  */
 export function renderBodyDiscAndRings(
   buf: AsciiCellBuffer,
@@ -553,14 +686,21 @@ export function renderBodyDiscAndRings(
     depthBuf,
   } = opts;
 
-  const cellAspect = GALAXY_CONFIG.cellAspectRatio;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(radCols) || radCols <= 0) {
+    return;
+  }
+
+  const cellAspect = opts.cellAspectRatio ?? GALAXY_CONFIG.cellAspectRatio;
+  const detailMode: MapDetailMode = opts.detailMode ?? 'STANDARD';
+  const terminatorMode: TerminatorMode = opts.terminatorMode ?? 'SOFT';
   const palette = getBodyPalette(desc);
   const { R, U, C } = cameraBasis ?? buildCameraBasis(isFocusedMoon, parentDirWorld);
   const { Bz, Bx, By } = buildBodySpinBasis(desc, daysSinceJ2000, parentDirWorld);
   const L = norm3(sunDirWorld);
   const bodySeed = hashString32(desc.id);
+  const termParams = classifyTerminatorParams(desc, terminatorMode, opts.terminatorWidthOverride);
+  const normParent = parentDirWorld ? norm3(parentDirWorld) : null;
 
-  // Sort/cap up to 12 nearest occluders for shadows & eclipses
   const cappedShadows =
     moonShadows && moonShadows.length > 12
       ? [...moonShadows]
@@ -568,7 +708,14 @@ export function renderBodyDiscAndRings(
           .slice(0, 12)
       : moonShadows;
 
-  const writeCell = (c: number, r: number, zNorm: number, ch: string, fg: VgaColor): void => {
+  const writeCell = (
+    c: number,
+    r: number,
+    zNorm: number,
+    ch: string,
+    fg: VgaColor,
+    bg: VgaColor = VGA.BLACK
+  ): void => {
     if (depthBuf) {
       depthBuf.db.put3D(
         c,
@@ -576,21 +723,19 @@ export function renderBodyDiscAndRings(
         depthBuf.baseDepth + zNorm * radCols,
         ch,
         fg,
-        VGA.BLACK,
+        bg,
         clipX0,
         clipY0,
         clipX1,
         clipY1
       );
     } else {
-      buf.put(c, r, ch, fg, VGA.BLACK);
+      buf.putClipped(c, r, ch, fg, bg, clipX0, clipY0, clipX1, clipY1);
     }
   };
 
-  // Ring bounds in columns (for bounding-box scan)
   const hasRings = desc.rings !== null && desc.rings.outerRadiusM / desc.radiusM > 1.05;
   const ringOuterNorm = hasRings ? desc.rings!.outerRadiusM / desc.radiusM : 1.0;
-  // Skip rendering Jupiter's ultra-faint halo unless zoomed reasonably close
   const drawRings =
     hasRings &&
     (desc.id !== 'sol_jupiter' || radCols >= 6.0) &&
@@ -604,12 +749,11 @@ export function renderBodyDiscAndRings(
   const maxR = Math.min(clipY1 - 1, Math.ceil(cy + maxExtentCols / cellAspect));
   if (minC > maxC || minR > maxR) return;
 
-  // Use cached 128x64 equirect map when disc fits normal scales; live 3D LOD on deep zoom
+  // Use cached 256x128 equirect map up to larger zooms, live 3D LOD on deep zoom
   const deepZoom = radCols > 38;
   const octaves = deepZoom ? Math.min(8, 4 + Math.floor(Math.log2(radCols / 24))) : 4;
   const cachedMap = deepZoom ? null : cache.getMap(desc);
 
-  // Precompute camera-to-ring projection parameters
   const denomRing = dot3(C, Bz);
   const rDotBz = dot3(R, Bz);
   const uDotBz = dot3(U, Bz);
@@ -617,278 +761,512 @@ export function renderBodyDiscAndRings(
   const edgeOnRings = drawRings && Math.abs(denomRing) <= 0.08;
   const ringPlaneLineNorm = Math.hypot(rDotBz, uDotBz);
 
-  const atmThickness = desc.hasAtmosphere && radCols >= 3.5 ? Math.min(0.18, 1.05 / radCols) : 0;
+  const atmThickness =
+    desc.hasAtmosphere && radCols >= 3.5 ? Math.min(0.16, 0.95 / radCols) : 0;
   const isEarth = desc.id === 'sol_earth';
   const isOceanWorld = desc.kind === 'ocean';
   const isStar = desc.kind === 'star';
 
-  const zeroCenter: Vec3 = { x: 0, y: 0, z: 0 };
+  const penumbraMinWorld = TERMINATOR_CONFIG.minPenumbraCells / Math.max(1.5, radCols);
+  const shadeRamp = TERMINATOR_CONFIG.shadeRamp;
+  const rampMaxIdx = shadeRamp.length - 1;
 
-  for (let row = minR; row <= maxR; row++) {
-    const py = ((row - cy) * cellAspect) / radCols;
-    const pyUp = -py;
-    for (let col = minC; col <= maxC; col++) {
-      const px = (col - cx) / radCols;
-      const r2 = px * px + pyUp * pyUp;
+  // Build strict body-only VGA color ramp (3-4 colors max; zero foreign twilight rims!)
+  const bodyRamp: VgaColor[] = [];
+  const pushUniqueColor = (c: VgaColor): void => {
+    if (!bodyRamp.includes(c)) bodyRamp.push(c);
+  };
+  pushUniqueColor(palette.night);
+  pushUniqueColor(palette.limb);
+  if (termParams.atmoClass !== 'airless') {
+    pushUniqueColor(palette.atmoRim);
+  }
+  pushUniqueColor(palette.flatColor);
 
-      // Irregular silhouette outline for asteroids, comets, Phobos, Deimos, Proteus
-      let rLimitSq = 1.0;
-      if (desc.isIrregular && radCols >= 3.0) {
-        const ang = Math.atan2(pyUp, px);
-        const lump =
-          0.84 +
-          0.14 * Math.sin(ang * 2 + (bodySeed % 7)) +
-          0.08 * Math.cos(ang * 3 + (bodySeed % 11));
-        rLimitSq = lump * lump;
-      }
+  const evalPoint = (colSample: number, rowSample: number): SubSampleResult => {
+    const pyUp = -((rowSample - cy) * cellAspect) / radCols;
+    const px = (colSample - cx) / radCols;
+    const r2 = px * px + pyUp * pyUp;
 
-      const insideDisc = r2 <= rLimitSq;
-      const nz = insideDisc ? Math.sqrt(Math.max(0, rLimitSq - r2)) / Math.sqrt(rLimitSq) : -1;
+    let rLimitSq = 1.0;
+    if (desc.isIrregular && radCols >= 3.0) {
+      const ang = Math.atan2(pyUp, px);
+      const lump =
+        0.84 +
+        0.14 * Math.sin(ang * 2 + (bodySeed % 7)) +
+        0.08 * Math.cos(ang * 3 + (bodySeed % 11));
+      rLimitSq = lump * lump;
+    }
 
-      // 1. Check ring plane intersection (front & back arcs, exact occlusion, plus edge-on thin line)
-      let ringDrawn = false;
-      if (drawRings && !edgeOnRings) {
-        const zRing = -(px * rDotBz + pyUp * uDotBz) / denomRing;
-        if (!insideDisc || zRing > nz) {
-          const rx = px * R.x + pyUp * U.x + zRing * C.x;
-          const ry = px * R.y + pyUp * U.y + zRing * C.y;
-          const rz = px * R.z + pyUp * U.z + zRing * C.z;
-          const rRing = Math.hypot(rx, ry, rz);
-          const rZone = ringZoneAtRadius(desc, rRing);
-          if (rZone) {
-            // Planet casts shadow onto the rings
-            const inPlanetShadow = rayHitsSphere({ x: rx, y: ry, z: rz }, L, zeroCenter, 1.0);
-            const ringFg: VgaColor = flatColorMode
-              ? palette.flatColor
-              : inPlanetShadow
-                ? VGA.DARK_GRAY
+    const insideDisc = r2 <= rLimitSq;
+    const nz = insideDisc ? Math.sqrt(Math.max(0, rLimitSq - r2)) / Math.sqrt(rLimitSq) : -1;
+
+    // 1. Ring plane intersection (front & back arcs, continuous soft shadow on rings)
+    if (drawRings && !edgeOnRings) {
+      const zRing = -(px * rDotBz + pyUp * uDotBz) / denomRing;
+      if (!insideDisc || zRing > nz) {
+        const rx = px * R.x + pyUp * U.x + zRing * C.x;
+        const ry = px * R.y + pyUp * U.y + zRing * C.y;
+        const rz = px * R.z + pyUp * U.z + zRing * C.z;
+        const rRing = Math.hypot(rx, ry, rz);
+        const rZone = ringZoneAtRadius(desc, rRing);
+        if (rZone) {
+          const sunVis =
+            terminatorMode === 'SHARP'
+              ? evalSoftPlanetRingShadow({ x: rx, y: ry, z: rz }, L, 0.02)
+              : evalSoftPlanetRingShadow({ x: rx, y: ry, z: rz }, L, Math.max(0.08, penumbraMinWorld));
+          const ringLuma = clamp(rZone.opacity * (0.10 + 0.90 * sunVis), 0.08, 1.0);
+          const ringFg: VgaColor = flatColorMode
+            ? palette.flatColor
+            : sunVis < 0.25
+              ? VGA.DARK_GRAY
+              : sunVis < 0.7
+                ? VGA.BROWN
                 : rZone.color;
-            const ringGlyph = inPlanetShadow ? '.' : rZone.glyph;
-            writeCell(col, row, zRing, ringGlyph, ringFg);
-            ringDrawn = true;
-          }
+          return {
+            hit: true,
+            isNightSpaceRim: false,
+            isNightInterior: false,
+            isCityLight: false,
+            isSelfLum: false,
+            isCloud: false,
+            isRing: true,
+            cloudGlyph: sunVis < 0.25 ? ':' : rZone.glyph,
+            glyphHint: sunVis < 0.25 ? 3 : 0,
+            rawLambert: sunVis,
+            nz: 1,
+            zDepth: zRing,
+            luma: ringLuma,
+            fg: ringFg,
+            rampKeyColor: rZone.color,
+          };
         }
-      } else if (edgeOnRings && ringPlaneLineNorm > 1e-4) {
-        // Side-on view: rings collapse cleanly to a crisp thin line across the equator & wings
-        const planeDist = Math.abs(px * rDotBz + pyUp * uDotBz) / ringPlaneLineNorm;
-        const halfCell = (0.55 * cellAspect) / Math.max(1.5, radCols);
-        const rSky = Math.sqrt(r2);
-        const rInner = desc.rings!.innerRadiusM / desc.radiusM;
-        if (planeDist <= halfCell && rSky <= ringOuterNorm && (insideDisc || rSky >= rInner * 0.8)) {
-          const edgeChord = Math.sqrt(Math.max(0, ringOuterNorm * ringOuterNorm - r2));
-          const zEdge = insideDisc ? Math.max(nz + 0.05, edgeChord * 0.5) : 0;
-          const rZone = ringZoneAtRadius(desc, Math.max(rInner, rSky));
-          if (rZone || !insideDisc) {
-            const lineFg = flatColorMode ? palette.flatColor : (rZone ? rZone.color : VGA.LIGHT_GRAY);
-            writeCell(col, row, zEdge, '-', lineFg);
-            ringDrawn = true;
+      }
+    } else if (edgeOnRings && ringPlaneLineNorm > 1e-4) {
+      const planeDist = Math.abs(px * rDotBz + pyUp * uDotBz) / ringPlaneLineNorm;
+      const halfCell = (0.55 * cellAspect) / Math.max(1.5, radCols);
+      const rSky = Math.sqrt(r2);
+      const rInner = desc.rings!.innerRadiusM / desc.radiusM;
+      if (planeDist <= halfCell && rSky <= ringOuterNorm && (insideDisc || rSky >= rInner * 0.8)) {
+        const edgeChord = Math.sqrt(Math.max(0, ringOuterNorm * ringOuterNorm - r2));
+        const zEdge = insideDisc ? Math.max(nz + 0.05, edgeChord * 0.5) : 0;
+        const rZone = ringZoneAtRadius(desc, Math.max(rInner, rSky));
+        if (rZone || !insideDisc) {
+          const lineFg = flatColorMode ? palette.flatColor : rZone ? rZone.color : VGA.LIGHT_GRAY;
+          return {
+            hit: true,
+            isNightSpaceRim: false,
+            isNightInterior: false,
+            isCityLight: false,
+            isSelfLum: false,
+            isCloud: false,
+            isRing: true,
+            cloudGlyph: '-',
+            glyphHint: 0,
+            rawLambert: 1,
+            nz: 1,
+            zDepth: zEdge,
+            luma: 0.65,
+            fg: lineFg,
+            rampKeyColor: lineFg,
+          };
+        }
+      }
+    }
+
+    // 2. Thin outer atmospheric scatter rim strictly for bodies WITH an atmosphere
+    if (!insideDisc) {
+      if (atmThickness > 0) {
+        const rNorm = Math.sqrt(r2);
+        if (rNorm > 1.0 && rNorm <= 1.0 + atmThickness) {
+          const rimVec: Vec3 = {
+            x: (px / rNorm) * R.x + (pyUp / rNorm) * U.x,
+            y: (px / rNorm) * R.y + (pyUp / rNorm) * U.y,
+            z: (px / rNorm) * R.z + (pyUp / rNorm) * U.z,
+          };
+          const rimSun = dot3(rimVec, L);
+          if (rimSun > -0.15) {
+            const segs = Math.max(8, Math.min(36, Math.round(radCols * 0.9)));
+            const bin = Math.floor(((Math.atan2(pyUp, px) + Math.PI) / (Math.PI * 2)) * segs * 2);
+            if (bin % 2 === 0 || detailMode !== 'STANDARD') {
+              const rimLum = 0.14 * smoothstep(-0.15, 0.35, rimSun);
+              return {
+                hit: rimLum > 0.02,
+                isNightSpaceRim: false,
+                isNightInterior: false,
+                isCityLight: false,
+                isSelfLum: false,
+                isCloud: false,
+                isRing: false,
+                cloudGlyph: '.',
+                glyphHint: 3,
+                rawLambert: rimSun,
+                nz: 0.05,
+                zDepth: 0.0,
+                luma: rimLum,
+                fg: flatColorMode ? palette.flatColor : palette.atmoRim,
+                rampKeyColor: palette.atmoRim,
+              };
+            }
           }
         }
       }
-      if (ringDrawn) continue;
+      return EMPTY_SUB_RES;
+    }
 
-      // 2. Thin 1-cell dotted atmosphere rim outside sunlit limb
-      if (!insideDisc) {
-        if (atmThickness > 0) {
-          const rNorm = Math.sqrt(r2);
-          if (rNorm > 1.0 && rNorm <= 1.0 + atmThickness) {
-            const rimVec: Vec3 = {
-              x: (px / rNorm) * R.x + (pyUp / rNorm) * U.x,
-              y: (px / rNorm) * R.y + (pyUp / rNorm) * U.y,
-              z: (px / rNorm) * R.z + (pyUp / rNorm) * U.z,
-            };
-            const rimSun = dot3(rimVec, L);
-            if (rimSun > -0.15) {
-              const segs = Math.max(8, Math.min(36, Math.round(radCols * 0.9)));
-              const bin = Math.floor(((Math.atan2(pyUp, px) + Math.PI) / (Math.PI * 2)) * segs * 2);
-              if (bin % 2 === 0) {
-                writeCell(col, row, 0.0, '.', flatColorMode ? palette.flatColor : palette.atmoRim);
-              }
+    // 3. Inside disc: surface normal in world space & body-fixed lat/lon
+    const nWorld: Vec3 = {
+      x: px * R.x + pyUp * U.x + nz * C.x,
+      y: px * R.y + pyUp * U.y + nz * C.y,
+      z: px * R.z + pyUp * U.z + nz * C.z,
+    };
+    const bx = dot3(nWorld, Bx);
+    const by = dot3(nWorld, By);
+    const bz = dot3(nWorld, Bz);
+    const latDeg = (Math.asin(clamp(bz, -1, 1)) * 180) / Math.PI;
+    const lonDeg = (Math.atan2(by, bx) * 180) / Math.PI;
+
+    const sample = cachedMap
+      ? sampleEquirect(cachedMap, latDeg, lonDeg)
+      : evaluateSurfacePoint(desc, bx, by, bz, latDeg, lonDeg, octaves, daysSinceJ2000);
+
+    let isCloud = false;
+    let cloudGlyph = '.';
+    if ((isEarth || isOceanWorld) && radCols >= 4.0) {
+      const cloudDriftRad = (daysSinceJ2000 * 16 * Math.PI) / 180;
+      const cdCos = Math.cos(cloudDriftRad);
+      const cdSin = Math.sin(cloudDriftRad);
+      const cx3 = bx * cdCos - by * cdSin;
+      const cy3 = bx * cdSin + by * cdCos;
+      const cNoise = fbm3(cx3 * 3.4, cy3 * 3.4, bz * 4.2, bodySeed + 909, deepZoom ? 4 : 2);
+      const thresh = isOceanWorld ? 0.56 : 0.61;
+      if (cNoise > thresh) {
+        isCloud = true;
+        cloudGlyph = cNoise > thresh + 0.14 ? 'o' : cNoise > thresh + 0.06 ? ':' : '.';
+      }
+    }
+
+    // 4. Soft Terminator + Ambient Floor + Planetshine + Continuous Soft Eclipse Shadows
+    const rawLambert = isStar ? 1.0 : dot3(nWorld, L);
+    const limbDark = 0.54 + 0.46 * Math.pow(Math.max(0, nz), 0.42);
+    const isSelfLum = (sample.flags & SURFACE_FLAG_SELF_LUMINOUS) !== 0;
+
+    let eclipseVis = 1.0;
+    if (!isStar && rawLambert > -termParams.halfWidthW) {
+      // Ring shadow band cast onto planet (softened)
+      if (drawRings && Math.abs(lDotBz) > 1e-4) {
+        const sRing = -bz / lDotBz;
+        if (sRing > 0) {
+          const hx = nWorld.x + sRing * L.x;
+          const hy = nWorld.y + sRing * L.y;
+          const hz = nWorld.z + sRing * L.z;
+          const rHit = Math.hypot(hx, hy, hz);
+          const zHit = ringZoneAtRadius(desc, rHit);
+          if (zHit && zHit.opacity > 0.08) {
+            const bandSoft = terminatorMode === 'SHARP' ? 1.0 : 0.85;
+            eclipseVis *= 1 - bandSoft * 0.72 * zHit.opacity;
+          }
+        }
+      }
+      // Moon shadows on planet with >= 1.6 cell smooth penumbra
+      if (cappedShadows && cappedShadows.length > 0) {
+        for (let m = 0; m < cappedShadows.length; m++) {
+          const ms = cappedShadows[m]!;
+          const umbraR = Math.max(ms.radiusNorm * 0.75, 0.5 / Math.max(1.5, radCols));
+          const penumbraR =
+            terminatorMode === 'SHARP'
+              ? umbraR + 0.02
+              : umbraR + Math.max(ms.radiusNorm * 0.65, penumbraMinWorld);
+          const sh = evalSoftSphereShadow(nWorld, L, ms, umbraR, penumbraR);
+          if (sh < eclipseVis) eclipseVis = sh;
+        }
+      }
+      // Parent planet eclipse shadow on moon with >= 1.6 cell smooth penumbra
+      if (parentShadow) {
+        const pUmbra = parentShadow.radiusNorm * 0.96;
+        const pPen =
+          terminatorMode === 'SHARP'
+            ? pUmbra + 0.02
+            : Math.max(parentShadow.radiusNorm * 1.18, pUmbra + penumbraMinWorld);
+        const sh = evalSoftSphereShadow(nWorld, L, parentShadow, pUmbra, pPen);
+        if (sh < eclipseVis) eclipseVis = sh;
+      }
+    }
+
+    // Smooth terminator curve smoothstep(-w, +w, dot(N, L))
+    const termW = termParams.halfWidthW;
+    const smoothTerm = isStar ? 1.0 : smoothstep(-termW, +termW, rawLambert);
+
+    // Night ambient floor + optional planetshine on parent-facing moon face
+    let ambient = termParams.ambientBase;
+    if (isFocusedMoon && normParent) {
+      const pDot = dot3(nWorld, normParent);
+      if (pDot > 0) {
+        ambient += TERMINATOR_CONFIG.planetshineBonus * pDot;
+      }
+    }
+
+    // Night City Lights (Earth) when dark side
+    if (
+      !isStar &&
+      !isSelfLum &&
+      isEarth &&
+      showCityLights &&
+      radCols >= 6.0 &&
+      rawLambert <= 0.02 &&
+      (sample.flags & SURFACE_FLAG_CITY) !== 0 &&
+      !isCloud
+    ) {
+      const cityHash = Math.abs(Math.sin(bx * 127.1 + by * 311.7 + bz * 74.7) * 43758.5453) % 1;
+      if (cityHash > 0.74) {
+        return {
+          hit: true,
+          isNightSpaceRim: false,
+          isNightInterior: false,
+          isCityLight: true,
+          isSelfLum: false,
+          isCloud: false,
+          isRing: false,
+          cloudGlyph: '.',
+          glyphHint: 0,
+          rawLambert,
+          nz,
+          zDepth: nz,
+          luma: 0.75,
+          fg: flatColorMode ? palette.flatColor : VGA.YELLOW,
+          rampKeyColor: palette.flatColor,
+        };
+      }
+    }
+
+    const effIllum = isStar
+      ? limbDark
+      : isSelfLum && smoothTerm < 0.25
+        ? 0.85 * limbDark
+        : (ambient + (1 - ambient) * smoothTerm * eclipseVis) * limbDark;
+
+    const baseShade = isCloud ? 0.92 : sample.shade;
+    const totalLum = clamp(baseShade * effIllum, 0.02, 1.0);
+
+    // Deep night side handling (holds crisp disc silhouette while showing faint ambient texture)
+    const inNightZone = !isStar && !isSelfLum && (smoothTerm * eclipseVis) <= 0.03;
+    const isOuterDarkRim = inNightZone && nz < 0.18;
+    const nightNoise = Math.sin(bx * 17.3 + by * 23.1 + bz * 19.7) * 0.5 + 0.5;
+    const isNightInterior = inNightZone && !isOuterDarkRim && nightNoise > 0.42;
+
+    // Color selection strictly monotonic within body's palette (no foreign twilight colors!)
+    let fg: VgaColor;
+    if (flatColorMode) {
+      fg = palette.flatColor;
+    } else if (isSelfLum) {
+      fg = sample.color;
+    } else if (inNightZone || eclipseVis <= 0.12) {
+      fg = palette.night;
+    } else if (smoothTerm < 0.28 || eclipseVis < 0.42) {
+      // Lower half of twilight / penumbra steps down to dimmest body color / limb
+      fg =
+        termParams.atmoClass !== 'airless' && smoothTerm > 0.12 && palette.atmoRim !== VGA.DARK_GRAY
+          ? palette.limb
+          : palette.night;
+    } else if (smoothTerm < 0.62 || eclipseVis < 0.75 || (radCols >= 3.5 && nz < 0.25)) {
+      // Mid-twilight or limb stays strictly inside body's own atmoRim/limb ramp
+      fg =
+        termParams.atmoClass !== 'airless' && isCloud
+          ? VGA.LIGHT_GRAY
+          : termParams.atmoClass !== 'airless' && smoothTerm < 0.45
+            ? palette.atmoRim
+            : palette.limb;
+    } else if (isCloud) {
+      fg = VGA.WHITE;
+    } else {
+      fg = sample.color;
+    }
+
+    return {
+      hit: true,
+      isNightSpaceRim: isOuterDarkRim,
+      isNightInterior,
+      isCityLight: false,
+      isSelfLum,
+      isCloud,
+      isRing: false,
+      cloudGlyph,
+      glyphHint: sample.glyphHint,
+      rawLambert,
+      nz,
+      zDepth: nz,
+      luma: isOuterDarkRim ? 0 : totalLum,
+      fg,
+      rampKeyColor: sample.color,
+    };
+  };
+
+  // Pre-allocated scratch arrays for 3x2 sub-sampling (zero per-cell allocations)
+  const subLumas = new Float32Array(6);
+  const subColors: VgaColor[] = [0, 0, 0, 0, 0, 0];
+  const rowStep = opts.halfRes ? 2 : 1;
+  const colStep = opts.halfRes ? 2 : 1;
+
+  for (let row = minR; row <= maxR; row += rowStep) {
+    for (let col = minC; col <= maxC; col += colStep) {
+      if (detailMode === 'STANDARD' || opts.halfRes) {
+        const res = evalPoint(col, row);
+        if (!res.hit) continue;
+
+        let glyph: string;
+        if (res.isNightSpaceRim) {
+          glyph = ' ';
+        } else if (res.isRing) {
+          glyph = res.cloudGlyph;
+        } else if (res.isCityLight) {
+          glyph = '.';
+        } else if (res.isNightInterior) {
+          glyph = '.';
+        } else if (res.isCloud && res.rawLambert > 0.08) {
+          glyph = res.cloudGlyph;
+        } else if (radCols >= 7.0 && res.glyphHint === 2 && res.luma > 0.35) {
+          glyph = 'O';
+        } else if (radCols >= 7.0 && res.glyphHint === 1 && res.luma > 0.30) {
+          glyph = 'o';
+        } else if (res.glyphHint === 3 && res.luma <= 0.2) {
+          glyph = '.';
+        } else {
+          const bias = fixedCellSpatialBias(col, row) * TERMINATOR_CONFIG.spatialBiasSteps;
+          const gIdx = clamp(Math.round(res.luma * rampMaxIdx + bias), 1, rampMaxIdx);
+          glyph = shadeRamp[gIdx]!;
+        }
+
+        if (opts.halfRes) {
+          for (let dr = 0; dr < 2 && row + dr <= maxR; dr++) {
+            for (let dc = 0; dc < 2 && col + dc <= maxC; dc++) {
+              writeCell(col + dc, row + dr, res.zDepth, glyph, res.fg, VGA.BLACK);
             }
           }
+        } else {
+          writeCell(col, row, res.zDepth, glyph, res.fg, VGA.BLACK);
         }
         continue;
       }
 
-      // 3. Surface normal in world space & body-fixed lat/lon
-      const nWorld: Vec3 = {
-        x: px * R.x + pyUp * U.x + nz * C.x,
-        y: px * R.y + pyUp * U.y + nz * C.y,
-        z: px * R.z + pyUp * U.z + nz * C.z,
-      };
-      const bx = dot3(nWorld, Bx);
-      const by = dot3(nWorld, By);
-      const bz = dot3(nWorld, Bz);
-      const latDeg = (Math.asin(clamp(bz, -1, 1)) * 180) / Math.PI;
-      const lonDeg = (Math.atan2(by, bx) * 180) / Math.PI;
+      // HIGH or BLOCK mode: 3 columns x 2 rows sub-sampling per cell
+      let hitCount = 0;
+      let maxDepth = -1e9;
+      let sumR = 0;
+      let sumG = 0;
+      let sumB = 0;
+      let colorW = 0;
+      let cityHit = false;
+      let allNightRim = true;
+      let nightInteriorHits = 0;
+      let maxLuma = 0;
 
-      // Sample cached 128x64 map or deep-zoom live 3D surface
-      let sample: SurfaceSample;
-      if (cachedMap) {
-        sample = sampleEquirect(cachedMap, latDeg, lonDeg);
-      } else {
-        sample = evaluateSurfacePoint(desc, bx, by, bz, latDeg, lonDeg, octaves, daysSinceJ2000);
-      }
-
-      // Live drifting cloud overlay for Earth & Ocean worlds
-      let isCloud = false;
-      let cloudGlyph = '.';
-      if ((isEarth || isOceanWorld) && radCols >= 4.0) {
-        const cloudDriftRad = (daysSinceJ2000 * 16 * Math.PI) / 180;
-        const cdCos = Math.cos(cloudDriftRad);
-        const cdSin = Math.sin(cloudDriftRad);
-        const cx3 = bx * cdCos - by * cdSin;
-        const cy3 = bx * cdSin + by * cdCos;
-        const cNoise = fbm3(cx3 * 3.4, cy3 * 3.4, bz * 4.2, bodySeed + 909, deepZoom ? 4 : 2);
-        const thresh = isOceanWorld ? 0.56 : 0.61;
-        if (cNoise > thresh) {
-          isCloud = true;
-          cloudGlyph = cNoise > thresh + 0.14 ? 'o' : cNoise > thresh + 0.06 ? ':' : '.';
-        }
-      }
-
-      // 4. Lighting: Lambert + Limb Darkening + Ring Shadow + Eclipses (Umbra & Penumbra)
-      const rawLambert = isStar ? 1.0 : dot3(nWorld, L);
-      const limbDark = 0.52 + 0.48 * Math.pow(Math.max(0, nz), 0.42);
-      const isLimbBand = radCols >= 3.5 && nz < 0.25;
-      const isSelfLum = (sample.flags & SURFACE_FLAG_SELF_LUMINOUS) !== 0;
-
-      let shadowFactor = 1.0;
-      let isPenumbraRing = false;
-      if (!isStar && rawLambert > 0.01) {
-        // Ring shadow band cast onto planet
-        if (drawRings && Math.abs(lDotBz) > 1e-4) {
-          const sRing = -bz / lDotBz;
-          if (sRing > 0) {
-            const hx = nWorld.x + sRing * L.x;
-            const hy = nWorld.y + sRing * L.y;
-            const hz = nWorld.z + sRing * L.z;
-            const rHit = Math.hypot(hx, hy, hz);
-            const zHit = ringZoneAtRadius(desc, rHit);
-            if (zHit && zHit.opacity > 0.1) {
-              shadowFactor *= 1 - 0.72 * zHit.opacity;
-            }
-          }
-        }
-        // Moon / system occluder umbra + penumbra ring on planet (e.g. Io on Jupiter)
-        if (cappedShadows && cappedShadows.length > 0) {
-          for (let m = 0; m < cappedShadows.length; m++) {
-            const ms = cappedShadows[m]!;
-            const umbraR = Math.max(ms.radiusNorm, 0.7 / Math.max(1, radCols));
-            const penumbraR = umbraR + Math.max(ms.radiusNorm * 0.45, 0.9 / Math.max(1, radCols));
-            const sh = evalShadowUmbraPenumbra(nWorld, L, ms, umbraR, penumbraR);
-            if (sh === 0) {
-              shadowFactor = 0.05;
-              break;
-            } else if (sh === 1) {
-              shadowFactor = Math.min(shadowFactor, 0.42);
-              isPenumbraRing = true;
-            }
-          }
-        }
-        // Parent planet eclipse shadow on moon (lunar eclipse!)
-        if (parentShadow) {
-          const pUmbra = parentShadow.radiusNorm;
-          const pPen = parentShadow.radiusNorm * 1.12;
-          const sh = evalShadowUmbraPenumbra(nWorld, L, parentShadow, pUmbra, pPen);
-          if (sh === 0) {
-            shadowFactor = 0.06;
-          } else if (sh === 1) {
-            shadowFactor = Math.min(shadowFactor, 0.38);
-            isPenumbraRing = true;
-          }
-        }
-      }
-
-      // Eclipse umbra renders as crisp dark umbra spot in body's darkest ramp color
-      if (shadowFactor < 0.1 && !isSelfLum) {
-        writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : palette.night);
-        continue;
-      }
-      // Penumbra ring renders as '.' in dim ramp color
-      if (isPenumbraRing && !isSelfLum) {
-        writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : palette.limb);
-        continue;
-      }
-
-      // Night side (for non-self-luminous surfaces)
-      if (!isStar && rawLambert <= 0.02 && !isSelfLum) {
-        if (
-          isEarth &&
-          showCityLights &&
-          radCols >= 6.0 &&
-          (sample.flags & SURFACE_FLAG_CITY) !== 0 &&
-          !isCloud
-        ) {
-          const cityHash = Math.abs(Math.sin(bx * 127.1 + by * 311.7 + bz * 74.7) * 43758.5453) % 1;
-          if (cityHash > 0.74) {
-            writeCell(col, row, nz, '.', flatColorMode ? palette.flatColor : VGA.YELLOW);
+      for (let sr = 0; sr < 2; sr++) {
+        const subRow = row + (sr + 0.5) / 2 - 0.5;
+        for (let sc = 0; sc < 3; sc++) {
+          const sIdx = sr * 3 + sc;
+          const subCol = col + (sc + 0.5) / 3 - 0.5;
+          const res = evalPoint(subCol, subRow);
+          if (!res.hit) {
+            subLumas[sIdx] = 0;
+            subColors[sIdx] = VGA.BLACK;
             continue;
           }
-        }
+          hitCount++;
+          if (res.zDepth > maxDepth) maxDepth = res.zDepth;
+          if (!res.isNightSpaceRim) allNightRim = false;
+          if (res.isNightInterior) nightInteriorHits++;
+          if (res.isCityLight) cityHit = true;
 
-        const nightPattern = Math.sin(bx * 17.3 + by * 23.1 + bz * 19.7) * 0.5 + 0.5;
-        const showDot = rawLambert > -0.14 || nightPattern > 0.42;
-        writeCell(
-          col,
-          row,
-          nz,
-          showDot ? '.' : ' ',
-          flatColorMode ? palette.flatColor : palette.night
-        );
+          const lum = res.isNightSpaceRim ? 0 : res.luma;
+          subLumas[sIdx] = lum;
+          subColors[sIdx] = res.fg;
+          if (lum > maxLuma) maxLuma = lum;
+
+          if (!res.isNightSpaceRim) {
+            const rgb = VGA16_RGB[res.fg & 15]!;
+            const w = Math.max(0.08, lum);
+            sumR += rgb[0] * w;
+            sumG += rgb[1] * w;
+            sumB += rgb[2] * w;
+            colorW += w;
+          }
+        }
+      }
+
+      if (hitCount === 0) continue;
+
+      if (cityHit && !flatColorMode) {
+        writeCell(col, row, maxDepth, '.', VGA.YELLOW, VGA.BLACK);
         continue;
       }
 
-      // Day / sunlit / self-luminous surface cell
-      const lit = isStar
-        ? limbDark
-        : isSelfLum && rawLambert <= 0.02
-          ? 0.85 * limbDark
-          : clamp(rawLambert, 0.06, 1.0) * limbDark * shadowFactor;
+      if (allNightRim) {
+        writeCell(col, row, maxDepth, ' ', flatColorMode ? palette.flatColor : palette.night, VGA.BLACK);
+        continue;
+      }
 
-      const baseShade = isCloud ? 0.92 : sample.shade;
-      const totalLum = clamp(baseShade * (0.28 + 0.72 * lit), 0.08, 1.0);
+      if (detailMode === 'BLOCK') {
+        // Build cell-local valid ramp (body ramp + sample ramp hue if distinct & within body palette)
+        const cellRamp: VgaColor[] = flatColorMode ? [palette.flatColor] : [...bodyRamp];
+        if (!flatColorMode) {
+          for (let i = 0; i < 6; i++) {
+            const c = subColors[i]!;
+            if (c !== VGA.BLACK && !cellRamp.includes(c)) cellRamp.push(c);
+          }
+        }
+        // Keep dark-side interior faint instead of big black/solid slab
+        if (nightInteriorHits >= 4 && maxLuma <= termParams.ambientBase + 0.05) {
+          writeCell(col, row, maxDepth, '.', flatColorMode ? palette.flatColor : palette.night, VGA.BLACK);
+          continue;
+        }
+        const blk = solveBlockCell3x2(subColors, subLumas, cellRamp, true);
+        if (blk.ch === ' ' && blk.fg === VGA.BLACK && blk.bg === VGA.BLACK) continue;
+        const outFg = flatColorMode && blk.fg !== VGA.BLACK ? palette.flatColor : blk.fg;
+        const outBg = flatColorMode && blk.bg !== VGA.BLACK ? palette.flatColor : blk.bg;
+        writeCell(col, row, maxDepth, blk.ch, outFg, outBg);
+        continue;
+      }
 
-      let glyph: string;
-      if (isCloud && rawLambert > 0.08) {
-        glyph = cloudGlyph;
-      } else if (
-        radCols >= 7.0 &&
-        sample.glyphHint === 2 &&
-        totalLum > 0.35
-      ) {
-        glyph = 'O';
-      } else if (
-        radCols >= 7.0 &&
-        sample.glyphHint === 1 &&
-        totalLum > 0.3
-      ) {
-        glyph = 'o';
-      } else {
-        const gIdx = clamp(Math.round(totalLum * (SHADE_RAMP.length - 1)), 1, SHADE_RAMP.length - 1);
-        glyph = SHADE_RAMP[gIdx]!;
+      // HIGH detail mode: 3x2 LUT glyph + body-ramp nearest color
+      if (nightInteriorHits >= 4 && maxLuma <= termParams.ambientBase + 0.05) {
+        writeCell(col, row, maxDepth, '.', flatColorMode ? palette.flatColor : palette.night, VGA.BLACK);
+        continue;
+      }
+
+      const glyph = lookupSubSample3x2Glyph(
+        subLumas[0]!,
+        subLumas[1]!,
+        subLumas[2]!,
+        subLumas[3]!,
+        subLumas[4]!,
+        subLumas[5]!
+      );
+      if (glyph === ' ') {
+        if (hitCount >= 3 && nightInteriorHits > 0) {
+          writeCell(col, row, maxDepth, '.', flatColorMode ? palette.flatColor : palette.night, VGA.BLACK);
+        }
+        continue;
       }
 
       let fg: VgaColor;
       if (flatColorMode) {
         fg = palette.flatColor;
-      } else if (isLimbBand && !isSelfLum) {
-        fg = palette.limb;
-      } else if (isCloud && rawLambert > 0.08) {
-        fg = rawLambert < 0.22 ? VGA.LIGHT_GRAY : VGA.WHITE;
-      } else if ((sample.flags & SURFACE_FLAG_CRATER_RIM) !== 0 && radCols >= 7.0 && lit > 0.35) {
-        fg = sample.color;
-      } else if (shadowFactor < 0.5) {
-        fg = palette.limb;
+      } else if (colorW > 0) {
+        const cellRamp: VgaColor[] = [...bodyRamp];
+        for (let i = 0; i < 6; i++) {
+          const c = subColors[i]!;
+          if (c !== VGA.BLACK && !cellRamp.includes(c)) cellRamp.push(c);
+        }
+        fg = getVgaRampNearest(sumR / colorW, sumG / colorW, sumB / colorW, cellRamp);
       } else {
-        fg = sample.color;
+        fg = palette.night;
       }
 
-      writeCell(col, row, nz, glyph, fg);
+      writeCell(col, row, maxDepth, glyph, fg, VGA.BLACK);
     }
   }
 
-  // 5. [F8] Named Real Surface Feature Labels (de-cluttered, visible hemisphere only)
+  // 5. [F8] Named Real Surface Feature Labels (always whole-cell CP437 AFTER map pass with 1-cell margin)
   if (showFeatures && radCols >= 8.0) {
     const feats = NAMED_SURFACE_FEATURES.filter((f) => f.bodyId === desc.id);
     for (let i = 0; i < feats.length; i++) {
@@ -906,24 +1284,20 @@ export function renderBodyDiscAndRings(
         y: bpx * Bx.y + bpy * By.y + bpz * Bz.y,
         z: bpx * Bx.z + bpy * By.z + bpz * Bz.z,
       };
-      // Only label features on visible hemisphere away from extreme limb
       if (dot3(wPos, C) < 0.25) continue;
 
       const fCol = Math.round(cx + dot3(wPos, R) * radCols);
       const fRow = Math.round(cy - (dot3(wPos, U) * radCols) / cellAspect);
       if (fCol < clipX0 || fCol >= clipX1 || fRow < clipY0 || fRow >= clipY1) continue;
 
-      const lblColor = flatColorMode ? VGA.WHITE : (feat.fg ?? VGA.BRIGHT_CYAN);
-      if (buf.tryPlaceLabel(fCol + 1, fRow, feat.name, lblColor, clipX0, clipY0, clipX1, clipY1)) {
+      const lblColor = flatColorMode ? VGA.WHITE : feat.fg ?? VGA.BRIGHT_CYAN;
+      if (placeMapLabelWithMargin(buf, fCol + 1, fRow, feat.name, lblColor, clipX0, clipY0, clipX1, clipY1)) {
         buf.putClipped(fCol, fRow, '+', lblColor, VGA.BLACK, clipX0, clipY0, clipX1, clipY1);
       }
     }
   }
 }
 
-/**
- * Computes relative moon eclipse shadow spheres (for a planet) sorted nearest-first up to 12.
- */
 export function buildPlanetMoonShadowSpheres(
   planet: PlanetRecord,
   planetPosM: { x: number; y: number; z: number },
@@ -950,10 +1324,6 @@ export function buildPlanetMoonShadowSpheres(
   return out.slice(0, 12);
 }
 
-/**
- * Checks whether the selected body is currently inside another body's umbra/penumbra
- * OR casting a shadow onto another body (for Data Panel "ECLIPSE" alert).
- */
 export function computeBodyEclipseStatus(
   target: SelectionTarget | null,
   daysSinceJ2000: number
@@ -975,12 +1345,10 @@ export function computeBodyEclipseStatus(
     if (pDist < 1) return null;
     const sunDir = { x: -pSv.x / pDist, y: -pSv.y / pDist, z: -pSv.z / pDist };
 
-    // Test planet's moons casting shadow onto planet, AND planet casting shadow onto moons
     for (const m of p.moons) {
       const mSv = computeOrbitalState(m.orbit, pMass, daysSinceJ2000);
       const mRad = m.radiusM ?? 1e6;
 
-      // Moon -> Planet shadow: moon between Sun and Planet
       const projOnSun = mSv.x * sunDir.x + mSv.y * sunDir.y + mSv.z * sunDir.z;
       if (projOnSun > 0) {
         const perp = Math.hypot(
@@ -994,7 +1362,6 @@ export function computeBodyEclipseStatus(
         }
       }
 
-      // Planet -> Moon eclipse: moon behind planet away from Sun
       const projAway = -projOnSun;
       if (projAway > 0) {
         const perp = Math.hypot(
@@ -1009,7 +1376,6 @@ export function computeBodyEclipseStatus(
       }
     }
   } else {
-    // Moon
     const p = target.planet;
     const m = target.moon;
     const pSv = computeOrbitalState(p.orbit, starMass, daysSinceJ2000);
@@ -1024,7 +1390,6 @@ export function computeBodyEclipseStatus(
     if (dist < 1) return null;
     const sunDir = { x: -totalX / dist, y: -totalY / dist, z: -totalZ / dist };
 
-    // Parent planet relative to moon is `-mSv`
     const relPx = -mSv.x;
     const relPy = -mSv.y;
     const relPz = -mSv.z;

@@ -129,11 +129,47 @@ export const VGA_MONO_MAP: readonly number[] = [
 
 export const DENSITY_RAMP = ' .:-=+*#%@';
 
+export const FICTION_ENABLED = false;
+
+export type MapDetailMode = 'STANDARD' | 'HIGH' | 'BLOCK';
+export type TerminatorMode = 'SOFT' | 'SHARP';
+export type GalaxyDisplayMode = '132x50' | '132x60';
+
+export const DETAIL_CONFIG = {
+  defaultDetailMode: 'HIGH' as MapDetailMode,
+  defaultTerminatorMode: 'SOFT' as TerminatorMode,
+  defaultDisplayMode: '132x50' as GalaxyDisplayMode,
+  displayStorageKey: 'ascii_galaxy_display_mode_v1',
+  // Candidate CP437 glyphs for 3x2 sub-cell LUT matching against vga8x8 bitmaps
+  subSampleCandidates: " .,'`:;-_=+*#%@|/\\()[]<>^oO0",
+  aspect132x50: 2.0,
+  aspect132x60: 1.65,
+} as const;
+
+export const TERMINATOR_CONFIG = {
+  // Transition half-width w in smoothstep(-w, +w, dot(N, L))
+  airlessHalfWidth: 0.10,
+  thinAtmoHalfWidth: 0.25,
+  thickAtmoHalfWidth: 0.45,
+  // Ambient night-side floor
+  ambientDefault: 0.04,
+  ambientThickAtmo: 0.07,
+  planetshineBonus: 0.02,
+  // >= 10 monotonic luminance density steps paired cleanly with color steps
+  shadeRamp: " .'`,-:=+*oO#%@",
+  // Subtle spatial fixed sub-step anti-banding bias (<= 0.5 step, no temporal noise)
+  spatialBiasSteps: 0.35,
+  // Soft eclipse penumbra screen width (minimum cells)
+  minPenumbraCells: 1.6,
+} as const;
+
 export const BLACK_HOLE_CONFIG = {
   // Accretion disc geometry in units of Schwarzschild radius Rs = 2GM/c^2
   discInnerRs: 3.0, // ISCO for non-rotating Schwarzschild black hole
   discOuterRs: 16.0, // Within 12..20 Rs range
   defaultInclinationDeg: 75.0, // Default tilt angle from BH spin pole (deg)
+  // Display-only apparent disc/shadow boost multiplier (1.0 = physically true scale)
+  visibilityBoost: 1.0,
 
   // Geodesic RK4 null-orbit integrator (u'' + u = 1.5*u^2, u = Rs/r)
   rk4StepRad: 0.01, // Fixed integration step (~0.01 rad)
@@ -158,9 +194,13 @@ export const BLACK_HOLE_CONFIG = {
   maxAnimOmegaRadPerSec: 1.2,
   halfResHoldSec: 0.15,
 
-  // Scale & marker thresholds
+  // Scale, marker & cached orientation-template thresholds
   subCellDiameterThresholdCells: 3.0, // Below ~3 cells diameter draw '@' + dim 'o'
+  fullResThresholdCells: 8.0, // 3..8 cells -> 64x64 orientation template; >= 8 -> full geodesic trace
+  templateSize: 64,
+  templateOrientDeg: 3.0,
   minZoomViewportRs: 3.0,
   maxRenderViewportRs: 1000.0,
 } as const;
+
 

@@ -31,8 +31,11 @@ export interface Camera3DState {
   centerCol: number;
   centerRow: number;
   focalCells: number;
+  nearCells: number;
+  farCells: number;
   cellAspect: number;
   basis: CameraBasis3D;
+  nanInfCount: number;
 }
 
 export interface ProjectedPoint3D {
@@ -83,18 +86,34 @@ export function createCamera3D(
   unitsPerCell: number,
   centerCol: number,
   centerRow: number,
-  innerW: number
+  innerW: number,
+  cellAspect: number = GALAXY_CONFIG.cellAspectRatio,
+  focusSpanCells = 0
 ): Camera3DState {
+  const safeUnits = Number.isFinite(unitsPerCell) && unitsPerCell > 0 ? unitsPerCell : 1;
+  const safeW = Number.isFinite(innerW) && innerW > 0 ? innerW : 80;
+  const safeSpan = Number.isFinite(focusSpanCells) && focusSpanCells > 0 ? focusSpanCells : 0;
+  // Adaptive virtual camera distance: stays clear of large zoomed-in discs/orbits
+  const focalCells = Math.max(80, safeW * 1.45, safeSpan * 2.2);
+  // Adaptive near plane: tiny fraction of focal distance, always strictly < focus distance
+  const nearCells = Math.max(0.05, Math.min(2.0, focalCells * 0.012));
+  const farCells = Math.max(1e6, focalCells * 250);
+  const safeYaw = Number.isFinite(yawDeg) ? wrapDeg360(yawDeg) : 0;
+  const safePitch = Number.isFinite(pitchDeg) ? clampPitchDeg(pitchDeg) : 90;
+
   return {
-    yawDeg: wrapDeg360(yawDeg),
-    pitchDeg: clampPitchDeg(pitchDeg),
+    yawDeg: safeYaw,
+    pitchDeg: safePitch,
     perspective,
-    unitsPerCell,
-    centerCol,
-    centerRow,
-    focalCells: Math.max(60, innerW * 1.45),
-    cellAspect: GALAXY_CONFIG.cellAspectRatio,
-    basis: buildOrbitCameraBasis(yawDeg, pitchDeg),
+    unitsPerCell: safeUnits,
+    centerCol: Number.isFinite(centerCol) ? centerCol : 40,
+    centerRow: Number.isFinite(centerRow) ? centerRow : 24,
+    focalCells,
+    nearCells,
+    farCells,
+    cellAspect: Number.isFinite(cellAspect) && cellAspect > 0.2 ? cellAspect : GALAXY_CONFIG.cellAspectRatio,
+    basis: buildOrbitCameraBasis(safeYaw, safePitch),
+    nanInfCount: 0,
   };
 }
 
@@ -107,6 +126,17 @@ export function projectRelative3D(
   dy: number,
   dz: number
 ): ProjectedPoint3D {
+  if (
+    !Number.isFinite(dx) ||
+    !Number.isFinite(dy) ||
+    !Number.isFinite(dz) ||
+    !Number.isFinite(cam.unitsPerCell) ||
+    cam.unitsPerCell <= 0
+  ) {
+    cam.nanInfCount++;
+    return { col: 0, row: 0, depth: 0, scale: 0, visible: false };
+  }
+
   const { R, U, E } = cam.basis;
   const xCam = dx * R.x + dy * R.y + dz * R.z;
   const yCam = dx * U.x + dy * U.y + dz * U.z;
@@ -116,10 +146,21 @@ export function projectRelative3D(
   const yCells = yCam / cam.unitsPerCell;
   const zCells = zCam / cam.unitsPerCell;
 
+  if (!Number.isFinite(xCells) || !Number.isFinite(yCells) || !Number.isFinite(zCells)) {
+    cam.nanInfCount++;
+    return { col: 0, row: 0, depth: 0, scale: 0, visible: false };
+  }
+
   if (!cam.perspective) {
+    const col = cam.centerCol + xCells;
+    const row = cam.centerRow - yCells / cam.cellAspect;
+    if (!Number.isFinite(col) || !Number.isFinite(row)) {
+      cam.nanInfCount++;
+      return { col: 0, row: 0, depth: zCells, scale: 0, visible: false };
+    }
     return {
-      col: cam.centerCol + xCells,
-      row: cam.centerRow - yCells / cam.cellAspect,
+      col,
+      row,
       depth: zCells,
       scale: 1 / cam.unitsPerCell,
       visible: true,
@@ -127,15 +168,27 @@ export function projectRelative3D(
   }
 
   const denom = cam.focalCells - zCells;
-  if (denom <= 2.0) {
+  if (denom <= cam.nearCells) {
     return { col: 0, row: 0, depth: zCells, scale: 0, visible: false };
   }
-  const perspFactor = cam.focalCells / denom;
+  if (denom > cam.farCells) {
+    return { col: 0, row: 0, depth: zCells, scale: 0, visible: false };
+  }
+
+  const perspFactor = Math.min(40, cam.focalCells / denom);
+  const col = cam.centerCol + xCells * perspFactor;
+  const row = cam.centerRow - (yCells * perspFactor) / cam.cellAspect;
+  const scale = perspFactor / cam.unitsPerCell;
+  if (!Number.isFinite(col) || !Number.isFinite(row) || !Number.isFinite(scale)) {
+    cam.nanInfCount++;
+    return { col: 0, row: 0, depth: zCells, scale: 0, visible: false };
+  }
+
   return {
-    col: cam.centerCol + xCells * perspFactor,
-    row: cam.centerRow - (yCells * perspFactor) / cam.cellAspect,
+    col,
+    row,
     depth: zCells,
-    scale: perspFactor / cam.unitsPerCell,
+    scale,
     visible: true,
   };
 }
@@ -264,17 +317,59 @@ export class AsciiDepthBuffer {
     dashStep = 1
   ): void {
     if (!p0.visible || !p1.visible) return;
-    const c0 = Math.round(p0.col);
-    const r0 = Math.round(p0.row);
-    const c1 = Math.round(p1.col);
-    const r1 = Math.round(p1.row);
-    const steps = Math.max(1, Math.min(300, Math.max(Math.abs(c1 - c0), Math.abs(r1 - r0))));
+    let c0 = p0.col;
+    let r0 = p0.row;
+    let c1 = p1.col;
+    let r1 = p1.row;
+    if (!Number.isFinite(c0) || !Number.isFinite(r0) || !Number.isFinite(c1) || !Number.isFinite(r1)) {
+      return;
+    }
+
+    // Liang-Barsky clip to viewport box with small margin so zoomed segments don't blow step budget
+    let t0 = 0;
+    let t1 = 1;
+    const dc = c1 - c0;
+    const dr = r1 - r0;
+    const minC = x0 - 1;
+    const maxC = x1 + 1;
+    const minR = y0 - 1;
+    const maxR = y1 + 1;
+    const edges: [number, number][] = [
+      [-dc, c0 - minC],
+      [dc, maxC - c0],
+      [-dr, r0 - minR],
+      [dr, maxR - r0],
+    ];
+    for (let e = 0; e < 4; e++) {
+      const [p, q] = edges[e]!;
+      if (Math.abs(p) < 1e-9) {
+        if (q < 0) return;
+      } else {
+        const u = q / p;
+        if (p < 0) {
+          if (u > t1) return;
+          if (u > t0) t0 = u;
+        } else {
+          if (u < t0) return;
+          if (u < t1) t1 = u;
+        }
+      }
+    }
+
+    const sc0 = Math.round(c0 + dc * t0);
+    const sr0 = Math.round(r0 + dr * t0);
+    const sc1 = Math.round(c0 + dc * t1);
+    const sr1 = Math.round(r0 + dr * t1);
+    const sd0 = p0.depth + (p1.depth - p0.depth) * t0;
+    const sd1 = p0.depth + (p1.depth - p0.depth) * t1;
+
+    const steps = Math.max(1, Math.min(300, Math.max(Math.abs(sc1 - sc0), Math.abs(sr1 - sr0))));
     for (let i = 0; i <= steps; i++) {
       if (dashStep > 1 && i % dashStep !== 0) continue;
       const t = i / steps;
-      const col = c0 + (c1 - c0) * t;
-      const row = r0 + (r1 - r0) * t;
-      const depth = p0.depth + (p1.depth - p0.depth) * t;
+      const col = sc0 + (sc1 - sc0) * t;
+      const row = sr0 + (sr1 - sr0) * t;
+      const depth = sd0 + (sd1 - sd0) * t;
       this.put3D(col, row, depth, ch, fg, VGA.BLACK, x0, y0, x1, y1);
     }
   }

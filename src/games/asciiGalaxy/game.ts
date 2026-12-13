@@ -25,7 +25,11 @@ import { AsciiCellBuffer, presentToTextCellBuffer } from './cellRenderer';
 import {
   BLACK_HOLE_CONFIG,
   DENSITY_RAMP,
+  DETAIL_CONFIG,
   GALAXY_CONFIG,
+  type GalaxyDisplayMode,
+  type MapDetailMode,
+  type TerminatorMode,
   TIME_SPEED_STEPS,
   VGA,
   type VgaColor,
@@ -52,6 +56,7 @@ import {
   toGalacticLB,
   utcStringToJ2000Days,
 } from './coordinates';
+import { lookupSubSample3x2Glyph, placeMapLabelWithMargin, solveBlockCell3x2 } from './detailRenderer';
 import {
   evaluateGalaxyVisualField,
   generateProceduralPlanets,
@@ -63,6 +68,7 @@ import {
   GRID_HALF_XY_LY,
   GRID_HALF_Z_LY,
   raymarchGalaxy3D,
+  type RaymarchStats,
 } from './galaxyDensityGrid';
 import { type LiveDataCtx, MoreInfoWindow } from './infoWindow';
 import {
@@ -75,6 +81,7 @@ import {
 } from './physics';
 import {
   buildPlanetMoonShadowSpheres,
+  classifyTerminatorParams,
   computeBodyEclipseStatus,
   descriptorFromMoon,
   descriptorFromPlanet,
@@ -88,6 +95,7 @@ import {
   type NearbyEntry,
   renderBottomStatusBar,
   renderDebugOverlay,
+  renderDisplayOptionsModal,
   renderEdgeOnGauge,
   renderLegendOverlay,
   renderMinimap,
@@ -132,7 +140,31 @@ interface SearchHit {
   target: SelectionTarget;
 }
 
-type ActiveModal = 'none' | 'legend' | 'search' | 'dateJump';
+interface CameraRecoverySnapshot {
+  camSector: GalacticSectorCoord;
+  systemStar: StarRecord | null;
+  systemLocalM: { x: number; y: number; z: number };
+  metersPerCell: number;
+  targetMetersPerCell: number;
+  slabCenterZLy: number;
+  slabHalfThickLy: number;
+  camYawDeg: number;
+  camPitchDeg: number;
+}
+
+interface MapInnerSnapshot {
+  cols: number;
+  rows: number;
+  innerX: number;
+  innerY: number;
+  innerW: number;
+  innerH: number;
+  chars: string[];
+  fgs: number[];
+  bgs: number[];
+}
+
+type ActiveModal = 'none' | 'legend' | 'search' | 'dateJump' | 'displayOptions';
 
 const KEY_CODE_CHAR_MAP: Record<string, [string, string]> = {
   KeyA: ['a', 'A'], KeyB: ['b', 'B'], KeyC: ['c', 'C'], KeyD: ['d', 'D'],
@@ -150,7 +182,47 @@ const KEY_CODE_CHAR_MAP: Record<string, [string, string]> = {
   Semicolon: [';', ':'],
 };
 
+const GALAXY_BLOCK_RAMP_2D: readonly VgaColor[] = [
+  VGA.WHITE,
+  VGA.YELLOW,
+  VGA.BROWN,
+  VGA.BRIGHT_CYAN,
+  VGA.CYAN,
+  VGA.BRIGHT_BLUE,
+  VGA.BLUE,
+  VGA.BRIGHT_MAGENTA,
+  VGA.MAGENTA,
+  VGA.DARK_GRAY,
+];
+
+let gal2dGridW = 0;
+let gal2dGridH = 0;
+let gal2dBrt = new Float32Array(0);
+let gal2dFg = new Uint8Array(0);
+const gal2dSubL = new Float32Array(6);
+const gal2dSubC: VgaColor[] = [0, 0, 0, 0, 0, 0];
+
 let memorySettingsFallback: SavedSettings | null = null;
+let memoryDisplayModeFallback: GalaxyDisplayMode = DETAIL_CONFIG.defaultDisplayMode;
+
+function loadDisplayModePref(): GalaxyDisplayMode {
+  try {
+    const raw = window.localStorage.getItem(DETAIL_CONFIG.displayStorageKey);
+    if (raw === '132x60' || raw === '132x50') return raw;
+  } catch {
+    // Ignore storage error
+  }
+  return memoryDisplayModeFallback;
+}
+
+function saveDisplayModePref(mode: GalaxyDisplayMode): void {
+  memoryDisplayModeFallback = mode;
+  try {
+    window.localStorage.setItem(DETAIL_CONFIG.displayStorageKey, mode);
+  } catch {
+    // Ignore storage error
+  }
+}
 
 function loadSettings(): SavedSettings | null {
   try {
@@ -203,6 +275,11 @@ export class AsciiGalaxyGame implements GameModule {
   public flatColorMode = false;
   public showSurfaceFeatures = true;
   public showCityLights = true;
+  public mapDetailMode: MapDetailMode = DETAIL_CONFIG.defaultDetailMode;
+  public terminatorMode: TerminatorMode = DETAIL_CONFIG.defaultTerminatorMode;
+  public displayMode: GalaxyDisplayMode = DETAIL_CONFIG.defaultDisplayMode;
+  public terminatorWidthOverride: number | null = null;
+  private displayModalCursor = 0;
 
   // 3D Orbit Camera state (default OFF -> exact 2D mode)
   public view3d = false;
@@ -222,6 +299,25 @@ export class AsciiGalaxyGame implements GameModule {
   private yawVelDeg = 0;
   private pitchVelDeg = 0;
   private raymarchHalfResTimer = 0;
+
+  // 3D telemetry & recovery snapshots
+  public frameNaNInfCount = 0;
+  private lastCamNearCells = 0.05;
+  private lastCamFarCells = 1e6;
+  private lastCamDistText = '-';
+  private lastVisibleMapCells = 0;
+  private lastRaymarchStats: RaymarchStats = {
+    rayEntryMin: null,
+    rayExitMax: null,
+    marchedRays: 0,
+    drawnCells: 0,
+    nanGuards: 0,
+  };
+  private activeRendererPath = '2D';
+  public recoveryBannerText: string | null = null;
+  private recoveryBannerTimer = 0;
+  private lastValidCamState: CameraRecoverySnapshot | null = null;
+  private prevMapSnapshot: MapInnerSnapshot | null = null;
 
   // Camera hierarchical state
   public camSector: GalacticSectorCoord = sectorFromLy(0, 0, 0);
@@ -322,10 +418,20 @@ export class AsciiGalaxyGame implements GameModule {
     this.surfaceCache.ensureWorker();
     this.galaxyGridCache.ensureWorker();
     this.blackHoleCache.ensureWorker();
-    const applied = ctx.requestTextMode?.(132, 50, 'vga8x8') ?? TEXT_MODES['132x50'];
+
+    // Restore saved settings & display mode
+    const saved = loadSettings();
+    const prefDisp = loadDisplayModePref();
+    this.displayMode =
+      saved?.displayMode === '132x60' || saved?.displayMode === '132x50'
+        ? saved.displayMode
+        : prefDisp;
+    const reqRows = this.displayMode === '132x60' ? 60 : 50;
+    const applied = ctx.requestTextMode?.(132, reqRows, 'vga8x8') ?? TEXT_MODES[this.displayMode];
     this.textBuffer.resize(applied);
     this.cellBuffer.resize(applied.cols, applied.rows);
     this.depthBuffer = null;
+    this.prevMapSnapshot = null;
 
     this.regions = getStaticRegionFeatures(this.seed);
     this.clusterImbhs = getGlobularClusterIMBHs(this.seed);
@@ -343,9 +449,10 @@ export class AsciiGalaxyGame implements GameModule {
     this.moreInfoHover = false;
     this.infoWindow.close();
     this.nbody = null;
+    this.recoveryBannerText = null;
+    this.recoveryBannerTimer = 0;
+    this.terminatorWidthOverride = null;
 
-    // Restore saved settings if present
-    const saved = loadSettings();
     if (saved) {
       this.totalStarsBillion = Math.max(
         GALAXY_CONFIG.minStarsBillion,
@@ -365,14 +472,25 @@ export class AsciiGalaxyGame implements GameModule {
       this.targetMetersPerCell = this.metersPerCell;
       this.speedIndex = Math.max(0, Math.min(TIME_SPEED_STEPS.length - 1, saved.speedIndex || 0));
       this.speedDir = saved.speedDir === -1 ? -1 : 1;
+      this.mapDetailMode =
+        saved.mapDetailMode === 'STANDARD' || saved.mapDetailMode === 'HIGH' || saved.mapDetailMode === 'BLOCK'
+          ? saved.mapDetailMode
+          : DETAIL_CONFIG.defaultDetailMode;
+      this.terminatorMode =
+        saved.terminatorMode === 'SOFT' || saved.terminatorMode === 'SHARP'
+          ? saved.terminatorMode
+          : DETAIL_CONFIG.defaultTerminatorMode;
     } else {
       this.camSector = sectorFromLy(0, 0, 0);
       this.metersPerCell = GALAXY_CONFIG.initialMetersPerCell;
       this.targetMetersPerCell = this.metersPerCell;
+      this.mapDetailMode = DETAIL_CONFIG.defaultDetailMode;
+      this.terminatorMode = DETAIL_CONFIG.defaultTerminatorMode;
     }
     this.cellBuffer.monochrome = this.monochrome;
+    this.lastValidCamState = this.captureCameraSnapshot();
 
-    // Select Sol initially only if not zoomed at galaxy overview? Keep clean galaxy overview with Sol easy to click or [HOME]
+    // Keep clean galaxy overview on launch
     this.selected = null;
     this.following = false;
     this.refreshNearbyCatalog();
@@ -427,8 +545,41 @@ export class AsciiGalaxyGame implements GameModule {
     return this.textBuffer.toFramebuffer(false, 0, 0.45);
   }
 
+  public getCellAspectRatio(): number {
+    return this.displayMode === '132x60' ? DETAIL_CONFIG.aspect132x60 : DETAIL_CONFIG.aspect132x50;
+  }
+
+  public applyDisplayMode(mode: GalaxyDisplayMode): void {
+    this.displayMode = mode;
+    saveDisplayModePref(mode);
+    const rows = mode === '132x60' ? 60 : 50;
+    const applied = this.ctx?.requestTextMode?.(132, rows, 'vga8x8') ?? TEXT_MODES[mode];
+    this.textBuffer.resize(applied);
+    this.cellBuffer.resize(applied.cols, applied.rows);
+    this.depthBuffer = null;
+    this.prevMapSnapshot = null;
+    this.frameDirty = true;
+    this.persistNow();
+    this.toast(`DISPLAY MODE: ${mode} (${applied.cols}x${applied.rows})`);
+  }
+
+  public setMapDetailMode(mode: MapDetailMode): void {
+    this.mapDetailMode = mode;
+    this.persistNow();
+    const desc = mode === 'BLOCK' ? 'BLOCK (CP437 2-color)' : mode === 'HIGH' ? 'HIGH (3x2 LUT)' : 'STANDARD (1x1)';
+    this.toast(`MAP DETAIL: ${desc}`);
+  }
+
+  public setTerminatorMode(mode: TerminatorMode): void {
+    this.terminatorMode = mode;
+    this.terminatorWidthOverride = null;
+    this.persistNow();
+    this.toast(`TERMINATOR: ${mode}`);
+  }
+
   private persistNow(): void {
     const camLy = this.getCameraGalacticLy();
+    saveDisplayModePref(this.displayMode);
     saveSettings({
       totalStarsBillion: this.totalStarsBillion,
       seed: this.seed,
@@ -442,6 +593,9 @@ export class AsciiGalaxyGame implements GameModule {
       metersPerCell: this.targetMetersPerCell,
       speedIndex: this.speedIndex,
       speedDir: this.speedDir,
+      mapDetailMode: this.mapDetailMode,
+      terminatorMode: this.terminatorMode,
+      displayMode: this.displayMode,
     });
   }
 
@@ -570,6 +724,7 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.isOsdBlocking()) return;
     if (
       e.code === 'F1' ||
+      e.code === 'F2' ||
       e.code === 'F3' ||
       e.code === 'F4' ||
       e.code === 'F5' ||
@@ -774,18 +929,140 @@ export class AsciiGalaxyGame implements GameModule {
     this.statusToastTimer = 4.0;
   }
 
+  private captureCameraSnapshot(): CameraRecoverySnapshot {
+    return {
+      camSector: { ...this.camSector },
+      systemStar: this.systemStar,
+      systemLocalM: { ...this.systemLocalM },
+      metersPerCell: this.metersPerCell,
+      targetMetersPerCell: this.targetMetersPerCell,
+      slabCenterZLy: this.slabCenterZLy,
+      slabHalfThickLy: this.slabHalfThickLy,
+      camYawDeg: this.camYawDeg,
+      camPitchDeg: this.camPitchDeg,
+    };
+  }
+
+  private restoreCameraSnapshot(snap: CameraRecoverySnapshot): void {
+    this.camSector = { ...snap.camSector };
+    this.systemStar = snap.systemStar;
+    this.systemLocalM = { ...snap.systemLocalM };
+    this.metersPerCell = snap.metersPerCell;
+    this.targetMetersPerCell = snap.targetMetersPerCell;
+    this.slabCenterZLy = snap.slabCenterZLy;
+    this.slabHalfThickLy = snap.slabHalfThickLy;
+    this.camYawDeg = snap.camYawDeg;
+    this.camPitchDeg = snap.camPitchDeg;
+    this.yawVelDeg = 0;
+    this.pitchVelDeg = 0;
+  }
+
+  private sanitizeCameraState(): boolean {
+    const camBad =
+      !Number.isFinite(this.metersPerCell) ||
+      this.metersPerCell <= 0 ||
+      !Number.isFinite(this.targetMetersPerCell) ||
+      this.targetMetersPerCell <= 0 ||
+      !Number.isFinite(this.camYawDeg) ||
+      !Number.isFinite(this.camPitchDeg) ||
+      !Number.isFinite(this.slabCenterZLy) ||
+      !Number.isFinite(this.slabHalfThickLy) ||
+      !Number.isFinite(this.systemLocalM.x) ||
+      !Number.isFinite(this.systemLocalM.y) ||
+      !Number.isFinite(this.systemLocalM.z) ||
+      !Number.isFinite(this.camSector.sx) ||
+      !Number.isFinite(this.camSector.sy) ||
+      !Number.isFinite(this.camSector.sz) ||
+      !Number.isFinite(this.camSector.lxM) ||
+      !Number.isFinite(this.camSector.lyM) ||
+      !Number.isFinite(this.camSector.lzM);
+
+    if (!camBad) return true;
+
+    this.frameNaNInfCount++;
+    console.warn('ASCII Galaxy: invalid camera state (NaN/Infinity) detected — recovering previous state');
+    if (this.lastValidCamState) {
+      this.restoreCameraSnapshot(this.lastValidCamState);
+    } else {
+      this.camSector = sectorFromLy(0, 0, 0);
+      this.systemStar = null;
+      this.systemLocalM = { x: 0, y: 0, z: 0 };
+      this.metersPerCell = GALAXY_CONFIG.initialMetersPerCell;
+      this.targetMetersPerCell = this.metersPerCell;
+      this.slabCenterZLy = 0;
+      this.slabHalfThickLy = 1200;
+      this.camYawDeg = 0;
+      this.camPitchDeg = 90;
+    }
+    this.recoveryBannerText = '3D view recovered';
+    this.recoveryBannerTimer = 5.0;
+    return false;
+  }
+
+  private getMinAllowedMetersPerCell(): number {
+    const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
+    let minAllowed: number = GALAXY_CONFIG.minMetersPerCell;
+
+    if (
+      this.systemStar &&
+      isBlackHoleRecord(this.systemStar) &&
+      (!this.selected || (this.selected.type === 'star' && this.selected.star.id === this.systemStar.id))
+    ) {
+      const rsM = this.getSchwarzschildRadiusM(this.systemStar);
+      minAllowed = Math.max(
+        minAllowed,
+        (BLACK_HOLE_CONFIG.minZoomViewportRs * rsM) / Math.max(1, rects.innerW)
+      );
+    } else if (this.selected?.type === 'star' && !isBlackHoleRecord(this.selected.star)) {
+      const sRad = this.selected.star.radiusM ?? 6.957e8;
+      minAllowed = Math.max(minAllowed, (sRad * 0.015) / Math.max(1, rects.innerW));
+    } else if (!this.systemStar) {
+      // Outside a resolved star system (empty galaxy space), prevent zooming sub-meter with zero objects
+      minAllowed = Math.max(minAllowed, 1e8);
+    }
+    return minAllowed;
+  }
+
+  private getFocusSpanCells(scale: ScaleLevel): number {
+    const aspect = this.getCellAspectRatio();
+    if (scale === 'PLANET' || scale === 'SYSTEM') {
+      if (this.selected?.type === 'planet') {
+        const r = this.selected.planet.radiusM ?? 6.371e6;
+        return Math.max(0, (r * 2) / Math.max(1, this.metersPerCell * Math.min(1, aspect)));
+      }
+      if (this.selected?.type === 'moon') {
+        const r = this.selected.moon.radiusM ?? 1e6;
+        return Math.max(0, (r * 2) / Math.max(1, this.metersPerCell * Math.min(1, aspect)));
+      }
+      if (this.selected?.type === 'star') {
+        const r = isBlackHoleRecord(this.selected.star)
+          ? this.getSchwarzschildRadiusM(this.selected.star) * 5
+          : (this.selected.star.radiusM ?? 6.957e8);
+        return Math.max(0, (r * 2) / Math.max(1, this.metersPerCell));
+      }
+      if (this.systemStar) {
+        const r = isBlackHoleRecord(this.systemStar)
+          ? this.getSchwarzschildRadiusM(this.systemStar) * 5
+          : (this.systemStar.radiusM ?? 6.957e8);
+        return Math.max(0, (r * 2) / Math.max(1, this.metersPerCell));
+      }
+    }
+    return 0;
+  }
+
   private panByCells(dxCols: number, dyRows: number): void {
     if (dxCols === 0 && dyRows === 0) return;
     // Manual pan releases follow mode
     this.following = false;
+    const aspect = this.getCellAspectRatio();
     const stepX = dxCols * this.metersPerCell;
-    const stepY = dyRows * this.metersPerCell * GALAXY_CONFIG.cellAspectRatio;
+    const stepY = dyRows * this.metersPerCell * aspect;
     let dxM = stepX;
     let dyM = stepY;
     let dzM = 0;
 
     if (this.view3d || this.view3dAnimating) {
-      const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80).basis;
+      const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80, aspect).basis;
       dxM = stepX * basis.R.x - stepY * basis.U.x;
       dyM = stepX * basis.R.y - stepY * basis.U.y;
       dzM = stepX * basis.R.z - stepY * basis.U.z;
@@ -811,19 +1088,7 @@ export class AsciiGalaxyGame implements GameModule {
   }
 
   private applyZoomStep(factor: number, anchorCol: number, anchorRow: number): void {
-    let minAllowed: number = GALAXY_CONFIG.minMetersPerCell;
-    if (
-      this.systemStar &&
-      isBlackHoleRecord(this.systemStar) &&
-      (!this.selected || (this.selected.type === 'star' && this.selected.star.id === this.systemStar.id))
-    ) {
-      const rects = computeLayout(this.cellBuffer.cols, this.cellBuffer.rows);
-      const rsM = this.getSchwarzschildRadiusM(this.systemStar);
-      minAllowed = Math.max(
-        GALAXY_CONFIG.minMetersPerCell,
-        (BLACK_HOLE_CONFIG.minZoomViewportRs * rsM) / Math.max(1, rects.innerW)
-      );
-    }
+    const minAllowed = this.getMinAllowedMetersPerCell();
     const next = Math.max(
       minAllowed,
       Math.min(GALAXY_CONFIG.maxMetersPerCell, this.targetMetersPerCell * factor)
@@ -849,7 +1114,8 @@ export class AsciiGalaxyGame implements GameModule {
 
     if (this.systemStar) return;
 
-    // Pick selected star if close, otherwise nearest star within 0.15 ly (or BH enter span)
+    // Pick selected star if close (using 3D distance so Z-offset in 3D view never breaks entry),
+    // otherwise nearest star within 0.2 ly (or BH enter span)
     const camLy = sectorToLy(this.camSector);
     let candidate: StarRecord | null = null;
     if (
@@ -861,17 +1127,18 @@ export class AsciiGalaxyGame implements GameModule {
     ) {
       const s = this.selected.star;
       const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
-      const maxCandLy = Math.max(0.2, this.getSystemEnterSpanLy(s));
-      if (Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy) < maxCandLy) {
+      const maxCandLy = Math.max(0.25, this.getSystemEnterSpanLy(s));
+      const d3d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy);
+      if (d3d < maxCandLy) {
         candidate = s;
       }
     }
 
     if (!candidate) {
-      let bestDist = 0.15;
+      let bestDist = 0.2;
       for (const s of this.catalog.stars) {
         const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
-        const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy);
+        const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy);
         const thresh = isBlackHoleRecord(s) ? Math.max(bestDist, this.getSystemEnterSpanLy(s)) : bestDist;
         if (d < thresh) {
           bestDist = d;
@@ -880,7 +1147,7 @@ export class AsciiGalaxyGame implements GameModule {
       }
       for (const s of this.clusterImbhs) {
         const ev = evolveGalacticStarPosition(s, this.daysSinceJ2000);
-        const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy);
+        const d = Math.hypot(ev.xLy - camLy.xLy, ev.yLy - camLy.yLy, ev.zLy - camLy.zLy);
         if (d < bestDist) {
           bestDist = d;
           candidate = s;
@@ -924,19 +1191,19 @@ export class AsciiGalaxyGame implements GameModule {
       if (this.nbody && this.nbody.starId !== target.star.id) {
         this.nbody = null;
       }
-      if (snapZ && this.autoSnapZ) {
+      if (snapZ && this.autoSnapZ && !target.star.isExtragalactic) {
         const ev = evolveGalacticStarPosition(target.star, this.daysSinceJ2000);
-        this.slabCenterZLy = ev.zLy;
+        this.slabCenterZLy = Math.max(-15_000, Math.min(15_000, ev.zLy));
       }
     } else if (target.type === 'planet' || target.type === 'moon' || target.type === 'companion') {
       this.ensureStarPlanets(target.star);
-      if (snapZ && this.autoSnapZ) {
+      if (snapZ && this.autoSnapZ && !target.star.isExtragalactic) {
         const ev = evolveGalacticStarPosition(target.star, this.daysSinceJ2000);
-        this.slabCenterZLy = ev.zLy;
+        this.slabCenterZLy = Math.max(-15_000, Math.min(15_000, ev.zLy));
       }
     } else if (target.type === 'region') {
       if (snapZ && this.autoSnapZ) {
-        this.slabCenterZLy = target.region.zLy;
+        this.slabCenterZLy = Math.max(-15_000, Math.min(15_000, target.region.zLy));
       }
     }
 
@@ -976,7 +1243,7 @@ export class AsciiGalaxyGame implements GameModule {
           const spanM = 38 * rsM;
           this.targetMetersPerCell = Math.max(
             GALAXY_CONFIG.minMetersPerCell,
-            spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+            spanM / Math.min(rects.innerW, rects.innerH * this.getCellAspectRatio())
           );
         } else {
           this.systemStar = null;
@@ -1002,7 +1269,7 @@ export class AsciiGalaxyGame implements GameModule {
         const spanM = Math.min(45 * AU_M, Math.max(1.2 * AU_M, maxOrbitM * 2.4));
         this.targetMetersPerCell = Math.max(
           GALAXY_CONFIG.minMetersPerCell,
-          spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+          spanM / Math.min(rects.innerW, rects.innerH * this.getCellAspectRatio())
         );
       } else {
         // Neighbourhood or keep closer zoom
@@ -1033,7 +1300,7 @@ export class AsciiGalaxyGame implements GameModule {
         : Math.max(radM * 18, companion.orbit.aM * 2.4);
       this.targetMetersPerCell = Math.max(
         GALAXY_CONFIG.minMetersPerCell,
-        spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+        spanM / Math.min(rects.innerW, rects.innerH * this.getCellAspectRatio())
       );
       return;
     }
@@ -1049,7 +1316,7 @@ export class AsciiGalaxyGame implements GameModule {
       const spanM = Math.max(radM * 18, maxMoonM * 2.6, 5e7);
       this.targetMetersPerCell = Math.max(
         GALAXY_CONFIG.minMetersPerCell,
-        spanM / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+        spanM / Math.min(rects.innerW, rects.innerH * this.getCellAspectRatio())
       );
       return;
     }
@@ -1064,7 +1331,7 @@ export class AsciiGalaxyGame implements GameModule {
     const radM = moon.radiusM ?? 1e6;
     this.targetMetersPerCell = Math.max(
       GALAXY_CONFIG.minMetersPerCell,
-      (radM * 14) / Math.min(rects.innerW, rects.innerH * GALAXY_CONFIG.cellAspectRatio)
+      (radM * 14) / Math.min(rects.innerW, rects.innerH * this.getCellAspectRatio())
     );
   }
 
@@ -1383,6 +1650,11 @@ export class AsciiGalaxyGame implements GameModule {
       this.statusToastTimer = Math.max(0, this.statusToastTimer - dt);
       if (this.statusToastTimer === 0) this.statusToast = '';
     }
+    if (this.recoveryBannerTimer > 0) {
+      this.recoveryBannerTimer = Math.max(0, this.recoveryBannerTimer - dt);
+      if (this.recoveryBannerTimer === 0) this.recoveryBannerText = null;
+    }
+    this.sanitizeCameraState();
 
     // Full-screen Scientific Data MORE INFO window intercepts inputs while simulation keeps running underneath
     if (this.infoWindow.isOpen) {
@@ -1415,6 +1687,8 @@ export class AsciiGalaxyGame implements GameModule {
     if (this.modal === 'legend') {
       if (input.wasCodeJustPressed('KeyF4') || input.wasCodeJustPressed('F4')) {
         this.cycleStarCountSetting();
+      } else if (input.wasCodeJustPressed('F2')) {
+        this.modal = 'displayOptions';
       } else if (input.wasCodeJustPressed('F6')) {
         this.toggleMonochrome();
       } else if (input.wasCodeJustPressed('F7')) {
@@ -1432,6 +1706,38 @@ export class AsciiGalaxyGame implements GameModule {
       return;
     }
 
+    if (this.modal === 'displayOptions') {
+      if (input.wasCodeJustPressed('F2')) {
+        this.modal = 'none';
+        this.ctx?.audio.playMenuMove();
+      } else if (input.wasCodeJustPressed('ArrowUp') || input.has('up')) {
+        this.displayModalCursor = (this.displayModalCursor + 2) % 3;
+        this.ctx?.audio.playMenuMove();
+      } else if (input.wasCodeJustPressed('ArrowDown') || input.has('down')) {
+        this.displayModalCursor = (this.displayModalCursor + 1) % 3;
+        this.ctx?.audio.playMenuMove();
+      } else if (
+        input.wasCodeJustPressed('ArrowLeft') ||
+        input.wasCodeJustPressed('ArrowRight') ||
+        input.wasCodeJustPressed('Enter') ||
+        input.wasCodeJustPressed('Space')
+      ) {
+        const dir = input.wasCodeJustPressed('ArrowLeft') ? -1 : 1;
+        if (this.displayModalCursor === 0) {
+          this.applyDisplayMode(this.displayMode === '132x50' ? '132x60' : '132x50');
+        } else if (this.displayModalCursor === 1) {
+          const modes: MapDetailMode[] = ['STANDARD', 'HIGH', 'BLOCK'];
+          const idx = modes.indexOf(this.mapDetailMode);
+          this.setMapDetailMode(modes[(idx + (dir < 0 ? 2 : 1)) % 3]!);
+        } else {
+          this.setTerminatorMode(this.terminatorMode === 'SOFT' ? 'SHARP' : 'SOFT');
+        }
+        this.ctx?.audio.playMenuSelect();
+      }
+      this.stepSimulation(dt);
+      return;
+    }
+
     if (this.modal === 'search' || this.modal === 'dateJump') {
       this.handleModalTyping(input);
       this.stepSimulation(dt);
@@ -1442,7 +1748,11 @@ export class AsciiGalaxyGame implements GameModule {
     const shift = input.isCodeHeld('ShiftLeft') || input.isCodeHeld('ShiftRight');
     const ctrl = input.isCodeHeld('ControlLeft') || input.isCodeHeld('ControlRight');
 
-    if (input.wasCodeJustPressed('F6')) {
+    if (input.wasCodeJustPressed('F2')) {
+      this.modal = 'displayOptions';
+      this.ctx?.audio.playMenuMove();
+      return;
+    } else if (input.wasCodeJustPressed('F6')) {
       this.toggleMonochrome();
     } else if (input.wasCodeJustPressed('F7')) {
       this.flatColorMode = !this.flatColorMode;
@@ -1463,9 +1773,19 @@ export class AsciiGalaxyGame implements GameModule {
       this.toast(`3D projection [P]: ${this.perspective3d ? 'PERSPECTIVE' : 'ORTHOGRAPHIC'}`);
       this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('KeyD')) {
-      this.showDropLines = !this.showDropLines;
-      this.toast(`3D drop lines [D]: ${this.showDropLines ? 'ON' : 'OFF'}`);
-      this.ctx?.audio.playMenuMove();
+      if (shift || input.wasCodeShifted?.('KeyD')) {
+        const next: MapDetailMode =
+          this.mapDetailMode === 'STANDARD'
+            ? 'HIGH'
+            : this.mapDetailMode === 'HIGH'
+              ? 'BLOCK'
+              : 'STANDARD';
+        this.setMapDetailMode(next);
+      } else {
+        this.showDropLines = !this.showDropLines;
+        this.toast(`3D drop lines [D]: ${this.showDropLines ? 'ON' : 'OFF'}`);
+        this.ctx?.audio.playMenuMove();
+      }
     } else if (input.wasCodeJustPressed('KeyJ')) {
       this.showLightShadowGuides = !this.showLightShadowGuides;
       this.toast(`Light/shadow cone guides [J]: ${this.showLightShadowGuides ? 'ON' : 'OFF'}`);
@@ -1475,7 +1795,7 @@ export class AsciiGalaxyGame implements GameModule {
       this.pitchVelDeg = 0;
       this.view3dAnimating = false;
       this.view3dDisableAfterAnim = false;
-      if (shift) {
+      if (shift || input.wasCodeShifted?.('KeyX')) {
         this.view3d = true;
         this.camPitchDeg = 0;
         this.toast(`3D side view [Shift+X] (Yaw:${Math.round(this.camYawDeg)}° Pitch:0°)`);
@@ -1499,7 +1819,7 @@ export class AsciiGalaxyGame implements GameModule {
     } else if (input.wasCodeJustPressed('F1')) {
       this.flyToGalaxyOverview();
     } else if (input.wasCodeJustPressed('Slash')) {
-      if (shift) {
+      if (shift || input.wasCodeShifted?.('Slash')) {
         this.modal = 'legend';
       } else {
         this.modal = 'search';
@@ -1509,10 +1829,15 @@ export class AsciiGalaxyGame implements GameModule {
       this.ctx?.audio.playMenuMove();
       return;
     } else if (input.wasCodeJustPressed('KeyT')) {
-      this.modal = 'dateJump';
-      this.modalInput = '';
-      this.ctx?.audio.playMenuMove();
-      return;
+      if (shift || input.wasCodeShifted?.('KeyT')) {
+        this.setTerminatorMode(this.terminatorMode === 'SOFT' ? 'SHARP' : 'SOFT');
+        this.ctx?.audio.playMenuMove();
+      } else {
+        this.modal = 'dateJump';
+        this.modalInput = '';
+        this.ctx?.audio.playMenuMove();
+        return;
+      }
     } else if (input.wasCodeJustPressed('KeyM')) {
       this.showMinimap = !this.showMinimap;
       this.ctx?.audio.playMenuMove();
@@ -1597,7 +1922,7 @@ export class AsciiGalaxyGame implements GameModule {
       this.speedDir = this.speedDir === 1 ? -1 : 1;
       this.ctx?.audio.playMenuMove();
     } else if (input.wasCodeJustPressed('Equal')) {
-      if (shift) {
+      if (shift || input.wasCodeShifted?.('Equal')) {
         this.applyZoomStep(0.6, Math.floor(this.cellBuffer.cols * 0.35), Math.floor(this.cellBuffer.rows / 2));
       } else {
         this.speedIndex = 0;
@@ -1607,16 +1932,28 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // Layer slab controls
+    // Layer slab controls (or live terminator width w tuning when Debug [F3] overlay is open)
     const slabStep = Math.max(2, Math.min(1000, ((this.metersPerCell * 40) / LY_M) * 0.12));
     if (input.wasCodeJustPressed('PageUp')) {
       this.slabCenterZLy += slabStep;
     } else if (input.wasCodeJustPressed('PageDown')) {
       this.slabCenterZLy -= slabStep;
     } else if (input.wasCodeJustPressed('BracketLeft')) {
-      this.slabHalfThickLy = Math.max(2, this.slabHalfThickLy * 0.72);
+      if (this.showDebug) {
+        const curW = this.getActiveTerminatorDiag()?.halfWidthW ?? 0.25;
+        this.terminatorWidthOverride = Math.max(0.02, Number((curW - 0.03).toFixed(2)));
+        this.toast(`Terminator width w = ${this.terminatorWidthOverride.toFixed(2)}`);
+      } else {
+        this.slabHalfThickLy = Math.max(2, this.slabHalfThickLy * 0.72);
+      }
     } else if (input.wasCodeJustPressed('BracketRight')) {
-      this.slabHalfThickLy = Math.min(25_000, this.slabHalfThickLy * 1.38);
+      if (this.showDebug) {
+        const curW = this.getActiveTerminatorDiag()?.halfWidthW ?? 0.25;
+        this.terminatorWidthOverride = Math.min(0.85, Number((curW + 0.03).toFixed(2)));
+        this.toast(`Terminator width w = ${this.terminatorWidthOverride.toFixed(2)}`);
+      } else {
+        this.slabHalfThickLy = Math.min(25_000, this.slabHalfThickLy * 1.38);
+      }
     }
 
     // Zoom keys (+ / -)
@@ -1797,15 +2134,16 @@ export class AsciiGalaxyGame implements GameModule {
       const nextM = Math.exp(logCur + (logTgt - logCur) * blend);
 
       if (this.zoomAnchorCell && !this.following) {
+        const aspect = this.getCellAspectRatio();
         const centerCol = rects.innerX + rects.innerW / 2;
         const centerRow = rects.innerY + rects.innerH / 2;
         const offC = this.zoomAnchorCell.col - centerCol;
-        const offR = (this.zoomAnchorCell.row - centerRow) * GALAXY_CONFIG.cellAspectRatio;
+        const offR = (this.zoomAnchorCell.row - centerRow) * aspect;
         let shiftXM = offC * (oldM - nextM);
         let shiftYM = offR * (oldM - nextM);
         let shiftZM = 0;
         if (this.view3d || this.view3dAnimating) {
-          const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80).basis;
+          const basis = createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, 80, aspect).basis;
           shiftXM = offC * (oldM - nextM) * basis.R.x - offR * (oldM - nextM) * basis.U.x;
           shiftYM = offC * (oldM - nextM) * basis.R.y - offR * (oldM - nextM) * basis.U.y;
           shiftZM = offC * (oldM - nextM) * basis.R.z - offR * (oldM - nextM) * basis.U.z;
@@ -1935,7 +2273,8 @@ export class AsciiGalaxyGame implements GameModule {
     for (const code of input.justPressedCodes) {
       const pair = KEY_CODE_CHAR_MAP[code];
       if (pair) {
-        this.modalInput += shift ? pair[1] : pair[0];
+        const shifted = shift || Boolean(input.wasCodeShifted?.(code));
+        this.modalInput += shifted ? pair[1] : pair[0];
         changed = true;
       }
     }
@@ -2089,12 +2428,13 @@ export class AsciiGalaxyGame implements GameModule {
 
   private findNearestPickable(col: number, row: number): PickableItem | null {
     const is3D = this.view3d || this.view3dAnimating;
+    const aspect = this.getCellAspectRatio();
     let best: PickableItem | null = null;
     let bestDist = Infinity;
     let bestScore = Infinity;
     for (const p of this.pickables) {
       const dx = p.col - col;
-      const dy = (p.row - row) * GALAXY_CONFIG.cellAspectRatio;
+      const dy = (p.row - row) * aspect;
       const d = Math.hypot(dx, dy);
       const hitRadius = Math.max(2.2, p.radiusCols + 1.2);
       if (d <= hitRadius) {
@@ -2128,6 +2468,85 @@ export class AsciiGalaxyGame implements GameModule {
     this.renderFrame();
   }
 
+  private getActiveTerminatorDiag(): { halfWidthW: number; ambientBase: number } | null {
+    if (this.selected?.type === 'planet') {
+      const lumW = this.selected.star.luminosityW ?? SOLAR_LUM_W;
+      return classifyTerminatorParams(
+        descriptorFromPlanet(this.selected.planet, lumW),
+        this.terminatorMode,
+        this.terminatorWidthOverride
+      );
+    }
+    if (this.selected?.type === 'moon') {
+      const lumW = this.selected.star.luminosityW ?? SOLAR_LUM_W;
+      return classifyTerminatorParams(
+        descriptorFromMoon(this.selected.moon, this.selected.planet, lumW),
+        this.terminatorMode,
+        this.terminatorWidthOverride
+      );
+    }
+    if (this.selected?.type === 'star') {
+      return classifyTerminatorParams(
+        descriptorFromStar(this.selected.star),
+        this.terminatorMode,
+        this.terminatorWidthOverride
+      );
+    }
+    return null;
+  }
+
+  private countVisibleMapCells(
+    buf: AsciiCellBuffer,
+    x0: number,
+    y0: number,
+    w: number,
+    h: number
+  ): number {
+    let count = 0;
+    const x1 = Math.min(buf.cols, x0 + w);
+    const y1 = Math.min(buf.rows, y0 + h);
+    for (let r = y0; r < y1; r++) {
+      const base = r * buf.cols;
+      for (let c = x0; c < x1; c++) {
+        const i = base + c;
+        if (buf.chars[i] !== ' ' || (buf.bgs[i] ?? 0) !== VGA.BLACK) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }
+
+  private saveMapInnerSnapshot(buf: AsciiCellBuffer, x0: number, y0: number, w: number, h: number): void {
+    const n = w * h;
+    const chars = new Array<string>(n);
+    const fgs = new Array<number>(n);
+    const bgs = new Array<number>(n);
+    for (let r = 0; r < h; r++) {
+      const srcBase = (y0 + r) * buf.cols + x0;
+      const dstBase = r * w;
+      for (let c = 0; c < w; c++) {
+        chars[dstBase + c] = buf.chars[srcBase + c] ?? ' ';
+        fgs[dstBase + c] = buf.fgs[srcBase + c] ?? VGA.LIGHT_GRAY;
+        bgs[dstBase + c] = buf.bgs[srcBase + c] ?? VGA.BLACK;
+      }
+    }
+    this.prevMapSnapshot = { cols: buf.cols, rows: buf.rows, innerX: x0, innerY: y0, innerW: w, innerH: h, chars, fgs, bgs };
+  }
+
+  private restoreMapInnerSnapshot(buf: AsciiCellBuffer): boolean {
+    const snap = this.prevMapSnapshot;
+    if (!snap || snap.cols !== buf.cols || snap.rows !== buf.rows) return false;
+    for (let r = 0; r < snap.innerH; r++) {
+      const srcBase = r * snap.innerW;
+      for (let c = 0; c < snap.innerW; c++) {
+        const k = srcBase + c;
+        buf.put(snap.innerX + c, snap.innerY + r, snap.chars[k]!, snap.fgs[k]! as VgaColor, snap.bgs[k]! as VgaColor);
+      }
+    }
+    return true;
+  }
+
   private ensureDepthBuffer(buf: AsciiCellBuffer): AsciiDepthBuffer {
     if (
       !this.depthBuffer ||
@@ -2153,7 +2572,9 @@ export class AsciiGalaxyGame implements GameModule {
       this.metersPerCell,
       0,
       0,
-      innerW
+      innerW,
+      this.getCellAspectRatio(),
+      this.getFocusSpanCells(scale)
     );
     const { R, U, E } = cam.basis;
     const focalM = cam.focalCells * this.metersPerCell;
@@ -2240,6 +2661,9 @@ export class AsciiGalaxyGame implements GameModule {
 
   private renderFrame(): void {
     this.frameDirty = false;
+    this.frameNaNInfCount = 0;
+    this.sanitizeCameraState();
+
     const buf = this.cellBuffer;
     buf.clear(VGA.LIGHT_GRAY, VGA.BLACK, ' ');
     this.starCache.beginFrame();
@@ -2247,11 +2671,14 @@ export class AsciiGalaxyGame implements GameModule {
     this.starsDrawn = 0;
     this.starsHidden = 0;
     this.blurWarning = false;
+    this.lastRaymarchStats = { rayEntryMin: null, rayExitMax: null, marchedRays: 0, drawnCells: 0, nanGuards: 0 };
 
     const rects = computeLayout(buf.cols, buf.rows);
     const scale = this.getScaleLevel();
     const is3DActive = this.view3d || this.view3dAnimating;
     const camLy = this.getCameraGalacticLy();
+    const aspect = this.getCellAspectRatio();
+    const focusSpan = this.getFocusSpanCells(scale);
 
     if (this.infoWindow.isOpen) {
       const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
@@ -2290,9 +2717,14 @@ export class AsciiGalaxyGame implements GameModule {
           this.metersPerCell / LY_M,
           centerCol,
           centerRow,
-          rects.innerW
+          rects.innerW,
+          aspect
         );
+        this.lastCamNearCells = cam.nearCells;
+        this.lastCamFarCells = cam.farCells;
+        this.activeRendererPath = '3D-Ray+Geo';
         this.renderGalaxyField3DView(buf, db, rects, scale, cam);
+        this.frameNaNInfCount += cam.nanInfCount + this.lastRaymarchStats.nanGuards;
       } else if (scale === 'NEIGHBOURHOOD') {
         const cam = createCamera3D(
           this.camYawDeg,
@@ -2301,9 +2733,14 @@ export class AsciiGalaxyGame implements GameModule {
           this.metersPerCell / LY_M,
           centerCol,
           centerRow,
-          rects.innerW
+          rects.innerW,
+          aspect
         );
+        this.lastCamNearCells = cam.nearCells;
+        this.lastCamFarCells = cam.farCells;
+        this.activeRendererPath = '3D-Neighbourhood';
         this.renderNeighbourhood3DView(buf, db, rects, cam);
+        this.frameNaNInfCount += cam.nanInfCount;
       } else {
         const cam = createCamera3D(
           this.camYawDeg,
@@ -2312,19 +2749,64 @@ export class AsciiGalaxyGame implements GameModule {
           this.metersPerCell,
           centerCol,
           centerRow,
-          rects.innerW
+          rects.innerW,
+          aspect,
+          focusSpan
         );
+        this.lastCamNearCells = cam.nearCells;
+        this.lastCamFarCells = cam.farCells;
+        const isBhSys = this.systemStar && isBlackHoleRecord(this.systemStar);
+        this.activeRendererPath = isBhSys
+          ? this.blackHoleCache.lastTemplateCacheHit
+            ? '3D-BH-Tpl64'
+            : '3D-BH-Geo'
+          : '3D-System';
         this.renderSystemOrPlanet3DView(buf, db, rects, scale, cam);
+        this.frameNaNInfCount += cam.nanInfCount;
       }
     } else {
-      // Untouched 2D code path (regression guard)
+      // 2D mode
+      const focal2D = Math.max(80, rects.innerW * 1.45);
+      this.lastCamNearCells = 0.05;
+      this.lastCamFarCells = focal2D * 250;
       if (scale === 'GALAXY' || scale === 'ARM') {
+        this.activeRendererPath = '2D-Galaxy';
         this.renderGalaxyFieldView(buf, rects, scale);
       } else if (scale === 'NEIGHBOURHOOD') {
+        this.activeRendererPath = '2D-Neighbourhood';
         this.renderNeighbourhoodView(buf, rects);
       } else {
+        const isBhSys = this.systemStar && isBlackHoleRecord(this.systemStar);
+        this.activeRendererPath = isBhSys
+          ? this.blackHoleCache.lastTemplateCacheHit
+            ? '2D-BH-Tpl64'
+            : '2D-BH-Geo'
+          : '2D-System';
         this.renderSystemOrPlanetView(buf, rects, scale);
       }
+    }
+
+    // Zero-visible-cell safety net in 3D view (guards against black screen at extreme zoom/clipping)
+    let visibleCells = this.countVisibleMapCells(buf, rects.innerX, rects.innerY, rects.innerW, rects.innerH);
+    if (is3DActive && visibleCells === 0) {
+      console.warn('ASCII Galaxy: 3D frame produced 0 visible map cells — recovering previous camera state');
+      const restoredSnap = this.restoreMapInnerSnapshot(buf);
+      if (this.lastValidCamState) {
+        this.restoreCameraSnapshot(this.lastValidCamState);
+      }
+      this.recoveryBannerText = '3D view recovered';
+      this.recoveryBannerTimer = 5.0;
+      if (restoredSnap) {
+        visibleCells = this.countVisibleMapCells(buf, rects.innerX, rects.innerY, rects.innerW, rects.innerH);
+      }
+    } else if (visibleCells > 0) {
+      this.lastValidCamState = this.captureCameraSnapshot();
+      this.saveMapInnerSnapshot(buf, rects.innerX, rects.innerY, rects.innerW, rects.innerH);
+    }
+    this.lastVisibleMapCells = visibleCells;
+
+    if (is3DActive) {
+      renderAxisGizmo3D(buf, createCamera3D(this.camYawDeg, this.camPitchDeg, this.perspective3d, 1, 0, 0, rects.innerW, aspect), rects.innerX + 1, Math.max(rects.innerY + 10, rects.innerY + rects.innerH - 8));
     }
     this.hoveredPickable = this.findNearestPickable(this.pointerCell.col, this.pointerCell.row);
 
@@ -2399,6 +2881,7 @@ export class AsciiGalaxyGame implements GameModule {
 
     // Right Data Panel + Nearby Catalog
     const view3dInfo = is3DActive ? this.buildView3DPanelInfo(scale, camLy, rects.innerW) : null;
+    this.lastCamDistText = view3dInfo ? view3dInfo.camDistanceText : formatDistanceMeters(Math.max(80, rects.innerW * 1.45) * this.metersPerCell);
     const eclipseStatus = is3DActive ? computeBodyEclipseStatus(this.selected, this.daysSinceJ2000) : null;
     const activeBhForJets =
       this.systemStar && isBlackHoleRecord(this.systemStar)
@@ -2441,14 +2924,16 @@ export class AsciiGalaxyGame implements GameModule {
       this.slabCenterZLy,
       selZ,
       this.blurWarning,
-      is3DActive
+      is3DActive,
+      this.recoveryBannerText
     );
 
     // Toast banner if any
     if (this.statusToast) {
-      const tx = rects.innerX + 2;
+      const tx = is3DActive ? rects.innerX + 16 : rects.innerX + 2;
       const ty = rects.innerY + rects.innerH - 3;
-      buf.text(tx, ty, ` ${this.statusToast} `, VGA.BLACK, VGA.YELLOW, rects.innerW - 4);
+      const maxW = Math.max(12, rects.innerX + rects.innerW - tx - 2);
+      buf.text(tx, ty, ` ${this.statusToast} `, VGA.BLACK, VGA.YELLOW, maxW);
     }
 
     // Overlays
@@ -2464,13 +2949,24 @@ export class AsciiGalaxyGame implements GameModule {
         this.perspective3d,
         this.showDropLines,
         this.showLightShadowGuides,
-        this.showGridBox3D
+        this.showGridBox3D,
+        this.mapDetailMode,
+        this.terminatorMode,
+        this.displayMode
+      );
+    } else if (this.modal === 'displayOptions') {
+      renderDisplayOptionsModal(
+        buf,
+        this.displayMode,
+        this.mapDetailMode,
+        this.terminatorMode,
+        this.displayModalCursor
       );
     } else if (this.modal === 'search') {
       renderPromptModal(
         buf,
         'SEARCH CATALOG / DESIGNATION [ESC to close]',
-        'Type name (Sol, Sirius, Earth, TRAPPIST-1, Sgr A*, PROC-...) then [ENTER]:',
+        'Type name (Sol, Earth, TRAPPIST-1, Sgr A*, M87*, PROC-) then [ENTER]:',
         this.modalInput,
         this.searchHits.map((h) => ({ label: h.label, sub: h.sub, fg: h.fg })),
         this.searchSelectedIdx
@@ -2490,6 +2986,7 @@ export class AsciiGalaxyGame implements GameModule {
       const spdScale = this.paused
         ? 0
         : TIME_SPEED_STEPS[this.speedIndex]!.scale * this.speedDir;
+      const termDiag = this.getActiveTerminatorDiag();
       renderDebugOverlay(
         buf,
         rects.innerX + 2,
@@ -2506,7 +3003,29 @@ export class AsciiGalaxyGame implements GameModule {
         camLy.yLy,
         camLy.zLy,
         this.daysSinceJ2000,
-        spdScale
+        spdScale,
+        {
+          detailMode: this.mapDetailMode,
+          displayMode: this.displayMode,
+          activeRendererPath: this.activeRendererPath,
+          camDistanceText: this.lastCamDistText,
+          nearCells: this.lastCamNearCells,
+          farCells: this.lastCamFarCells,
+          visibleCount: this.lastVisibleMapCells,
+          nanInfCount: this.frameNaNInfCount,
+          rayEntryMin: this.lastRaymarchStats.rayEntryMin,
+          rayExitMax: this.lastRaymarchStats.rayExitMax,
+          marchedRays: this.lastRaymarchStats.marchedRays,
+          galWorkerBusy: this.galaxyGridCache.isBusy,
+          galWorkerAgeSec: this.galaxyGridCache.lastResultAgeSec,
+          starWorkerAgeSec: this.starCache.lastResultAgeSec,
+          bhWorkerInFlight: this.blackHoleCache.inFlightCount,
+          bhWorkerAgeSec: this.blackHoleCache.lastResultAgeSec,
+          surfWorkerInFlight: this.surfaceCache.inFlightCount,
+          terminatorMode: this.terminatorMode,
+          terminatorHalfWidth: termDiag ? termDiag.halfWidthW : null,
+          terminatorAmbient: termDiag ? termDiag.ambientBase : null,
+        }
       );
     }
 
@@ -2556,10 +3075,28 @@ export class AsciiGalaxyGame implements GameModule {
       buf.text(innerX + innerW - 19, bottomRow, '+X:GC→ +Y:ROT↓', VGA.DARK_GRAY, VGA.BLACK);
     }
 
-    // 3D Camera Yaw/Pitch header readout in top-left of map
+    // 3D Camera Yaw/Pitch header & Display Boost / Loading badges in top-left of map
+    let hdrRight = innerX + 1;
     if (is3DActive) {
       const hdr3d = `3D Yaw:${Math.round(this.camYawDeg)}° Pitch:${Math.round(this.camPitchDeg)}° [${this.perspective3d ? 'PERSP' : 'ORTHO'}]`;
-      buf.text(innerX + 1, innerY, hdr3d, VGA.BRIGHT_MAGENTA, VGA.BLACK, Math.max(12, innerW - 40));
+      buf.text(hdrRight, innerY, hdr3d, VGA.BRIGHT_MAGENTA, VGA.BLACK, Math.max(12, innerW - 40));
+      hdrRight += hdr3d.length + 1;
+    }
+
+    const activeBhSys = this.systemStar && isBlackHoleRecord(this.systemStar);
+    if (activeBhSys && BLACK_HOLE_CONFIG.visibilityBoost !== 1.0) {
+      const boostTag = `DISPLAY BOOST x${BLACK_HOLE_CONFIG.visibilityBoost}`;
+      buf.text(hdrRight, innerY, boostTag, VGA.YELLOW, VGA.BLACK, Math.max(0, innerX + innerW - hdrRight - 28));
+      hdrRight += boostTag.length + 1;
+    }
+
+    const anyWorkerBusy =
+      this.galaxyGridCache.isBusy ||
+      this.blackHoleCache.inFlightCount > 0 ||
+      this.starCache.inFlightCount > 0 ||
+      this.surfaceCache.inFlightCount > 0;
+    if (anyWorkerBusy && hdrRight + 8 < innerX + innerW - 28) {
+      buf.text(hdrRight, innerY, 'LOADING', VGA.DARK_GRAY, VGA.BLACK);
     }
 
     // Cursor galactic coordinates in top-right of map
@@ -2594,7 +3131,8 @@ export class AsciiGalaxyGame implements GameModule {
               : t.type === 'companion'
                 ? t.companion.name
                 : t.region.name;
-      buf.text(innerX + 1, innerY + 1, `[CLICK] ${name}`, VGA.BRIGHT_GREEN, VGA.BLACK);
+      const clickX = this.showMinimap ? innerX + 19 : innerX + 1;
+      buf.text(clickX, innerY + 1, `[CLICK] ${name}`, VGA.BRIGHT_GREEN, VGA.BLACK, Math.max(0, innerX + innerW - clickX - 1));
     } else if (this.getScaleLevel() === 'GALAXY' && this.pointerCell.col < rects.gaugeX) {
       buf.text(innerX + innerW - 36, innerY + 1, 'Scroll wheel to zoom closer', VGA.DARK_GRAY, VGA.BLACK);
     }
@@ -2608,7 +3146,7 @@ export class AsciiGalaxyGame implements GameModule {
   ): { xLy: number; yLy: number; zLy: number } {
     const cam = this.getCameraGalacticLy();
     const dxLy = ((col - centerCol) * this.metersPerCell) / LY_M;
-    const dyLy = ((row - centerRow) * this.metersPerCell * GALAXY_CONFIG.cellAspectRatio) / LY_M;
+    const dyLy = ((row - centerRow) * this.metersPerCell * this.getCellAspectRatio()) / LY_M;
     return {
       xLy: cam.xLy + dxLy,
       yLy: cam.yLy + dyLy,
@@ -2626,7 +3164,7 @@ export class AsciiGalaxyGame implements GameModule {
     const centerRow = innerY + innerH / 2;
     const camLy = this.getCameraGalacticLy();
     const lyPerCol = this.metersPerCell / LY_M;
-    const lyPerRow = (this.metersPerCell * GALAXY_CONFIG.cellAspectRatio) / LY_M;
+    const lyPerRow = (this.metersPerCell * this.getCellAspectRatio()) / LY_M;
     const isProj = this.layerMode === 'PROJECTION';
 
     // Real galactic rotation angle over time!
@@ -2641,30 +3179,118 @@ export class AsciiGalaxyGame implements GameModule {
       this.blurWarning = true;
     }
 
-    for (let r = 0; r < innerH; r++) {
-      const wy = camLy.yLy + (r - centerRow + innerY) * lyPerRow;
-      for (let c = 0; c < innerW; c++) {
-        const wx = camLy.xLy + (c - centerCol + innerX) * lyPerCol;
-        // Rotate into galaxy pattern frame
-        const gx = wx * cosR - wy * sinR;
-        const gy = wx * sinR + wy * cosR;
-        const field = evaluateGalaxyVisualField(
-          gx,
-          gy,
-          this.slabCenterZLy,
-          this.slabHalfThickLy,
-          isProj,
-          this.totalStarsBillion
-        );
-        if (field.brightness > 0.03) {
-          const rampIdx = Math.min(
-            DENSITY_RAMP.length - 1,
-            Math.max(1, Math.floor(field.brightness * (DENSITY_RAMP.length - 1)))
+    if (this.mapDetailMode === 'STANDARD') {
+      for (let r = 0; r < innerH; r++) {
+        const wy = camLy.yLy + (r - centerRow + innerY) * lyPerRow;
+        for (let c = 0; c < innerW; c++) {
+          const wx = camLy.xLy + (c - centerCol + innerX) * lyPerCol;
+          // Rotate into galaxy pattern frame
+          const gx = wx * cosR - wy * sinR;
+          const gy = wx * sinR + wy * cosR;
+          const field = evaluateGalaxyVisualField(
+            gx,
+            gy,
+            this.slabCenterZLy,
+            this.slabHalfThickLy,
+            isProj,
+            this.totalStarsBillion
           );
-          buf.put(innerX + c, innerY + r, DENSITY_RAMP[rampIdx]!, field.color, VGA.BLACK);
+          if (field.brightness > 0.03) {
+            const rampIdx = Math.min(
+              DENSITY_RAMP.length - 1,
+              Math.max(1, Math.floor(field.brightness * (DENSITY_RAMP.length - 1)))
+            );
+            buf.put(innerX + c, innerY + r, DENSITY_RAMP[rampIdx]!, field.color, VGA.BLACK);
+          }
+        }
+      }
+    } else {
+      const nCells = innerW * innerH;
+      if (gal2dGridW !== innerW || gal2dGridH !== innerH || gal2dBrt.length < nCells) {
+        gal2dGridW = innerW;
+        gal2dGridH = innerH;
+        gal2dBrt = new Float32Array(nCells);
+        gal2dFg = new Uint8Array(nCells);
+      }
+      for (let r = 0; r < innerH; r++) {
+        const wy = camLy.yLy + (r - centerRow + innerY) * lyPerRow;
+        const rowBase = r * innerW;
+        for (let c = 0; c < innerW; c++) {
+          const wx = camLy.xLy + (c - centerCol + innerX) * lyPerCol;
+          const gx = wx * cosR - wy * sinR;
+          const gy = wx * sinR + wy * cosR;
+          const field = evaluateGalaxyVisualField(
+            gx,
+            gy,
+            this.slabCenterZLy,
+            this.slabHalfThickLy,
+            isProj,
+            this.totalStarsBillion
+          );
+          gal2dBrt[rowBase + c] = field.brightness > 0.025 ? field.brightness : 0;
+          gal2dFg[rowBase + c] = field.color;
+        }
+      }
+
+      for (let lr = 0; lr < innerH; lr++) {
+        const row = innerY + lr;
+        const upIdx = Math.max(0, lr - 1) * innerW;
+        const midIdx = lr * innerW;
+        const dnIdx = Math.min(innerH - 1, lr + 1) * innerW;
+        for (let lc = 0; lc < innerW; lc++) {
+          const idx = midIdx + lc;
+          const cCenter = gal2dBrt[idx]!;
+          const cLeft = lc > 0 ? gal2dBrt[midIdx + lc - 1]! : cCenter;
+          const cRight = lc + 1 < innerW ? gal2dBrt[midIdx + lc + 1]! : cCenter;
+          const cUp = gal2dBrt[upIdx + lc]!;
+          const cDn = gal2dBrt[dnIdx + lc]!;
+          if (cCenter <= 0.01 && cLeft <= 0.01 && cRight <= 0.01 && cUp <= 0.01 && cDn <= 0.01) {
+            continue;
+          }
+
+          const cFg = gal2dFg[idx]! as VgaColor;
+          const fgL = (lc > 0 && gal2dBrt[midIdx + lc - 1]! > 0.01 ? gal2dFg[midIdx + lc - 1]! : cFg) as VgaColor;
+          const fgR = (lc + 1 < innerW && gal2dBrt[midIdx + lc + 1]! > 0.01 ? gal2dFg[midIdx + lc + 1]! : cFg) as VgaColor;
+          const fgU = (gal2dBrt[upIdx + lc]! > 0.01 ? gal2dFg[upIdx + lc]! : cFg) as VgaColor;
+          const fgD = (gal2dBrt[dnIdx + lc]! > 0.01 ? gal2dFg[dnIdx + lc]! : cFg) as VgaColor;
+
+          gal2dSubL[0] = (cCenter * 2 + cLeft + cUp) * 0.25;
+          gal2dSubL[1] = (cCenter * 3 + cUp) * 0.25;
+          gal2dSubL[2] = (cCenter * 2 + cRight + cUp) * 0.25;
+          gal2dSubL[3] = (cCenter * 2 + cLeft + cDn) * 0.25;
+          gal2dSubL[4] = (cCenter * 3 + cDn) * 0.25;
+          gal2dSubL[5] = (cCenter * 2 + cRight + cDn) * 0.25;
+
+          if (this.mapDetailMode === 'BLOCK') {
+            gal2dSubC[0] = gal2dSubL[0]! > 0.04 ? (cLeft > cCenter ? fgL : cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+            gal2dSubC[1] = gal2dSubL[1]! > 0.04 ? (cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+            gal2dSubC[2] = gal2dSubL[2]! > 0.04 ? (cRight > cCenter ? fgR : cCenter > 0.01 ? cFg : fgU) : VGA.BLACK;
+            gal2dSubC[3] = gal2dSubL[3]! > 0.04 ? (cLeft > cCenter ? fgL : cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+            gal2dSubC[4] = gal2dSubL[4]! > 0.04 ? (cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+            gal2dSubC[5] = gal2dSubL[5]! > 0.04 ? (cRight > cCenter ? fgR : cCenter > 0.01 ? cFg : fgD) : VGA.BLACK;
+            const blk = solveBlockCell3x2(gal2dSubC, gal2dSubL, GALAXY_BLOCK_RAMP_2D, true);
+            if (blk.ch !== ' ' || blk.fg !== VGA.BLACK || blk.bg !== VGA.BLACK) {
+              buf.put(innerX + lc, row, blk.ch, blk.fg, blk.bg);
+            }
+          } else {
+            const ch = lookupSubSample3x2Glyph(
+              gal2dSubL[0]!,
+              gal2dSubL[1]!,
+              gal2dSubL[2]!,
+              gal2dSubL[3]!,
+              gal2dSubL[4]!,
+              gal2dSubL[5]!
+            );
+            if (ch !== ' ') {
+              const fg = cCenter > 0.01 ? cFg : fgL || fgR || fgU || fgD || VGA.DARK_GRAY;
+              buf.put(innerX + lc, row, ch, fg, VGA.BLACK);
+            }
+          }
         }
       }
     }
+
+    const deferredLabels: { col: number; row: number; text: string; fg: VgaColor; prio: number }[] = [];
 
     // Draw Regions (Arms, Core, Nebulae, Globular Clusters)
     for (const reg of this.regions) {
@@ -2689,7 +3315,13 @@ export class AsciiGalaxyGame implements GameModule {
       }
 
       if (this.showLabels && (reg.kind === 'core' || reg.kind === 'arm' || scale === 'ARM')) {
-        buf.tryPlaceLabel(col + 2, row, reg.name, reg.color, innerX, innerY, innerX + innerW, innerY + innerH);
+        deferredLabels.push({
+          col: col + 2,
+          row,
+          text: reg.name,
+          fg: reg.color,
+          prio: reg.kind === 'core' ? 100 : 40,
+        });
       }
 
       this.pickables.push({
@@ -2720,7 +3352,7 @@ export class AsciiGalaxyGame implements GameModule {
       if (col >= innerX + 1 && col < innerX + innerW - 1 && row >= innerY && row < innerY + innerH) {
         buf.text(col - 1, row, '[+]', VGA.BRIGHT_GREEN, VGA.BLACK);
         if (this.showLabels) {
-          buf.tryPlaceLabel(col + 3, row, 'SOL', VGA.BRIGHT_GREEN, innerX, innerY, innerX + innerW, innerY + innerH);
+          deferredLabels.push({ col: col + 3, row, text: 'SOL', fg: VGA.BRIGHT_GREEN, prio: 500 });
         }
         this.pickables.push({ target: { type: 'star', star: sol }, col, row, radiusCols: 2.5, priority: 10 });
       }
@@ -2729,6 +3361,12 @@ export class AsciiGalaxyGame implements GameModule {
     // In ARM scale, also overlay brightest real catalog stars & nearby catalog markers
     if (scale === 'ARM') {
       this.overlayBrightRealStars(buf, rects, camLy, lyPerCol, lyPerRow);
+    }
+
+    // Deferred whole-cell labels with 1-cell blank halo margin after map pass
+    deferredLabels.sort((a, b) => b.prio - a.prio);
+    for (const lb of deferredLabels) {
+      placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, innerX + innerW, innerY + innerH);
     }
 
     this.drawSelectionBracketsOnMap(buf, rects);
@@ -2791,7 +3429,7 @@ export class AsciiGalaxyGame implements GameModule {
     const centerRow = innerY + innerH / 2;
     const camLy = this.getCameraGalacticLy();
     const lyPerCol = this.metersPerCell / LY_M;
-    const lyPerRow = (this.metersPerCell * GALAXY_CONFIG.cellAspectRatio) / LY_M;
+    const lyPerRow = (this.metersPerCell * this.getCellAspectRatio()) / LY_M;
     const viewWidthLy = innerW * lyPerCol;
     const viewHeightLy = innerH * lyPerRow;
 
@@ -3070,7 +3708,7 @@ export class AsciiGalaxyGame implements GameModule {
     let placedLabels = 0;
     for (const lb of labelList) {
       if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
-      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, innerX + innerW, innerY + innerH)) {
+      if (placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, innerX + innerW, innerY + innerH)) {
         placedLabels++;
       }
     }
@@ -3101,7 +3739,7 @@ export class AsciiGalaxyGame implements GameModule {
     const { innerX, innerY, innerW, innerH } = rects;
     const centerCol = innerX + innerW / 2;
     const centerRow = innerY + innerH / 2;
-    const cellAspect = GALAXY_CONFIG.cellAspectRatio;
+    const cellAspect = this.getCellAspectRatio();
     const planets = this.ensureStarPlanets(star);
     const starMass = star.massKg ?? SOLAR_MASS_KG;
     const lumSol = (star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
@@ -3260,6 +3898,8 @@ export class AsciiGalaxyGame implements GameModule {
           discSteadyBlend: this.discSteadyBlend,
           isInteracting,
           timeSinceInteractionSec: timeSinceInt,
+          detailMode: this.mapDetailMode,
+          visibilityBoost: BLACK_HOLE_CONFIG.visibilityBoost,
         });
 
         const pickRad = Math.max(2, Math.min(20, shadowDiamCells * 0.5));
@@ -3322,6 +3962,10 @@ export class AsciiGalaxyGame implements GameModule {
             showFeatures: false,
             showCityLights: false,
             isFocusedMoon: false,
+            detailMode: this.mapDetailMode,
+            terminatorMode: this.terminatorMode,
+            terminatorWidthOverride: this.terminatorWidthOverride,
+            cellAspectRatio: cellAspect,
           });
         } else {
           buf.putClipped(
@@ -3401,6 +4045,10 @@ export class AsciiGalaxyGame implements GameModule {
               showFeatures: false,
               showCityLights: false,
               isFocusedMoon: false,
+              detailMode: this.mapDetailMode,
+              terminatorMode: this.terminatorMode,
+              terminatorWidthOverride: this.terminatorWidthOverride,
+              cellAspectRatio: cellAspect,
             }
           );
         } else {
@@ -3471,6 +4119,10 @@ export class AsciiGalaxyGame implements GameModule {
             showCityLights: this.showCityLights,
             isFocusedMoon: false,
             moonShadows,
+            detailMode: this.mapDetailMode,
+            terminatorMode: this.terminatorMode,
+            terminatorWidthOverride: this.terminatorWidthOverride,
+            cellAspectRatio: cellAspect,
           });
         } else {
           const glyph =
@@ -3596,6 +4248,10 @@ export class AsciiGalaxyGame implements GameModule {
             isFocusedMoon,
             parentDirWorld,
             parentShadow,
+            detailMode: this.mapDetailMode,
+            terminatorMode: this.terminatorMode,
+            terminatorWidthOverride: this.terminatorWidthOverride,
+            cellAspectRatio: cellAspect,
           });
         } else {
           buf.putClipped(
@@ -3635,10 +4291,10 @@ export class AsciiGalaxyGame implements GameModule {
       }
     }
 
-    // Place labels in strict priority order (selected body first!) so off-screen/neighbor labels never win
+    // Place labels in strict priority order (selected body first!) with 1-cell halo margin
     deferredLabels.sort((a, b) => b.prio - a.prio);
     for (const lb of deferredLabels) {
-      buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, innerX + innerW, innerY + innerH);
+      placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, innerX + innerW, innerY + innerH);
     }
 
     this.drawSelectionBracketsOnMap(buf, rects);
@@ -3742,7 +4398,7 @@ export class AsciiGalaxyGame implements GameModule {
     // 1. Ray-march cached 64x64x32 Milky Way 3D density grid
     const grid = this.galaxyGridCache.getGrid(this.seed, this.totalStarsBillion);
     const halfRes = this.rightDragActive || this.raymarchHalfResTimer > 0;
-    raymarchGalaxy3D(
+    this.lastRaymarchStats = raymarchGalaxy3D(
       db,
       grid,
       cam,
@@ -3755,7 +4411,8 @@ export class AsciiGalaxyGame implements GameModule {
       innerX,
       innerY,
       x1,
-      y1
+      y1,
+      this.mapDetailMode
     );
 
     // 2. Faint ROUND dotted concentric reference rings on galactic midplane z = 0 (every 10,000 ly)
@@ -3921,13 +4578,12 @@ export class AsciiGalaxyGame implements GameModule {
     let placedLabels = 0;
     for (const lb of labels) {
       if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
-      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+      if (placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
         placedLabels++;
       }
     }
 
     this.drawSelectionBracketsOnMap(buf, rects);
-    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
   }
 
   private renderNeighbourhood3DView(
@@ -3974,10 +4630,14 @@ export class AsciiGalaxyGame implements GameModule {
     const cx1 = Math.floor((camLy.xLy + halfVolLy) / tierLy);
     const cy0 = Math.floor((camLy.yLy - halfVolLy) / tierLy);
     const cy1 = Math.floor((camLy.yLy + halfVolLy) / tierLy);
-    const midCz = Math.floor(camLy.zLy / tierLy);
+    const midCz = Math.floor((this.layerMode === 'SLICE' ? this.slabCenterZLy : camLy.zLy) / tierLy);
     const czSpanCells = this.layerMode === 'SLICE' ? Math.max(1, Math.ceil(this.slabHalfThickLy / tierLy)) : 2;
-    const cz0 = Math.max(Math.floor((this.slabCenterZLy - zSpan) / tierLy), midCz - czSpanCells);
-    const cz1 = Math.min(Math.floor((this.slabCenterZLy + zSpan) / tierLy), midCz + czSpanCells);
+    let cz0 = Math.max(Math.floor((this.slabCenterZLy - zSpan) / tierLy), midCz - czSpanCells);
+    let cz1 = Math.min(Math.floor((this.slabCenterZLy + zSpan) / tierLy), midCz + czSpanCells);
+    if (cz0 > cz1) {
+      cz0 = midCz - 1;
+      cz1 = midCz + 1;
+    }
 
     interface StarCand {
       star: StarRecord;
@@ -4239,7 +4899,7 @@ export class AsciiGalaxyGame implements GameModule {
     let placedLabels = 0;
     for (const lb of labelList) {
       if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
-      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+      if (placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
         placedLabels++;
       }
     }
@@ -4251,7 +4911,6 @@ export class AsciiGalaxyGame implements GameModule {
     }
 
     this.drawSelectionBracketsOnMap(buf, rects);
-    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
   }
 
   private renderSystemOrPlanet3DView(
@@ -4269,7 +4928,7 @@ export class AsciiGalaxyGame implements GameModule {
     const y1 = innerY + innerH;
     const centerCol = innerX + innerW / 2;
     const centerRow = innerY + innerH / 2;
-    const cellAspect = GALAXY_CONFIG.cellAspectRatio;
+    const cellAspect = this.getCellAspectRatio();
     const planets = this.ensureStarPlanets(star);
     const starMass = star.massKg ?? SOLAR_MASS_KG;
     const lumSol = (star.luminosityW ?? SOLAR_LUM_W) / SOLAR_LUM_W;
@@ -4478,6 +5137,8 @@ export class AsciiGalaxyGame implements GameModule {
             isInteracting,
             timeSinceInteractionSec: timeSinceInt,
             depthBuf: { db, baseDepth: starProj.depth, unitsPerRs: bhRsM / this.metersPerCell },
+            detailMode: this.mapDetailMode,
+            visibilityBoost: BLACK_HOLE_CONFIG.visibilityBoost,
           });
 
           const pickRad = Math.max(2, Math.min(20, bhShadowDiamCells * 0.5));
@@ -4542,6 +5203,10 @@ export class AsciiGalaxyGame implements GameModule {
               isFocusedMoon: false,
               cameraBasis: camBasisForDisc,
               depthBuf: { db, baseDepth: starProj.depth },
+              detailMode: this.mapDetailMode,
+              terminatorMode: this.terminatorMode,
+              terminatorWidthOverride: this.terminatorWidthOverride,
+              cellAspectRatio: cellAspect,
             });
           } else {
             db.put3D(starProj.col, starProj.row, starProj.depth, '*', starFg, VGA.BLACK, innerX, innerY, x1, y1);
@@ -4619,6 +5284,10 @@ export class AsciiGalaxyGame implements GameModule {
               isFocusedMoon: false,
               cameraBasis: camBasisForDisc,
               depthBuf: { db, baseDepth: cProj.depth },
+              detailMode: this.mapDetailMode,
+              terminatorMode: this.terminatorMode,
+              terminatorWidthOverride: this.terminatorWidthOverride,
+              cellAspectRatio: cellAspect,
             }
           );
         } else {
@@ -4701,6 +5370,10 @@ export class AsciiGalaxyGame implements GameModule {
             moonShadows,
             cameraBasis: camBasisForDisc,
             depthBuf: { db, baseDepth: pProj.depth },
+            detailMode: this.mapDetailMode,
+            terminatorMode: this.terminatorMode,
+            terminatorWidthOverride: this.terminatorWidthOverride,
+            cellAspectRatio: cellAspect,
           });
         } else {
           const glyph =
@@ -4822,6 +5495,10 @@ export class AsciiGalaxyGame implements GameModule {
             parentShadow,
             cameraBasis: camBasisForDisc,
             depthBuf: { db, baseDepth: mProj.depth },
+            detailMode: this.mapDetailMode,
+            terminatorMode: this.terminatorMode,
+            terminatorWidthOverride: this.terminatorWidthOverride,
+            cellAspectRatio: cellAspect,
           });
         } else {
           db.put3D(mProj.col, mProj.row, mProj.depth, '·', VGA.WHITE, VGA.BLACK, innerX, innerY, x1, y1);
@@ -4857,18 +5534,17 @@ export class AsciiGalaxyGame implements GameModule {
       this.renderLightShadowGuide3D(db, cam, starRel, rects);
     }
 
-    // 8. Place up to 15 de-cluttered labels
+    // 8. Place up to 15 de-cluttered labels with 1-cell halo margin
     deferredLabels.sort((a, b) => b.prio - a.prio);
     let placedLabels = 0;
     for (const lb of deferredLabels) {
       if (placedLabels >= GALAXY_CONFIG.maxLabelsOnMap) break;
-      if (buf.tryPlaceLabel(lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
+      if (placeMapLabelWithMargin(buf, lb.col, lb.row, lb.text, lb.fg, innerX, innerY, x1, y1)) {
         placedLabels++;
       }
     }
 
     this.drawSelectionBracketsOnMap(buf, rects);
-    renderAxisGizmo3D(buf, cam, innerX + 1, Math.max(innerY + 10, y1 - 8));
   }
 
   private renderLightShadowGuide3D(

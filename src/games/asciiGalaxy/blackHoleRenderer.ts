@@ -1,6 +1,7 @@
 import type { AsciiDepthBuffer } from './camera3d';
 import type { AsciiCellBuffer } from './cellRenderer';
-import { BLACK_HOLE_CONFIG, VGA, type VgaColor } from './config';
+import { BLACK_HOLE_CONFIG, type MapDetailMode, VGA, type VgaColor } from './config';
+import { lookupSubSample3x2Glyph, solveBlockCell3x2 } from './detailRenderer';
 
 /**
  * ============================================================================
@@ -625,6 +626,8 @@ export interface BlackHoleRenderParams {
   isInteracting: boolean; // True while actively dragging camera -> use half-res
   timeSinceInteractionSec: number;
   depthBuf?: { db: AsciiDepthBuffer; baseDepth: number; unitsPerRs: number };
+  detailMode?: MapDetailMode;
+  visibilityBoost?: number;
 }
 
 /**
@@ -762,6 +765,8 @@ export class BlackHoleRenderCache {
   private lastCompleted: BhGeodesicPatch | null = null;
   private readyDirty = false;
   private worker: Worker | null = null;
+  private lastResultTsMs = 0;
+  public lastTemplateCacheHit = false;
   private readonly maxEntries = 36;
 
   constructor() {
@@ -772,6 +777,14 @@ export class BlackHoleRenderCache {
     if (!this.worker) {
       this.initWorker();
     }
+  }
+
+  public get inFlightCount(): number {
+    return this.inFlight.size;
+  }
+
+  public get lastResultAgeSec(): number | null {
+    return this.lastResultTsMs > 0 ? (Date.now() - this.lastResultTsMs) / 1000 : null;
   }
 
   private initWorker(): void {
@@ -786,6 +799,7 @@ export class BlackHoleRenderCache {
         this.inFlight.delete(patch.key);
         this.store(patch);
         this.lastCompleted = patch;
+        this.lastResultTsMs = Date.now();
         this.readyDirty = true;
       };
       this.worker.onerror = () => {
@@ -836,10 +850,10 @@ export class BlackHoleRenderCache {
       return this.lastCompleted;
     }
 
-    // Either no Web Worker (Node test / fallback) or interactive drag requesting immediate half-res
     const patch = traceBlackHolePatch(req);
     this.store(patch);
     this.lastCompleted = patch;
+    this.lastResultTsMs = Date.now();
     return patch;
   }
 
@@ -852,6 +866,7 @@ export class BlackHoleRenderCache {
       const patch = traceBlackHolePatch(req);
       this.store(patch);
       this.lastCompleted = patch;
+      this.lastResultTsMs = Date.now();
       this.readyDirty = true;
     }
   }
@@ -866,8 +881,13 @@ export class BlackHoleRenderCache {
   }
 }
 
-export function buildGeodesicRequest(p: BlackHoleRenderParams, step: number): BhGeodesicRequest {
-  const qSpan = Math.round(p.viewSpanRs * 100);
+export function buildGeodesicRequest(
+  p: BlackHoleRenderParams,
+  step: number,
+  effectiveViewSpanRs?: number
+): BhGeodesicRequest {
+  const span = effectiveViewSpanRs ?? p.viewSpanRs;
+  const qSpan = Math.round(span * 100);
   const qYaw = p.is3D ? Math.round(p.yawDeg * 4) : 0;
   const qPitch = p.is3D ? Math.round(p.pitchDeg * 4) : 900;
   const qCenterCol = Math.round(p.centerCol * 2);
@@ -882,7 +902,7 @@ export function buildGeodesicRequest(p: BlackHoleRenderParams, step: number): Bh
     step,
     centerCol: p.centerCol,
     centerRow: p.centerRow,
-    viewSpanRs: p.viewSpanRs,
+    viewSpanRs: span,
     cellAspect: p.cellAspect,
     is3D: p.is3D,
     perspective: p.perspective,
@@ -897,29 +917,172 @@ export function buildGeodesicRequest(p: BlackHoleRenderParams, step: number): Bh
 }
 
 /**
+ * Builds a 64x64 orientation-quantized template request for medium-scale black holes (~3..8 cells)
+ * so zoom/pan reuses the cached template and only re-traces on > ~3 deg orientation changes.
+ */
+export function buildOrientationTemplateRequest(p: BlackHoleRenderParams): BhGeodesicRequest {
+  const sz = BLACK_HOLE_CONFIG.templateSize;
+  const qDeg = BLACK_HOLE_CONFIG.templateOrientDeg;
+  const qYaw = p.is3D ? Math.round(p.yawDeg / qDeg) : 0;
+  const qPitch = p.is3D ? Math.round(p.pitchDeg / qDeg) : Math.round(90 / qDeg);
+  const qIncl = Math.round(p.inclinationDeg / qDeg);
+  const templateSpanRs = BLACK_HOLE_CONFIG.discOuterRs * 2.3;
+  const key = `bhtpl|${sz}x${sz}|3d${p.is3D ? 1 : 0}|y${qYaw}|x${qPitch}|i${qIncl}|d${p.hasAccretionDisc ? 1 : 0}`;
+
+  return {
+    key,
+    cols: sz,
+    rows: sz,
+    step: 1,
+    centerCol: sz * 0.5,
+    centerRow: sz * 0.5,
+    viewSpanRs: templateSpanRs,
+    cellAspect: 1.0, // Square template normalized in Rs, stretched via p.cellAspect during blit
+    is3D: p.is3D,
+    perspective: false,
+    focalCells: p.focalCells,
+    inclinationDeg: p.inclinationDeg,
+    basisR: p.basisR,
+    basisU: p.basisU,
+    basisE: p.basisE,
+    discInnerRs: BLACK_HOLE_CONFIG.discInnerRs,
+    discOuterRs: BLACK_HOLE_CONFIG.discOuterRs,
+  };
+}
+
+const BH_RAMP_COLORS: readonly VgaColor[] = [
+  VGA.WHITE,
+  VGA.YELLOW,
+  VGA.BROWN,
+  VGA.RED,
+  VGA.LIGHT_GRAY,
+  VGA.DARK_GRAY,
+];
+
+let tmpBhW = 0;
+let tmpBhH = 0;
+let tmpBhLum = new Float32Array(0);
+let tmpBhFg = new Uint8Array(0);
+let tmpBhCap = new Uint8Array(0);
+let tmpBhDepth = new Float32Array(0);
+
+function ensureBhScratch(w: number, h: number): void {
+  const n = w * h;
+  if (w !== tmpBhW || h !== tmpBhH || tmpBhLum.length < n) {
+    tmpBhW = w;
+    tmpBhH = h;
+    tmpBhLum = new Float32Array(n);
+    tmpBhFg = new Uint8Array(n);
+    tmpBhCap = new Uint8Array(n);
+    tmpBhDepth = new Float32Array(n);
+  } else {
+    tmpBhLum.fill(0, 0, n);
+    tmpBhCap.fill(0, 0, n);
+  }
+}
+
+/**
  * Renders the Schwarzschild black hole shadow, relativistic accretion disc,
- * lensed background star arcs / Einstein ring, and optional [K] jets
- * directly onto the screen cell grid.
+ * lensed background star arcs / Einstein ring, optional [K] jets, 64x64 cached
+ * template (~3..8 cells), and 3x2 HIGH/BLOCK detail directly onto the cell grid.
  */
 export function renderBlackHole(
   buf: AsciiCellBuffer,
   cache: BlackHoleRenderCache,
   params: BlackHoleRenderParams
 ): void {
+  const boost = params.visibilityBoost ?? BLACK_HOLE_CONFIG.visibilityBoost;
+  const effSpanRs = params.viewSpanRs / Math.max(0.1, boost);
+  if (!Number.isFinite(effSpanRs) || effSpanRs <= 0 || params.cols <= 0 || params.rows <= 0) {
+    return;
+  }
+
+  const rsPerCol = effSpanRs / Math.max(1, params.cols);
+  const shadowDiamCells = (2 * Math.sqrt(27)) / rsPerCol;
+  const ox = params.originCol ?? 0;
+  const oy = params.originRow ?? 0;
+
+  // Tier 1 (< ~3 cells): compact marker fallback
+  if (shadowDiamCells < BLACK_HOLE_CONFIG.subCellDiameterThresholdCells) {
+    const cx = Math.round(ox + params.centerCol);
+    const cy = Math.round(oy + params.centerRow);
+    buf.putClipped(cx, cy, '@', VGA.WHITE, VGA.BLACK, ox, oy, ox + params.cols, oy + params.rows);
+    buf.putClipped(cx - 1, cy, 'o', VGA.YELLOW, VGA.BLACK, ox, oy, ox + params.cols, oy + params.rows);
+    buf.putClipped(cx + 1, cy, 'o', VGA.BROWN, VGA.BLACK, ox, oy, ox + params.cols, oy + params.rows);
+    return;
+  }
+
+  // Tier 2 (3 .. ~8 cells): 64x64 cached orientation template
+  if (shadowDiamCells < BLACK_HOLE_CONFIG.fullResThresholdCells) {
+    const tplReq = buildOrientationTemplateRequest(params);
+    const cachedHit = cache.getCachedOnly(tplReq.key);
+    cache.lastTemplateCacheHit = cachedHit !== null;
+    const tpl = cachedHit ?? cache.getPatch(tplReq, true);
+    if (!tpl) return;
+
+    const extentRs = tpl.viewSpanRs * 0.5;
+    const extentCols = extentRs / rsPerCol + 2;
+    const minC = Math.max(0, Math.floor(params.centerCol - extentCols));
+    const maxC = Math.min(params.cols - 1, Math.ceil(params.centerCol + extentCols));
+    const minR = Math.max(0, Math.floor(params.centerRow - extentCols / params.cellAspect));
+    const maxR = Math.min(params.rows - 1, Math.ceil(params.centerRow + extentCols / params.cellAspect));
+    const tplRsPerCell = tpl.viewSpanRs / tpl.gridCols;
+
+    for (let r = minR; r <= maxR; r++) {
+      const dstR = oy + r;
+      if (dstR < 0 || dstR >= buf.rows) continue;
+      const yRs = (params.centerRow - r) * params.cellAspect * rsPerCol;
+      const tr = Math.round(tpl.centerRow - yRs / tplRsPerCell);
+      if (tr < 0 || tr >= tpl.gridRows) continue;
+
+      for (let c = minC; c <= maxC; c++) {
+        const dstC = ox + c;
+        if (dstC < 0 || dstC >= buf.cols) continue;
+        const xRs = (c - params.centerCol) * rsPerCol;
+        const tc = Math.round(tpl.centerCol + xRs / tplRsPerCell);
+        if (tc < 0 || tc >= tpl.gridCols) continue;
+
+        const tIdx = tr * tpl.gridCols + tc;
+        const isCap = tpl.captured[tIdx] === 1;
+        const disc = shadeDiscFromHits(
+          tpl,
+          tIdx,
+          params.hasAccretionDisc,
+          params.discPhaseRad,
+          params.discSteadyBlend,
+          params.flatColorMode
+        );
+        if (disc.visible) {
+          buf.put(dstC, dstR, disc.ch, disc.fg, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth + 1);
+          }
+        } else if (isCap) {
+          buf.put(dstC, dstR, ' ', VGA.BLACK, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  cache.lastTemplateCacheHit = false;
   const wantHalfRes =
     params.isInteracting || params.timeSinceInteractionSec < BLACK_HOLE_CONFIG.halfResHoldSec;
 
-  const fullReq = buildGeodesicRequest(params, 1);
+  const fullReq = buildGeodesicRequest(params, 1, effSpanRs);
   let patch = wantHalfRes ? cache.getCachedOnly(fullReq.key) : cache.getPatch(fullReq, false);
 
   if (!patch || (!wantHalfRes && patch.key !== fullReq.key)) {
     if (wantHalfRes) {
-      const halfReq = buildGeodesicRequest(params, 2);
+      const halfReq = buildGeodesicRequest(params, 2, effSpanRs);
       patch = cache.getPatch(halfReq, true);
     } else if (!patch) {
-      // First frame before worker completes: compute synchronous half-res immediately
-      // and let the queued full-res worker upgrade seamlessly.
-      const halfReq = buildGeodesicRequest(params, 2);
+      const halfReq = buildGeodesicRequest(params, 2, effSpanRs);
       patch = cache.getPatch(halfReq, true);
       cache.requestUpgrade(fullReq);
     } else if (patch.step > 1 || patch.cols !== params.cols || patch.rows !== params.rows) {
@@ -929,9 +1092,9 @@ export function renderBlackHole(
 
   if (!patch) return;
 
-  const includeOptAxis = !params.hasAccretionDisc || params.viewSpanRs < 45;
+  const includeOptAxis = !params.hasAccretionDisc || effSpanRs < 45;
   const bgKey = `${params.bhId}|${includeOptAxis ? 1 : 0}`;
-  const rsPerCol = params.viewSpanRs / Math.max(1, params.cols);
+  const patchRsPerCol = patch.viewSpanRs / Math.max(1, patch.cols);
   if (patch.cachedBgKey !== bgKey || !patch.cachedBgScore) {
     const bgStars = getBackgroundStars(params.bhId, patch.camE, includeOptAxis);
     const starSigma = 0.022;
@@ -940,12 +1103,12 @@ export function renderBlackHole(
     const scores = new Float32Array(patch.gridCols * patch.gridRows);
     for (let gr = 0; gr < patch.gridRows; gr++) {
       const row = gr * patch.step + (patch.step > 1 ? 0.5 : 0);
-      const yOffRs = (params.centerRow - row) * params.cellAspect * rsPerCol;
+      const yOffRs = (patch.centerRow - row) * params.cellAspect * patchRsPerCol;
       for (let gc = 0; gc < patch.gridCols; gc++) {
         const gIdx = gr * patch.gridCols + gc;
         if (patch.captured[gIdx] === 1) continue;
         const col = gc * patch.step + (patch.step > 1 ? 0.5 : 0);
-        const xOffRs = (col - params.centerCol) * rsPerCol;
+        const xOffRs = (col - patch.centerCol) * patchRsPerCol;
         const oIdx = gIdx * 3;
         let sx = patch.outDir[oIdx]! + (xOffRs * patch.camR.x + yOffRs * patch.camU.x) / dSrcRs;
         let sy = patch.outDir[oIdx + 1]! + (xOffRs * patch.camR.y + yOffRs * patch.camU.y) / dSrcRs;
@@ -973,6 +1136,7 @@ export function renderBlackHole(
     patch.cachedBgKey = bgKey;
     patch.cachedBgScore = scores;
   }
+
   const bgScores = patch.cachedBgScore!;
   const pole = patch.poleWorld;
   const poleScreenR = dot3(pole, patch.camR);
@@ -982,24 +1146,35 @@ export function renderBlackHole(
   const jetDirU = poleSinProj > 1e-4 ? poleScreenU / poleSinProj : 1;
   const jetTan = Math.tan(BLACK_HOLE_CONFIG.jetHalfAngleDeg * DEG_TO_RAD);
 
-  const ox = params.originCol ?? 0;
-  const oy = params.originRow ?? 0;
+  const detailMode: MapDetailMode = params.detailMode ?? 'STANDARD';
+  const useSubDetail = !wantHalfRes && detailMode !== 'STANDARD' && patch.step === 1;
+  if (useSubDetail) {
+    ensureBhScratch(params.cols, params.rows);
+  }
+
+  // Also map coordinates cleanly even if `patch` came from `lastCompleted` at slightly shifted center/span
+  const scaleMatch = patch.cols === params.cols && patch.rows === params.rows && Math.abs(patch.viewSpanRs - effSpanRs) < 0.01;
 
   for (let r = 0; r < params.rows; r++) {
-    const gr = Math.min(patch.gridRows - 1, Math.floor(r / patch.step));
-    const yOffRs = (params.centerRow - r) * params.cellAspect * rsPerCol;
     const dstR = oy + r;
     if (dstR < 0 || dstR >= buf.rows) continue;
+    const yOffRs = (params.centerRow - r) * params.cellAspect * rsPerCol;
+    const srcR = scaleMatch
+      ? r
+      : clamp(Math.round(patch.centerRow - yOffRs / (params.cellAspect * patchRsPerCol)), 0, patch.rows - 1);
+    const gr = Math.min(patch.gridRows - 1, Math.floor(srcR / patch.step));
 
     for (let c = 0; c < params.cols; c++) {
       const dstC = ox + c;
       if (dstC < 0 || dstC >= buf.cols) continue;
-
-      const gc = Math.min(patch.gridCols - 1, Math.floor(c / patch.step));
+      const xOffRs = (c - params.centerCol) * rsPerCol;
+      const srcC = scaleMatch
+        ? c
+        : clamp(Math.round(patch.centerCol + xOffRs / patchRsPerCol), 0, patch.cols - 1);
+      const gc = Math.min(patch.gridCols - 1, Math.floor(srcC / patch.step));
       const gIdx = gr * patch.gridCols + gc;
       const isCaptured = patch.captured[gIdx] === 1;
 
-      // Crisp 1-cell photon ring along the geodesic-integrated capture boundary (b ≈ b_crit ≈ 2.6 Rs)
       const isShadowRim =
         params.hasAccretionDisc &&
         !isCaptured &&
@@ -1017,44 +1192,54 @@ export function renderBlackHole(
         params.flatColorMode
       );
 
-      if (isShadowRim && (disc.isPhotonRing || patch.hitCount[gIdx]! >= 1 || patch.bRs[gIdx]! < 4.5)) {
-        buf.put(dstC, dstR, '@', VGA.WHITE, VGA.BLACK);
-        if (params.depthBuf) {
-          const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
-          params.depthBuf.db.zBuf[zIdx] = Math.max(
-            params.depthBuf.db.zBuf[zIdx]!,
-            params.depthBuf.baseDepth + 1
-          );
+      if (useSubDetail) {
+        const sIdx = r * params.cols + c;
+        if (isShadowRim && (disc.isPhotonRing || patch.hitCount[gIdx]! >= 1 || patch.bRs[gIdx]! < 4.5)) {
+          tmpBhLum[sIdx] = 1.0;
+          tmpBhFg[sIdx] = VGA.WHITE;
+          tmpBhDepth[sIdx] = 1;
+          continue;
         }
-        continue;
+        if (disc.visible) {
+          tmpBhLum[sIdx] = disc.intensity;
+          tmpBhFg[sIdx] = disc.fg;
+          tmpBhDepth[sIdx] = 1;
+          continue;
+        }
+        if (isCaptured) {
+          tmpBhCap[sIdx] = 1;
+          continue;
+        }
+      } else {
+        if (isShadowRim && (disc.isPhotonRing || patch.hitCount[gIdx]! >= 1 || patch.bRs[gIdx]! < 4.5)) {
+          buf.put(dstC, dstR, '@', VGA.WHITE, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth + 1);
+          }
+          continue;
+        }
+
+        if (disc.visible) {
+          buf.put(dstC, dstR, disc.ch, disc.fg, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth + 1);
+          }
+          continue;
+        }
+
+        if (isCaptured) {
+          buf.put(dstC, dstR, ' ', VGA.BLACK, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth);
+          }
+          continue;
+        }
       }
 
-      if (disc.visible) {
-        buf.put(dstC, dstR, disc.ch, disc.fg, VGA.BLACK);
-        if (params.depthBuf) {
-          const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
-          params.depthBuf.db.zBuf[zIdx] = Math.max(
-            params.depthBuf.db.zBuf[zIdx]!,
-            params.depthBuf.baseDepth + 1
-          );
-        }
-        continue;
-      }
-
-      // Rays falling into the event horizon with no foreground disc emission: true black shadow
-      if (isCaptured) {
-        buf.put(dstC, dstR, ' ', VGA.BLACK, VGA.BLACK);
-        if (params.depthBuf) {
-          const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
-          params.depthBuf.db.zBuf[zIdx] = Math.max(
-            params.depthBuf.db.zBuf[zIdx]!,
-            params.depthBuf.baseDepth
-          );
-        }
-        continue;
-      }
-
-      // Escaped ray outside horizon: read memoized lensed celestial starfield score
+      // Lensed stars & relativistic jets stay crisp whole-cell
       const bVal = patch.bRs[gIdx]!;
       const bestStar = bgScores[gIdx]!;
 
@@ -1073,16 +1258,13 @@ export function renderBlackHole(
         continue;
       }
 
-      // Optional [K] relativistic jets: two narrow dim cyan cones perpendicular to disc
       if (params.showJets && poleSinProj > 0.14) {
-        const xOffRs = (c - params.centerCol) * rsPerCol;
         const along = xOffRs * jetDirR + yOffRs * jetDirU;
         const absAlong = Math.abs(along);
         if (absAlong >= 2.8 && absAlong <= BLACK_HOLE_CONFIG.jetMaxRadiusRs) {
           const perp = Math.abs(xOffRs * -jetDirU + yOffRs * jetDirR);
           const halfConeWidth = Math.max(rsPerCol * 0.65, absAlong * jetTan);
           if (perp <= halfConeWidth) {
-            // Deterministic dotted jet texture using ':', '.', '·'
             const jHash = ((c * 73856093) ^ (r * 19349663)) >>> 0;
             const mod = jHash % 5;
             if (mod !== 0) {
@@ -1090,6 +1272,86 @@ export function renderBlackHole(
               const fg = params.flatColorMode ? VGA.LIGHT_GRAY : BLACK_HOLE_CONFIG.jetColor;
               buf.put(dstC, dstR, ch, fg, VGA.BLACK);
               continue;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 2 for HIGH / BLOCK disc & shadow rim reconstruction
+  if (useSubDetail) {
+    const subL = new Float32Array(6);
+    const subC: VgaColor[] = [0, 0, 0, 0, 0, 0];
+    const w = params.cols;
+    const h = params.rows;
+    const discRamp = params.flatColorMode ? [VGA.WHITE, VGA.LIGHT_GRAY] : BH_RAMP_COLORS;
+
+    for (let r = 0; r < h; r++) {
+      const dstR = oy + r;
+      if (dstR < 0 || dstR >= buf.rows) continue;
+      const upIdx = Math.max(0, r - 1) * w;
+      const midIdx = r * w;
+      const dnIdx = Math.min(h - 1, r + 1) * w;
+      for (let c = 0; c < w; c++) {
+        const dstC = ox + c;
+        if (dstC < 0 || dstC >= buf.cols) continue;
+        const idx = midIdx + c;
+        if (tmpBhCap[idx] === 1) {
+          buf.put(dstC, dstR, ' ', VGA.BLACK, VGA.BLACK);
+          if (params.depthBuf) {
+            const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+            params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth);
+          }
+          continue;
+        }
+
+        const cCen = tmpBhLum[idx]!;
+        const cL = c > 0 ? tmpBhLum[midIdx + c - 1]! : cCen;
+        const cR = c + 1 < w ? tmpBhLum[midIdx + c + 1]! : cCen;
+        const cU = tmpBhLum[upIdx + c]!;
+        const cD = tmpBhLum[dnIdx + c]!;
+        if (cCen <= 0.01 && cL <= 0.01 && cR <= 0.01 && cU <= 0.01 && cD <= 0.01) {
+          continue;
+        }
+
+        const fgCen = tmpBhFg[idx]! as VgaColor;
+        const fgL = (c > 0 && tmpBhLum[midIdx + c - 1]! > 0.01 ? tmpBhFg[midIdx + c - 1]! : fgCen) as VgaColor;
+        const fgR = (c + 1 < w && tmpBhLum[midIdx + c + 1]! > 0.01 ? tmpBhFg[midIdx + c + 1]! : fgCen) as VgaColor;
+        const fgU = (tmpBhLum[upIdx + c]! > 0.01 ? tmpBhFg[upIdx + c]! : fgCen) as VgaColor;
+        const fgD = (tmpBhLum[dnIdx + c]! > 0.01 ? tmpBhFg[dnIdx + c]! : fgCen) as VgaColor;
+
+        subL[0] = (cCen * 2 + cL + cU) * 0.25;
+        subL[1] = (cCen * 3 + cU) * 0.25;
+        subL[2] = (cCen * 2 + cR + cU) * 0.25;
+        subL[3] = (cCen * 2 + cL + cD) * 0.25;
+        subL[4] = (cCen * 3 + cD) * 0.25;
+        subL[5] = (cCen * 2 + cR + cD) * 0.25;
+
+        if (detailMode === 'BLOCK') {
+          subC[0] = subL[0]! > 0.04 ? (cL > cCen ? fgL : cCen > 0.01 ? fgCen : fgU) : VGA.BLACK;
+          subC[1] = subL[1]! > 0.04 ? (cCen > 0.01 ? fgCen : fgU) : VGA.BLACK;
+          subC[2] = subL[2]! > 0.04 ? (cR > cCen ? fgR : cCen > 0.01 ? fgCen : fgU) : VGA.BLACK;
+          subC[3] = subL[3]! > 0.04 ? (cL > cCen ? fgL : cCen > 0.01 ? fgCen : fgD) : VGA.BLACK;
+          subC[4] = subL[4]! > 0.04 ? (cCen > 0.01 ? fgCen : fgD) : VGA.BLACK;
+          subC[5] = subL[5]! > 0.04 ? (cR > cCen ? fgR : cCen > 0.01 ? fgCen : fgD) : VGA.BLACK;
+
+          const blk = solveBlockCell3x2(subC, subL, discRamp, true);
+          if (blk.ch !== ' ' || blk.fg !== VGA.BLACK || blk.bg !== VGA.BLACK) {
+            buf.put(dstC, dstR, blk.ch, blk.fg, blk.bg);
+            if (params.depthBuf) {
+              const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+              params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth + 1);
+            }
+          }
+        } else {
+          const ch = lookupSubSample3x2Glyph(subL[0]!, subL[1]!, subL[2]!, subL[3]!, subL[4]!, subL[5]!);
+          if (ch !== ' ') {
+            const fg = cCen > 0.01 ? fgCen : fgL || fgR || fgU || fgD || VGA.RED;
+            buf.put(dstC, dstR, ch, fg, VGA.BLACK);
+            if (params.depthBuf) {
+              const zIdx = dstR * params.depthBuf.db.buf.cols + dstC;
+              params.depthBuf.db.zBuf[zIdx] = Math.max(params.depthBuf.db.zBuf[zIdx]!, params.depthBuf.baseDepth + 1);
             }
           }
         }

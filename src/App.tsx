@@ -338,7 +338,7 @@ export default function App() {
     syncDataset(launcher.mode, launcher.activeGame?.id ?? null);
 
     const handleGlobalKey = (e: KeyboardEvent): void => {
-      if (e.code === 'F2' && launcher.mode !== 'standby') {
+      if (e.code === 'F2' && launcher.mode !== 'standby' && launcher.activeGame?.id !== 'asciigalaxy') {
         e.preventDefault();
         togglePhosphor();
         if (systemSettings.keyClickEnabled) {

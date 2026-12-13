@@ -1,4 +1,4 @@
-import { buildSurfaceMap128x64, type SurfaceBodyDescriptor } from './planetSurface';
+import { buildSurfaceMap256x128, type SurfaceBodyDescriptor } from './planetSurface';
 
 export interface SurfaceWorkerRequest {
   key: string;
@@ -17,7 +17,7 @@ export interface SurfaceWorkerResponse {
 
 self.onmessage = (ev: MessageEvent<SurfaceWorkerRequest>) => {
   const { key, desc } = ev.data;
-  const map = buildSurfaceMap128x64(desc);
+  const map = buildSurfaceMap256x128(desc);
   const res: SurfaceWorkerResponse = {
     key,
     width: map.width,
