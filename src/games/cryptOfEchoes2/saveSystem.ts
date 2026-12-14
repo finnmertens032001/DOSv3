@@ -4,6 +4,7 @@ import {
   GAME2_CONFIG,
   PLAYER_COLOR_SWATCHES,
   PLAYER_SYMBOLS,
+  type LayoutMode,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -93,6 +94,7 @@ export interface SaveDataV1 {
   mapLeftAt?: Record<string, number>;
   visitSeed: number;
   slainCount: number;
+  layoutMode?: LayoutMode;
   savedAt: number;
 }
 
@@ -266,3 +268,29 @@ export function clearSaveData(): void {
     // ignore storage errors
   }
 }
+
+export function loadSavedLayoutMode(): LayoutMode {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(GAME2_CONFIG.layoutStorageKey);
+      if (raw === 'viewMain' || raw === 'mapMain') return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  const fallback = memoryFallback.get(GAME2_CONFIG.layoutStorageKey);
+  if (fallback === 'viewMain' || fallback === 'mapMain') return fallback;
+  return GAME2_CONFIG.defaultLayoutMode;
+}
+
+export function saveLayoutMode(mode: LayoutMode): void {
+  memoryFallback.set(GAME2_CONFIG.layoutStorageKey, mode);
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(GAME2_CONFIG.layoutStorageKey, mode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
