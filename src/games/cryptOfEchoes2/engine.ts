@@ -9,7 +9,6 @@ import {
   RESPAWN_MONSTERS_ON_MAP_REENTRY,
   RESPAWN_TIMER_MINUTES,
   getPlayerColorSwatch,
-  type LayoutMode,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -52,12 +51,10 @@ import {
 import {
   deserializeFloorStates,
   hasSaveData,
-  loadSavedLayoutMode,
   needsProfileMigration,
   normalizePlayerColorId,
   normalizePlayerSymbol,
   readSaveData,
-  saveLayoutMode,
   serializeFloorStates,
   writeSaveData,
   type QuestProgressRecord,
@@ -87,8 +84,7 @@ export type ScreenMode =
   | 'invScreen'
   | 'journalScreen'
   | 'helpScreen'
-  | 'deathScreen'
-  | 'optionsScreen';
+  | 'deathScreen';
 
 export type TownSubMode = 'menu' | 'blacksmith' | 'alchemist' | 'guild' | 'inn';
 export type CharCreateMode = 'new' | 'migrate' | 'restyle';
@@ -223,26 +219,10 @@ export class CryptOfEchoes2Core {
   public invFocus: 'bag' | 'equipped' = 'bag';
   public invEquipCursor = 0;
   public journalCursor = 0;
-  public optionsCursor = 0;
-  public layoutMode: LayoutMode = loadSavedLayoutMode();
 
   public logs: string[] = [];
   private pendingSounds: string[] = [];
   private pendingFlash: { intensity: number; rgb: [number, number, number] | null } | null = null;
-
-  public toggleLayoutMode(): void {
-    this.layoutMode = this.layoutMode === 'mapMain' ? 'viewMain' : 'mapMain';
-    saveLayoutMode(this.layoutMode);
-    if (this.screen !== 'title' && this.screen !== 'charCreate') {
-      this.autosave();
-    }
-    this.queueSound('select');
-    const label = this.layoutMode === 'mapMain' ? 'MAP MAIN' : 'VIEW MAIN';
-    this.addLog(`LAYOUT: ${label}`);
-    if (this.townLocation === 'inn' || this.screen === 'town') {
-      this.townNotice = `Layout set to: ${label}`;
-    }
-  }
 
   constructor(autoStartTown = false) {
     this.saveExists = hasSaveData();
@@ -529,10 +509,6 @@ export class CryptOfEchoes2Core {
     this.portalTimer = 0;
     this.dyingMonsters = [];
     this.skillMenuOpen = false;
-    if (data.layoutMode) {
-      this.layoutMode = data.layoutMode;
-      saveLayoutMode(this.layoutMode);
-    }
     this.logs = ['Save restored.'];
 
     if (!this.hasProfile) {
@@ -588,7 +564,6 @@ export class CryptOfEchoes2Core {
       mapLeftAt: { ...this.mapLeftAt },
       visitSeed: this.visitSeed,
       slainCount: this.slainCount,
-      layoutMode: this.layoutMode,
       savedAt: Date.now(),
     };
     writeSaveData(payload);
@@ -902,8 +877,7 @@ export class CryptOfEchoes2Core {
       this.screen === 'charScreen' ||
       this.screen === 'invScreen' ||
       this.screen === 'journalScreen' ||
-      this.screen === 'fullMap' ||
-      this.screen === 'optionsScreen'
+      this.screen === 'fullMap'
     ) {
       this.screen = this.returnScreen;
       this.queueSound('menuMove');
@@ -944,15 +918,8 @@ export class CryptOfEchoes2Core {
     this.townLocation = 'square';
   }
 
-  public openSubScreen(
-    target:
-      | 'mapSelect'
-      | 'charScreen'
-      | 'invScreen'
-      | 'journalScreen'
-      | 'helpScreen'
-      | 'fullMap'
-      | 'optionsScreen'
+  private openSubScreen(
+    target: 'mapSelect' | 'charScreen' | 'invScreen' | 'journalScreen' | 'helpScreen' | 'fullMap'
   ): void {
     if (this.screen === 'town' || this.screen === 'dungeon') {
       this.returnScreen = this.screen;
@@ -969,8 +936,6 @@ export class CryptOfEchoes2Core {
       this.invCursor = Math.min(this.invCursor, Math.max(0, this.inventory.length - 1));
     } else if (target === 'journalScreen') {
       this.journalCursor = 0;
-    } else if (target === 'optionsScreen') {
-      this.optionsCursor = 0;
     }
     this.skillMenuOpen = false;
     this.screen = target;
@@ -1068,16 +1033,11 @@ export class CryptOfEchoes2Core {
       case 'dungeon':
         this.updateDungeon(input);
         return;
-      case 'optionsScreen':
-        this.updateOptionsScreen(input);
-        return;
     }
   }
 
   private updateTitle(input: InputState): void {
-    const options = this.saveExists
-      ? ['continue', 'new', 'options', 'help']
-      : ['new', 'options', 'help'];
+    const options = this.saveExists ? ['continue', 'new', 'help'] : ['new', 'help'];
     if (input.has('up')) {
       this.titleCursor = (this.titleCursor + options.length - 1) % options.length;
       this.queueSound('menuMove');
@@ -1091,42 +1051,14 @@ export class CryptOfEchoes2Core {
         if (!this.loadFromSave()) this.startNewGame(true);
       } else if (choice === 'new') {
         this.startNewGame(true);
-      } else if (choice === 'options') {
-        this.openSubScreen('optionsScreen');
       } else {
         this.returnScreen = 'town';
         this.screen = 'helpScreen';
       }
-    } else if (input.wasCodeJustPressed('KeyO')) {
-      this.openSubScreen('optionsScreen');
-    } else if (input.wasCodeJustPressed('KeyV')) {
-      this.toggleLayoutMode();
     } else if (input.wasCodeJustPressed('KeyH') || input.wasCodeJustPressed('F1')) {
       this.returnScreen = 'town';
       this.screen = 'helpScreen';
       this.queueSound('menuMove');
-    }
-  }
-
-  private updateOptionsScreen(input: InputState): void {
-    if (
-      input.wasCodeJustPressed('Escape') ||
-      input.wasCodeJustPressed('Backspace') ||
-      input.wasCodeJustPressed('KeyO')
-    ) {
-      this.screen = this.returnScreen;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (
-      input.wasCodeJustPressed('KeyV') ||
-      input.has('confirm') ||
-      input.has('left') ||
-      input.has('right') ||
-      input.wasCodeJustPressed('Space')
-    ) {
-      this.toggleLayoutMode();
-      return;
     }
   }
 
@@ -1295,14 +1227,6 @@ export class CryptOfEchoes2Core {
       }
       if (input.wasCodeJustPressed('KeyJ')) {
         this.openSubScreen('journalScreen');
-        return;
-      }
-      if (input.wasCodeJustPressed('KeyV')) {
-        this.toggleLayoutMode();
-        return;
-      }
-      if (input.wasCodeJustPressed('KeyO')) {
-        this.openSubScreen('optionsScreen');
         return;
       }
       if (input.wasCodeJustPressed('KeyH') || input.wasCodeJustPressed('F1')) {
@@ -1474,17 +1398,13 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyV')) {
-      this.toggleLayoutMode();
-      return;
-    }
     if (input.has('up')) {
-      this.innCursor = (this.innCursor + 3) % 4;
+      this.innCursor = (this.innCursor + 2) % 3;
       this.queueSound('menuMove');
       return;
     }
     if (input.has('down')) {
-      this.innCursor = (this.innCursor + 1) % 4;
+      this.innCursor = (this.innCursor + 1) % 3;
       this.queueSound('menuMove');
       return;
     }
@@ -1511,8 +1431,6 @@ export class CryptOfEchoes2Core {
       } else if (idx === 1) {
         this.queueSound('select');
         this.openCharCreate('restyle');
-      } else if (idx === 2) {
-        this.toggleLayoutMode();
       } else {
         this.exitTownBuildingMenu();
         this.queueSound('menuMove');
@@ -1522,7 +1440,6 @@ export class CryptOfEchoes2Core {
     if (input.has('num1')) choose(0);
     else if (input.has('num2')) choose(1);
     else if (input.has('num3')) choose(2);
-    else if (input.has('num4')) choose(3);
     else if (input.has('confirm')) choose(this.innCursor);
   }
 
@@ -1985,14 +1902,6 @@ export class CryptOfEchoes2Core {
     }
     if (input.wasCodeJustPressed('KeyH') || input.wasCodeJustPressed('F1')) {
       this.openSubScreen('helpScreen');
-      return;
-    }
-    if (input.wasCodeJustPressed('KeyV')) {
-      this.toggleLayoutMode();
-      return;
-    }
-    if (input.wasCodeJustPressed('KeyO')) {
-      this.openSubScreen('optionsScreen');
       return;
     }
     if (input.wasCodeJustPressed('KeyT')) {

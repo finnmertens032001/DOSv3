@@ -26,14 +26,7 @@ import { CryptOfEchoes2Core, DX, DY } from './engine';
 import { CryptOfEchoes2Game } from './game';
 import { generateFloorState } from './mapGen';
 import { renderCryptOfEchoes2 } from './renderer';
-import { SMALL_VIEWPORT } from './renderer3d';
-import {
-  clearSaveData,
-  hasSaveData,
-  loadSavedLayoutMode,
-  saveLayoutMode,
-  writeSaveData,
-} from './saveSystem';
+import { clearSaveData, hasSaveData, writeSaveData } from './saveSystem';
 
 function makeInput(actions: InputAction[] = [], codes: string[] = []): InputState {
   const actSet = new Set<InputAction>(actions);
@@ -381,7 +374,7 @@ test('Dungeon movement, room reveal, compass, dying frame, [TAB] full map, and f
   const grid = new CharGrid();
   renderCryptOfEchoes2(grid, core);
   const fullText = gridText(grid);
-  assert.ok(fullText.includes('VIEW ['));
+  assert.ok(fullText.includes('ROOM VIEW [') || fullText.includes('CORRIDOR VIEW ['));
   assert.ok(fullText.includes('AUTOMAP'));
   assert.ok(fullText.includes('STATUS'));
   assert.ok(fullText.includes('CHRONICLE'));
@@ -495,7 +488,6 @@ test('FIX 1: Tile-accurate 3D view handles (a) rooms all 4 facings, (b) corridor
   core.floorStates[core.floorKey(core.currentMapConfig.id, 1)] = roomFloor;
   core.screen = 'dungeon';
   core.returnScreen = 'dungeon';
-  core.layoutMode = 'viewMain';
   core.transition.active = false;
 
   for (const facing of [0, 1, 2, 3] as const) {
@@ -857,21 +849,8 @@ test('Cracked Seal and themed TRINKET junk loot: floor spawns, Chronicle log, In
   core.playerPos = { x: px, y: py, facing: 0 };
   core.transition.active = false;
   const grid = new CharGrid();
-  core.layoutMode = 'mapMain';
-  renderCryptOfEchoes2(grid, core);
-  const smallVpText = Array.from({ length: SMALL_VIEWPORT.viewH }, (_, r) => {
-    let row = '';
-    for (let c = 0; c < SMALL_VIEWPORT.viewW; c++) {
-      row += grid.get(SMALL_VIEWPORT.vpX + 1 + c, SMALL_VIEWPORT.vpY + 1 + r)?.char ?? ' ';
-    }
-    return row;
-  }).join('\n');
-  assert.ok(smallVpText.includes('o'), 'Expected small flat glyph o in compact 3D view');
-
-  core.layoutMode = 'viewMain';
   renderCryptOfEchoes2(grid, core);
   assert.ok(viewportRowSlice(grid, 15).includes('o'), 'Expected small flat glyph o on dungeon floor');
-  core.layoutMode = 'mapMain';
 
   const bagBefore = core.inventory.length;
   core.update(makeInput(['up']), 0.016);
@@ -939,275 +918,5 @@ test('Cracked Seal and themed TRINKET junk loot: floor spawns, Chronicle log, In
   core.update(makeInput(['confirm'], ['Enter']), 0.016);
   assert.equal(core.gold, goldBeforeCoin + coin.value);
 });
-
-test('Layout Swap: MAP MAIN default, VIEW MAIN toggle [V], OPTIONS screen, persistence, and no overlap', () => {
-  clearSaveData();
-  saveLayoutMode('mapMain');
-
-  const core = new CryptOfEchoes2Core(true);
-  assert.equal(core.layoutMode, 'mapMain');
-
-  const grid = new CharGrid();
-  const rowText = (y: number, x0 = 0, x1 = 79): string => {
-    let out = '';
-    for (let x = x0; x <= x1; x++) out += grid.get(x, y)?.char ?? ' ';
-    return out;
-  };
-
-  // 1. Town in MAP MAIN: Left box (x=1..48) = TOWN MAP, Right Top (x=50..78) = EMBERFALL PLAZA, Middle = STATUS, Bottom = CHRONICLE
-  renderCryptOfEchoes2(grid, core);
-  const townTopBorder = rowText(1);
-  assert.ok(townTopBorder.slice(1, 49).includes('TOWN MAP'), 'Expected TOWN MAP on left in MAP MAIN');
-  assert.ok(townTopBorder.slice(50, 79).includes('EMBERFALL'), 'Expected 3D town view on right top in MAP MAIN');
-  assert.ok(rowText(11, 50, 78).includes('STATUS'), 'Expected STATUS on right middle in MAP MAIN');
-  assert.ok(rowText(18, 50, 78).includes('CHRONICLE'), 'Expected CHRONICLE on right bottom in MAP MAIN');
-  assert.equal(grid.get(49, 10)?.char, ' ', 'Expected clean 1-col gutter between left map and right column');
-
-  // Verify Status box content has no truncated key indicator or missing stats in compact 29-col width
-  const statRowText = rowText(15, 51, 77);
-  assert.ok(statRowText.includes('G:30'), `Expected gold in compact STATUS, got: ${statRowText}`);
-  assert.ok(statRowText.includes('K:N'), `Expected key flag in compact STATUS, got: ${statRowText}`);
-
-  // 2. Dungeon in MAP MAIN: Left box = AUTOMAP, Right Top = CORRIDOR/ROOM VIEW, Middle = STATUS, Bottom = CHRONICLE
-  core.enterDungeonMap(0, 1, true);
-  core.transition.active = false;
-  renderCryptOfEchoes2(grid, core);
-  const dungTopBorder = rowText(1);
-  assert.ok(dungTopBorder.slice(1, 49).includes('AUTOMAP'), 'Expected AUTOMAP on left in MAP MAIN');
-  assert.ok(
-    dungTopBorder.slice(50, 79).includes('VIEW ['),
-    `Expected 3D view title on right top in MAP MAIN, got: ${dungTopBorder.slice(50, 79)}`
-  );
-  assert.ok(rowText(11, 50, 78).includes('STATUS'));
-  assert.ok(rowText(18, 50, 78).includes('CHRONICLE'));
-  assert.equal(/[░▒▓]/.test(gridText(grid)), false);
-
-  // 3. [TAB] full map overlay works in MAP MAIN
-  core.update(makeInput([], ['Tab']), 0.016);
-  assert.equal(core.screen, 'fullMap');
-  renderCryptOfEchoes2(grid, core);
-  assert.ok(gridText(grid).includes('EXPLORED FLOOR ATLAS'));
-  assert.ok(gridText(grid).includes('LEGEND:'));
-  core.update(makeInput([], ['Tab']), 0.016);
-  assert.equal(core.screen, 'dungeon');
-
-  // 4. [V] toggles to VIEW MAIN and persists across reload
-  core.update(makeInput([], ['KeyV']), 0.016);
-  assert.equal(core.layoutMode, 'viewMain');
-  assert.equal(loadSavedLayoutMode(), 'viewMain');
-  renderCryptOfEchoes2(grid, core);
-  const swappedBorder = rowText(1);
-  assert.ok(swappedBorder.slice(1, 43).includes('VIEW ['), 'Expected 3D view on left in VIEW MAIN');
-  assert.ok(swappedBorder.slice(44, 79).includes('AUTOMAP'), 'Expected AUTOMAP on right top in VIEW MAIN');
-
-  const reloaded = new CryptOfEchoes2Core();
-  assert.equal(reloaded.loadFromSave(), true);
-  assert.equal(reloaded.layoutMode, 'viewMain');
-
-  // 5. OPTIONS screen [O] displays layout and toggles back to MAP MAIN
-  reloaded.update(makeInput([], ['KeyO']), 0.016);
-  assert.equal(reloaded.screen, 'optionsScreen');
-  renderCryptOfEchoes2(grid, reloaded);
-  assert.ok(gridText(grid).includes('OPTIONS & DISPLAY'));
-  assert.ok(gridText(grid).includes('[VIEW MAIN]'));
-  reloaded.update(makeInput([], ['KeyV']), 0.016);
-  assert.equal(reloaded.layoutMode, 'mapMain');
-  renderCryptOfEchoes2(grid, reloaded);
-  assert.ok(gridText(grid).includes('[MAP MAIN]'));
-  assert.equal(reloaded.handleEscapePressed(), true);
-  assert.equal(reloaded.screen, 'dungeon');
-});
-
-test('Part 2 & 3: Small 3D sprite fallback, 1x1 whole-town/dungeon maps, room brightness vs dim fog, quest !/?, red monsters, and monochrome contrast', () => {
-  clearSaveData();
-  saveLayoutMode('mapMain');
-  const core = new CryptOfEchoes2Core(true);
-  const grid = new CharGrid();
-
-  const rowText = (y: number, x0 = 0, x1 = 79): string => {
-    let out = '';
-    for (let x = x0; x <= x1; x++) out += grid.get(x, y)?.char ?? ' ';
-    return out;
-  };
-  const smallVpText = (): string => {
-    let out = '';
-    for (let r = 0; r < SMALL_VIEWPORT.viewH; r++) {
-      out += rowText(SMALL_VIEWPORT.vpY + 1 + r, SMALL_VIEWPORT.vpX + 1, SMALL_VIEWPORT.vpX + SMALL_VIEWPORT.viewW) + '\n';
-    }
-    return out;
-  };
-
-  // 1. Town MAP MAIN: whole 28x13 town centered 1x1 without scrolling + Guild '!' / '?' marker + 1-row legend
-  renderCryptOfEchoes2(grid, core);
-  assert.ok(rowText(1, 1, 48).includes('TOWN MAP: EMBERFALL'));
-  // Top gate wall at town y=0 (grid gy=4) & bottom wall at town y=12 (grid gy=16), 28 chars wide at gx=11..38
-  const townTopRow = rowText(4, 11, 38);
-  assert.equal(townTopRow, '█████████████^^█████████████');
-  const townBotRow = rowText(16, 11, 38);
-  assert.equal(townBotRow, '████████████████████████████');
-  // Doors B, A, G, I visible on 1x1 map
-  assert.equal(grid.get(11 + 4, 4 + 4)?.char, 'B');
-  assert.equal(grid.get(11 + 23, 4 + 4)?.char, 'A');
-  assert.equal(grid.get(11 + 4, 4 + 8)?.char, 'G');
-  assert.equal(grid.get(11 + 23, 4 + 8)?.char, 'I');
-  // Guild available quest marker '!' at (5, 7) -> grid (16, 11)
-  assert.equal(grid.get(11 + 5, 4 + 7)?.char, '!');
-  // Complete a quest ready to turn in -> Guild marker switches to '?'
-  assert.equal(core.acceptQuest('q1_rats'), true);
-  core.activeQuests[0]!.completed = true;
-  renderCryptOfEchoes2(grid, core);
-  assert.equal(grid.get(11 + 5, 4 + 7)?.char, '?');
-  // Legend & coords inside x=3..46, border intact at x=48, clean gutter at x=49
-  assert.ok(rowText(20, 3, 46).includes('EMBERFALL SQUARE'));
-  assert.ok(rowText(21, 3, 46).includes('BAGI:SHOP'));
-  assert.ok(rowText(21, 3, 46).includes('!?QST'));
-  assert.equal(grid.get(48, 21)?.char, '│');
-  assert.equal(grid.get(49, 21)?.char, ' ');
-
-  // 2. Small 3D sprite fallback: monster with 7-line spriteNear uses spriteMid in SMALL_VIEWPORT and spriteNear in LARGE_VIEWPORT
-  const skelRows = [
-    '#######',
-    '#.....#',
-    '#.....#',
-    '#.....#',
-    '#.....#',
-    '#######',
-  ];
-  const fl = buildControlledFloor(skelRows, { x: 1, y: 1, w: 5, h: 4, name: 'Guard Room' });
-  fl.tiles[1]![1] = 'D';
-  fl.tiles[1]![2] = 'K';
-  fl.tiles[1]![3] = 'C';
-  fl.tiles[1]![4] = '>';
-  fl.visited[0]![0] = true;
-  fl.monsters.push({
-    uid: 'skel_1',
-    templateId: 'skeleton',
-    def: {
-      id: 'skeleton',
-      name: 'SKELETON',
-      shortGlyph: 's',
-      hp: 20,
-      atk: 7,
-      def: 2,
-      exp: 18,
-      goldMin: 7,
-      goldMax: 14,
-      special: 'none',
-      spriteNear: [
-        '    .---.    ',
-        '   | o o |   ',
-        '    \\-=-/    ',
-        '   /|===|\\   ',
-        '  / |===| \\  ',
-        '    | | |    ',
-        '   _| | |_   ',
-      ],
-      spriteMid: ['  .-.  ', ' |o o| ', ' /|=|\\ ', '  | |  '],
-      spriteFar: 's',
-    },
-    x: 3,
-    y: 2,
-    hp: 20,
-    maxHp: 20,
-    awake: true,
-    dead: false,
-    turnCounter: 0,
-    isBoss: false,
-  });
-
-  core.currentMapIndex = 0;
-  core.currentFloor = 1;
-  core.floorStates[core.floorKey(core.currentMapConfig.id, 1)] = fl;
-  core.screen = 'dungeon';
-  core.returnScreen = 'dungeon';
-  core.transition.active = false;
-  core.playerPos = { x: 3, y: 3, facing: 0 }; // 1 step south of skeleton
-
-  core.layoutMode = 'mapMain';
-  renderCryptOfEchoes2(grid, core);
-  const smallText = smallVpText();
-  assert.ok(smallText.includes('|o o|'), 'SMALL_VIEWPORT should fall back to spriteMid for tall skeleton');
-  assert.equal(smallText.includes('SKELETON'), true, 'Small 3D viewport keeps monster HP banner');
-  // Title keeps room name & compass without mid-word truncation
-  const smallTitleRow = rowText(1, 50, 78);
-  assert.ok(
-    smallTitleRow.includes('VIEW [N]') && smallTitleRow.includes('Guard Room'),
-    `Expected non-truncated room+compass title, got: ${smallTitleRow}`
-  );
-
-  core.layoutMode = 'viewMain';
-  renderCryptOfEchoes2(grid, core);
-  assert.ok(gridText(grid).includes('| o o |'), 'LARGE_VIEWPORT should still draw full spriteNear');
-
-  // 3. Dungeon MAP MAIN 1x1 automap: title, red monster glyph 's', distinct locked door 'D', bright current room vs dimmed explored
-  core.layoutMode = 'mapMain';
-  core.floorStates = {};
-  core.enterDungeonMap(0, 1, true);
-  core.transition.active = false;
-  const realFl = core.activeFloor!;
-  // Put player in entrance room r0 and mark a distant room & corner wall visited outside current room to check dim walls '#555555'
-  const r0 = realFl.rooms[0]!;
-  core.playerPos = { x: r0.cx, y: r0.cy, facing: 0 };
-  core.revealAroundPlayer();
-  const farRoom = realFl.rooms[realFl.rooms.length - 1]!;
-  for (let ry = farRoom.y - 1; ry <= farRoom.y + farRoom.h; ry++) {
-    for (let rx = farRoom.x - 1; rx <= farRoom.x + farRoom.w; rx++) {
-      if (ry >= 0 && ry < realFl.height && rx >= 0 && rx < realFl.width) {
-        realFl.visited[ry]![rx] = true;
-      }
-    }
-  }
-  const monX = r0.x;
-  const monY = r0.y;
-  if (monX !== core.playerPos.x || monY !== core.playerPos.y) {
-    realFl.monsters[0]!.x = monX;
-    realFl.monsters[0]!.y = monY;
-    realFl.monsters[0]!.dead = false;
-  }
-  renderCryptOfEchoes2(grid, core);
-  assert.ok(rowText(1, 1, 48).includes('AUTOMAP: DUNGEON FL.1'));
-  // Whole 29 cols fit centered at gx0 = 1 + Math.floor((48 - 29) / 2) = 10
-  const gx0 = 10;
-  let foundDimWall = false;
-  let foundBrightWall = false;
-  let foundMonsterGlyph = false;
-  for (let y = 2; y <= 18; y++) {
-    for (let x = gx0; x < gx0 + 29; x++) {
-      const cell = grid.get(x, y);
-      if (!cell) continue;
-      if (cell.char === '█' && cell.color === '#555555') foundDimWall = true;
-      if (cell.char === '█' && cell.color === '#aaaaaa') foundBrightWall = true;
-      if (cell.color === '#ff5555' && cell.char !== ' ' && cell.char !== 'D') foundMonsterGlyph = true;
-    }
-  }
-  assert.equal(foundBrightWall, true, 'Current room walls should render bright (#aaaaaa)');
-  assert.equal(foundDimWall, true, 'Explored walls outside current room should render dimmed (#555555)');
-  assert.equal(foundMonsterGlyph, true, 'In-sight monster should render as red shortGlyph (#ff5555)');
-
-  // Bottom rows: floor+coords + 1-row legend with WALL, DOOR, STAIRS, KEY, CHEST, FOE, QST
-  assert.ok(rowText(20, 3, 46).includes('FL.1'));
-  const legRow = rowText(21, 3, 46);
-  assert.ok(legRow.includes('WALL'));
-  assert.ok(legRow.includes('DOOR'));
-  assert.ok(legRow.includes('STAIRS'));
-  assert.ok(legRow.includes('KEY'));
-  assert.ok(legRow.includes('CHEST'));
-  assert.ok(legRow.includes('FOE'));
-  assert.ok(legRow.includes('QST'));
-  assert.equal(grid.get(48, 21)?.char, '│');
-  assert.equal(grid.get(49, 21)?.char, ' ');
-
-  // 4. Monochrome luminance contrast check: default player color (#ffff55) is far brighter than dim wall (#555555)
-  const lum = (hex: string): number => {
-    const r = parseInt(hex.slice(1, 3), 16) / 255;
-    const g = parseInt(hex.slice(3, 5), 16) / 255;
-    const b = parseInt(hex.slice(5, 7), 16) / 255;
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-  };
-  assert.ok(lum(core.playerColorHex) > 0.85, 'Default player marker should have high monochrome luminance');
-  assert.ok(lum('#555555') < 0.4, 'Explored walls should have low monochrome luminance');
-});
-
-
 
 

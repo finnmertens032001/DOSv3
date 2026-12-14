@@ -11,8 +11,6 @@ import type { CellColor } from '../../engine/grid';
 export const RESPAWN_MONSTERS_ON_MAP_REENTRY = false;
 export const RESPAWN_TIMER_MINUTES = 0; // 0 = never
 
-export type LayoutMode = 'mapMain' | 'viewMain';
-
 export const GAME2_CONFIG = {
   maxLevel: 40,
   statPointsPerLevel: 5,
@@ -61,8 +59,6 @@ export const GAME2_CONFIG = {
   aggroRange: 6,
   floorsPerMap: 3,
   saveStorageKey: 'crypt_of_echoes_2_save_v1',
-  layoutStorageKey: 'crypt_of_echoes_2_layout_mode_v1',
-  defaultLayoutMode: 'mapMain' as LayoutMode,
 };
 
 /**

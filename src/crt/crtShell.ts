@@ -76,15 +76,9 @@ export class CrtShell {
   private powerOffCallback: (() => void) | null = null;
   private powerOffDurationScale = 1.0;
 
-  private mountElement: HTMLElement;
-  private resizeObserver: ResizeObserver | null = null;
   private baseCameraZ = 9.2;
-  private currentCameraZoom = 1.0;
-  private cameraPanX = 0;
-  private cameraPanY = 0;
 
   constructor(opts: CrtShellOptions) {
-    this.mountElement = opts.mountElement;
     this.phosphorMode = opts.phosphorMode;
     this.onFrame = opts.onFrame;
     if (opts.skipPowerOn) {
@@ -142,11 +136,6 @@ export class CrtShell {
 
     this.handleResize();
     window.addEventListener('resize', this.handleResize);
-    if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => this.handleResize());
-      this.resizeObserver.observe(this.mountElement);
-    }
-    window.addEventListener('mousemove', this.handleZoomPanMouseMove);
 
     this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -270,21 +259,9 @@ export class CrtShell {
     };
   }
 
-  private handleZoomPanMouseMove = (e: MouseEvent): void => {
-    if (this.currentCameraZoom <= 1.02 || !e.altKey) return;
-    const rect = this.renderer.domElement.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const nx = Math.max(-1, Math.min(1, ((e.clientX - rect.left) / rect.width) * 2 - 1));
-    const ny = Math.max(-1, Math.min(1, -((e.clientY - rect.top) / rect.height) * 2 + 1));
-    const maxPanX = SCREEN_WIDTH * 0.48 * (1 - 1 / this.currentCameraZoom);
-    const maxPanY = SCREEN_HEIGHT * 0.48 * (1 - 1 / this.currentCameraZoom);
-    this.cameraPanX = nx * maxPanX;
-    this.cameraPanY = ny * maxPanY;
-  };
-
   private handleResize = (): void => {
-    const w = Math.max(1, this.mountElement.clientWidth || window.innerWidth);
-    const h = Math.max(1, this.mountElement.clientHeight || window.innerHeight);
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, true);
@@ -297,8 +274,8 @@ export class CrtShell {
     const tanHalfV = Math.tan(vFovRad * 0.5);
     const tanHalfH = tanHalfV * this.camera.aspect;
 
-    const distForH = (totalH * 0.5) / (tanHalfV * 0.97);
-    const distForW = (totalW * 0.5) / (tanHalfH * 0.97);
+    const distForH = (totalH * 0.5) / (tanHalfV * 0.94);
+    const distForW = (totalW * 0.5) / (tanHalfH * 0.94);
     this.baseCameraZ = Math.max(distForH, distForW);
   };
 
@@ -428,29 +405,13 @@ export class CrtShell {
     bezelUniforms.uBezelYellowing.value = aging ? aging.bezelYellowing : 0.0;
     bezelUniforms.uAmbientGlowScale.value = aging ? aging.ambientGlowScale : 1.0;
 
-    // Very subtle front-camera breathing/sway (a few pixels at most), scaled by OSD CRT Zoom
-    const cameraZoom = Math.max(0.5, osd?.params?.cameraZoom ?? 1.0);
-    this.currentCameraZoom = cameraZoom;
-    if (cameraZoom <= 1.02) {
-      this.cameraPanX = 0;
-      this.cameraPanY = 0;
-    } else {
-      const maxPanX = SCREEN_WIDTH * 0.48 * (1 - 1 / cameraZoom);
-      const maxPanY = SCREEN_HEIGHT * 0.48 * (1 - 1 / cameraZoom);
-      this.cameraPanX = Math.max(-maxPanX, Math.min(maxPanX, this.cameraPanX));
-      this.cameraPanY = Math.max(-maxPanY, Math.min(maxPanY, this.cameraPanY));
-    }
-
-    const sway = CRT_CONFIG.cameraSwayAmount / Math.max(1, cameraZoom);
+    // Very subtle front-camera breathing/sway (a few pixels at most)
+    const sway = CRT_CONFIG.cameraSwayAmount;
     const spd = CRT_CONFIG.cameraSwaySpeed;
-    const lookChinY =
-      -CRT_CONFIG.bezelChinExtra * 0.14 * Math.max(0, 1 - (cameraZoom - 1) * 1.6);
-
-    this.camera.position.x = this.cameraPanX + Math.sin(this.elapsed * spd) * sway;
-    this.camera.position.y = this.cameraPanY + Math.cos(this.elapsed * spd * 0.77) * sway * 0.7;
-    this.camera.position.z =
-      this.baseCameraZ / cameraZoom + Math.sin(this.elapsed * spd * 0.5) * sway * 1.5;
-    this.camera.lookAt(this.cameraPanX, this.cameraPanY + lookChinY, 0);
+    this.camera.position.x = Math.sin(this.elapsed * spd) * sway;
+    this.camera.position.y = Math.cos(this.elapsed * spd * 0.77) * sway * 0.7;
+    this.camera.position.z = this.baseCameraZ + Math.sin(this.elapsed * spd * 0.5) * sway * 1.5;
+    this.camera.lookAt(0, -CRT_CONFIG.bezelChinExtra * 0.14, 0);
 
     this.renderer.render(this.scene, this.camera);
 
@@ -466,9 +427,6 @@ export class CrtShell {
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);
     window.removeEventListener('resize', this.handleResize);
-    window.removeEventListener('mousemove', this.handleZoomPanMouseMove);
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
     this.screen.dispose();
     this.bezel.dispose();
     this.bezelMaps.dispose();

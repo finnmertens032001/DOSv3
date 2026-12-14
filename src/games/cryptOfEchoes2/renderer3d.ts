@@ -45,47 +45,6 @@ export const DEPTH_RECTS: ReadonlyArray<{ x0: number; y0: number; x1: number; y1
 
 const SIDE_LANE_CENTER_X: readonly number[] = [0, 2, 5, 8, 11, 14, 16];
 
-export interface ViewportMetrics {
-  vpX: number;
-  vpY: number;
-  vpW: number;
-  vpH: number;
-  viewW: number;
-  viewH: number;
-  depthRects: ReadonlyArray<{ x0: number; y0: number; x1: number; y1: number }>;
-  sideLaneCenterX: readonly number[];
-}
-
-export const LARGE_VIEWPORT: ViewportMetrics = {
-  vpX: 1,
-  vpY: 1,
-  vpW: 42,
-  vpH: 22,
-  viewW: 40,
-  viewH: 20,
-  depthRects: DEPTH_RECTS,
-  sideLaneCenterX: [0, 2, 5, 8, 11, 14, 16],
-};
-
-export const SMALL_VIEWPORT: ViewportMetrics = {
-  vpX: 50,
-  vpY: 1,
-  vpW: 29,
-  vpH: 10,
-  viewW: 27,
-  viewH: 8,
-  depthRects: [
-    { x0: 0, y0: 0, x1: 26, y1: 7 }, // depth 0: player cell
-    { x0: 3, y0: 1, x1: 23, y1: 6 }, // depth 1
-    { x0: 6, y0: 2, x1: 20, y1: 5 }, // depth 2
-    { x0: 9, y0: 3, x1: 17, y1: 4 }, // depth 3
-    { x0: 11, y0: 3, x1: 15, y1: 4 }, // depth 4
-    { x0: 12, y0: 3, x1: 14, y1: 4 }, // depth 5
-    { x0: 13, y0: 3, x1: 13, y1: 4 }, // depth 6
-  ],
-  sideLaneCenterX: [0, 1, 3, 5, 7, 9, 10],
-};
-
 interface ThemeStripCache {
   nearRows: string[];
   midRows: string[];
@@ -132,20 +91,13 @@ function asciiBar(cur: number, max: number, width: number): string {
   return '[' + '#'.repeat(filled) + '-'.repeat(width - filled) + ']';
 }
 
-export function renderPortalOverlay(grid: CharGrid, vp: ViewportMetrics = LARGE_VIEWPORT): void {
-  const vx = vp.vpX + 1;
-  const vy = vp.vpY + 1;
-  const vw = vp.viewW;
-  const vh = vp.viewH;
-  if (vh >= 12) {
-    grid.textCentered(vy + 6, '  *   *   *   *   *  ', GLYPH_PALETTE.stairs, vx, vw);
-    grid.textCentered(vy + 8, 'OPENING TOWN PORTAL', GLYPH_PALETTE.uiTitle, vx, vw);
-    grid.textCentered(vy + 10, 'RETURNING TO EMBERFALL...', GLYPH_PALETTE.item, vx, vw);
-    grid.textCentered(vy + 12, '  *   *   *   *   *  ', GLYPH_PALETTE.stairs, vx, vw);
-  } else {
-    grid.textCentered(vy + 2, 'OPENING PORTAL', GLYPH_PALETTE.uiTitle, vx, vw);
-    grid.textCentered(vy + 4, 'TO EMBERFALL...', GLYPH_PALETTE.item, vx, vw);
-  }
+export function renderPortalOverlay(grid: CharGrid): void {
+  const vx = VP_X + 1;
+  const vy = VP_Y + 1;
+  grid.textCentered(vy + 6, '  *   *   *   *   *  ', GLYPH_PALETTE.stairs, vx, VIEW_W);
+  grid.textCentered(vy + 8, 'OPENING TOWN PORTAL', GLYPH_PALETTE.uiTitle, vx, VIEW_W);
+  grid.textCentered(vy + 10, 'RETURNING TO EMBERFALL...', GLYPH_PALETTE.item, vx, VIEW_W);
+  grid.textCentered(vy + 12, '  *   *   *   *   *  ', GLYPH_PALETTE.stairs, vx, VIEW_W);
 }
 
 interface DepthSliceSample {
@@ -166,15 +118,10 @@ interface DepthSliceSample {
 export function renderFirstPerson3D(
   grid: CharGrid,
   core: CryptOfEchoes2Core,
-  fl: FloorState,
-  vp: ViewportMetrics = LARGE_VIEWPORT
+  fl: FloorState
 ): void {
-  const vx = vp.vpX + 1;
-  const vy = vp.vpY + 1;
-  const VIEW_W = vp.viewW;
-  const VIEW_H = vp.viewH;
-  const DEPTH_RECTS = vp.depthRects;
-  const SIDE_LANE_CENTER_X = vp.sideLaneCenterX;
+  const vx = VP_X + 1;
+  const vy = VP_Y + 1;
 
   let panX = 0;
   let bobY = 0;
@@ -656,9 +603,7 @@ export function renderFirstPerson3D(
         core,
         s.cx,
         s.cy,
-        false,
-        VIEW_W,
-        VIEW_H
+        false
       );
     }
   }
@@ -668,8 +613,7 @@ export function renderFirstPerson3D(
   const aheadY = core.playerPos.y + fy;
   const aheadFoe = core.monsterAt(aheadX, aheadY);
   if (aheadFoe) {
-    const barWidth = VIEW_W <= 30 ? 5 : 10;
-    const bar = asciiBar(aheadFoe.hp, aheadFoe.maxHp, barWidth);
+    const bar = asciiBar(aheadFoe.hp, aheadFoe.maxHp, 10);
     const label = `${aheadFoe.def.name} ${bar} ${aheadFoe.hp}/${aheadFoe.maxHp}`;
     grid.textCentered(
       vy,
@@ -681,33 +625,19 @@ export function renderFirstPerson3D(
   } else {
     const aheadTile = tileAt(fl, aheadX, aheadY);
     if (aheadTile === 'D') {
-      const doorText =
-        VIEW_W <= 30
-          ? (core.floorHasKey ? 'DOOR [MOVE TO UNLOCK]' : 'LOCKED DOOR')
-          : (core.floorHasKey ? 'LOCKED DOOR - MOVE TO UNLOCK' : `SEALED: NEED ${core.currentMapConfig.keyName}`);
       grid.textCentered(
         vy,
-        doorText.slice(0, VIEW_W),
+        core.floorHasKey
+          ? 'LOCKED DOOR - MOVE TO UNLOCK'
+          : `SEALED: NEED ${core.currentMapConfig.keyName}`,
         core.floorHasKey ? GLYPH_PALETTE.good : GLYPH_PALETTE.lockedDoor,
         vx,
         VIEW_W
       );
     } else if (fl.tiles[core.playerPos.y]?.[core.playerPos.x] === '>') {
-      grid.textCentered(
-        vy,
-        VIEW_W <= 30 ? 'STAIRS DN [ENTER]' : 'STAIRS DOWN [ENTER] NEXT FLOOR',
-        GLYPH_PALETTE.stairs,
-        vx,
-        VIEW_W
-      );
+      grid.textCentered(vy, 'STAIRS DOWN [ENTER] NEXT FLOOR', GLYPH_PALETTE.stairs, vx, VIEW_W);
     } else if (fl.tiles[core.playerPos.y]?.[core.playerPos.x] === '<') {
-      grid.textCentered(
-        vy,
-        VIEW_W <= 30 ? 'STAIRS UP [ENTER]' : 'STAIRS UP [ENTER] PREV FLOOR',
-        GLYPH_PALETTE.stairs,
-        vx,
-        VIEW_W
-      );
+      grid.textCentered(vy, 'STAIRS UP [ENTER] PREV FLOOR', GLYPH_PALETTE.stairs, vx, VIEW_W);
     }
   }
 
@@ -842,7 +772,7 @@ function drawDungeonDoor(
   if (doorW >= 6) {
     putVP(dx0 + doorW - 2, midY, 'o', GLYPH_PALETTE.item);
   }
-  if (depth <= 2 && doorW >= 6 && doorH >= 4) {
+  if (depth <= 2 && doorW >= 6) {
     const label = tile === '+' ? 'DOOR' : hasKey ? 'OPEN' : 'LOCK';
     const lx = dx0 + Math.floor((doorW - label.length) / 2);
     textVP(lx, midY - 1, label, tile === 'D' && !hasKey ? GLYPH_PALETTE.alert : GLYPH_PALETTE.uiHighlight);
@@ -860,41 +790,7 @@ function drawWallProp(
 ): void {
   const cx = Math.floor((outer.x0 + outer.x1) / 2);
   const midY = Math.floor((outer.y0 + outer.y1) / 2);
-  const wallH = outer.y1 - outer.y0 + 1;
-  const wallW = outer.x1 - outer.x0 + 1;
-  if (depth > 2 || wallH < 3 || wallW < 5) return;
-
-  if (wallH < 6) {
-    // Compact single-row wall props for smaller 3D viewports at depth 2
-    switch (prop) {
-      case 'torch':
-        textVP(cx - 1, midY, torchTick === 0 ? '(*)' : '(^)', theme.flameColor);
-        break;
-      case 'crystal':
-        textVP(cx - 1, midY, '/\\', theme.flameColor);
-        break;
-      case 'vines':
-        textVP(cx - 1, midY, '~/~', theme.flameColor);
-        break;
-      case 'bones':
-        textVP(cx - 1, midY, 'o=o', theme.trimColor);
-        break;
-      case 'banner':
-        textVP(cx - 1, midY, '[*]', theme.flameColor);
-        break;
-      case 'chains':
-        textVP(cx - 1, midY, 'o o', theme.trimColor);
-        break;
-      case 'crack':
-        textVP(cx - 1, midY, '\\/', theme.trimColor);
-        break;
-      case 'pillar':
-        putVP(outer.x0 + 1, midY, '|', theme.trimColor);
-        putVP(outer.x1 - 1, midY, '|', theme.trimColor);
-        break;
-    }
-    return;
-  }
+  if (depth > 2) return;
 
   switch (prop) {
     case 'torch': {
@@ -940,14 +836,6 @@ function drawWallProp(
   }
 }
 
-function fitsSprite(art: string[], maxW: number, maxH: number): boolean {
-  if (art.length === 0 || art.length > maxH) return false;
-  for (let i = 0; i < art.length; i++) {
-    if (art[i]!.length > maxW) return false;
-  }
-  return true;
-}
-
 function drawLaneContent(
   putVP: (x: number, y: number, ch: string, col: CellColor) => void,
   textVP: (x: number, y: number, str: string, col: CellColor) => void,
@@ -959,9 +847,7 @@ function drawLaneContent(
   core: CryptOfEchoes2Core,
   tx: number,
   ty: number,
-  isSideLane: boolean,
-  viewW = VIEW_W,
-  viewH = VIEW_H
+  isSideLane: boolean
 ): void {
   const floorY = outer.y1 - 1;
 
@@ -970,8 +856,8 @@ function drawLaneContent(
     if (isSideLane) {
       textVP(cx - 1, floorY - 1, depth <= 2 ? `[${tile}]` : tile, GLYPH_PALETTE.stairs);
     } else {
-      const steps = depth <= 2 ? (viewH <= 10 ? 2 : 3) : 2;
-      const widthBase = depth === 1 ? (viewW <= 30 ? 8 : 10) : depth === 2 ? 6 : 4;
+      const steps = depth <= 2 ? 3 : 2;
+      const widthBase = depth === 1 ? 10 : depth === 2 ? 6 : 4;
       for (let s = 0; s < steps; s++) {
         const w = Math.max(2, widthBase - s * 2);
         const sx = cx - Math.floor(w / 2);
@@ -981,7 +867,7 @@ function drawLaneContent(
       }
       if (depth <= 2) {
         const tag = tile === '>' ? 'DN >' : 'UP <';
-        textVP(cx - 2, Math.max(1, floorY - steps - 1), tag, GLYPH_PALETTE.stairs);
+        textVP(cx - 2, floorY - steps - 1, tag, GLYPH_PALETTE.stairs);
       }
     }
   } else if (tile === 'K') {
@@ -1011,7 +897,7 @@ function drawLaneContent(
     }
   }
 
-  // 2. Monster sprite or brief dying pose (picks smaller sprite tier if larger doesn't fit)
+  // 2. Monster sprite or brief dying pose (center or off-center side lane)
   const foe: MonsterInstance | null = core.monsterAt(tx, ty);
   if (foe) {
     const isFlashing = core.hitFlashTimer > 0 && core.hitFlashMonsterUid === foe.uid;
@@ -1022,57 +908,33 @@ function drawLaneContent(
         ? GLYPH_PALETTE.boss
         : GLYPH_PALETTE.monster;
 
-    const minTopY = !isSideLane && depth === 1 ? 1 : inner.y0;
-    const availH = Math.max(1, floorY - minTopY + (viewH <= 10 ? 0 : 0));
-    const availW = isSideLane
-      ? Math.max(3, Math.floor((outer.x1 - outer.x0 + 1) * 0.65))
-      : Math.max(3, viewW - 4);
-
-    let chosenArt: string[] | null = null;
     if (!isSideLane && depth === 1) {
-      if (fitsSprite(foe.def.spriteNear, availW, availH)) {
-        chosenArt = foe.def.spriteNear;
-      } else if (fitsSprite(foe.def.spriteMid, availW, availH)) {
-        chosenArt = foe.def.spriteMid;
-      } else {
-        chosenArt = [`[${foe.def.shortGlyph}]`];
+      const art = foe.def.spriteNear;
+      const topY = Math.max(inner.y0, floorY - art.length);
+      for (let r = 0; r < art.length; r++) {
+        const line = art[r]!;
+        textVP(cx - Math.floor(line.length / 2), topY + r, line, col);
       }
     } else if (depth <= 2) {
-      if (fitsSprite(foe.def.spriteMid, availW, availH)) {
-        chosenArt = foe.def.spriteMid;
-      } else if (availW >= 3) {
-        chosenArt = [`[${foe.def.shortGlyph}]`];
-      } else {
-        chosenArt = [foe.def.spriteFar || foe.def.shortGlyph];
+      const art = foe.def.spriteMid;
+      const topY = Math.max(inner.y0, floorY - art.length);
+      for (let r = 0; r < art.length; r++) {
+        const line = art[r]!;
+        textVP(cx - Math.floor(line.length / 2), topY + r, line, col);
       }
     } else if (depth <= 4) {
       const midY = Math.floor((inner.y0 + inner.y1) / 2);
-      if (availW >= 3) {
-        textVP(cx - 1, midY, `[${foe.def.shortGlyph}]`, col);
-      } else {
-        putVP(cx, midY, foe.def.spriteFar || foe.def.shortGlyph, col);
-      }
-      return;
+      textVP(cx - 1, midY, `[${foe.def.shortGlyph}]`, col);
     } else {
       const midY = Math.floor((inner.y0 + inner.y1) / 2);
-      putVP(cx, midY, foe.def.spriteFar || foe.def.shortGlyph, col);
-      return;
-    }
-
-    const topY = Math.max(minTopY, floorY - chosenArt.length);
-    for (let r = 0; r < chosenArt.length; r++) {
-      const line = chosenArt[r]!;
-      textVP(cx - Math.floor(line.length / 2), topY + r, line, col);
+      putVP(cx, midY, foe.def.shortGlyph, col);
     }
     return;
   }
 
   const dying = core.dyingMonsterAt(tx, ty);
   if (dying && depth <= 2) {
-    const rawDeath = dying.def.spriteDeath ?? ['  .. x _ x ..  '];
-    const availW = isSideLane ? 6 : viewW - 4;
-    const availH = Math.max(1, floorY - inner.y0);
-    const art = fitsSprite(rawDeath, availW, availH) ? rawDeath : ['.. x ..'];
+    const art = dying.def.spriteDeath ?? ['  .. x _ x ..  '];
     const topY = Math.max(inner.y0, floorY - art.length);
     for (let r = 0; r < art.length; r++) {
       const line = art[r]!;
@@ -1090,16 +952,9 @@ function townTileAt(x: number, y: number): string {
   return TOWN_MAP_ROWS[y]![x]!;
 }
 
-export function renderTownFirstPerson3D(
-  grid: CharGrid,
-  core: CryptOfEchoes2Core,
-  vp: ViewportMetrics = LARGE_VIEWPORT
-): void {
-  const vx = vp.vpX + 1;
-  const vy = vp.vpY + 1;
-  const VIEW_W = vp.viewW;
-  const VIEW_H = vp.viewH;
-  const DEPTH_RECTS = vp.depthRects;
+export function renderTownFirstPerson3D(grid: CharGrid, core: CryptOfEchoes2Core): void {
+  const vx = VP_X + 1;
+  const vy = VP_Y + 1;
 
   let panX = 0;
   let bobY = 0;
@@ -1128,29 +983,19 @@ export function renderTownFirstPerson3D(
   };
 
   // Daylight sky & warm cobblestone plaza
-  if (VIEW_W >= 35) {
-    textVP(4, 1, '~~~       ~~~          ~~~', '#55ffff');
-    textVP(10, 2, '~~             ~~', '#55ffff');
-    if (core.townPos.facing !== 2) {
-      textVP(31, 1, '\\(*)/', '#ffff55');
-    }
-  } else {
-    textVP(2, 0, '~~~     ~~~', '#55ffff');
-    if (core.townPos.facing !== 2) {
-      textVP(19, 0, '\\(*)/', '#ffff55');
-    }
+  textVP(4, 1, '~~~       ~~~          ~~~', '#55ffff');
+  textVP(10, 2, '~~             ~~', '#55ffff');
+  if (core.townPos.facing !== 2) {
+    textVP(31, 1, '\\(*)/', '#ffff55');
   }
-
-  const floorStart = Math.max(3, Math.floor(VIEW_H * 0.6));
-  for (let y = floorStart; y < VIEW_H; y++) {
+  for (let y = 13; y < VIEW_H; y++) {
     for (let x = 0; x < VIEW_W; x++) {
       if ((x + y * 3) % 7 === 0) putVP(x, y, ',', '#aa5500');
       else if ((x * 2 + y) % 9 === 0) putVP(x, y, '.', '#aaaaaa');
     }
   }
-  const horizonY = Math.max(1, Math.floor(VIEW_H * 0.4));
   for (let x = 0; x < VIEW_W; x++) {
-    putVP(x, horizonY, x % 3 === 0 ? '_' : '-', '#aaaaaa');
+    putVP(x, 8, x % 3 === 0 ? '_' : '-', '#aaaaaa');
   }
 
   const f = core.townPos.facing;
@@ -1182,15 +1027,14 @@ export function renderTownFirstPerson3D(
 
     const lTile = townTileAt(tx + lxDir, ty + lyDir);
     const rTile = townTileAt(tx + rxDir, ty + ryDir);
-    const sideTopOff = VIEW_H <= 10 ? 1 : 2;
     if (lTile === '#' || lTile === 'B' || lTile === 'A' || lTile === 'G' || lTile === 'I') {
-      for (let y = outer.y0 + sideTopOff; y <= outer.y1; y++) {
+      for (let y = outer.y0 + 2; y <= outer.y1; y++) {
         putVP(outer.x0, y, '|', '#aa5500');
         if (d <= 2) putVP(outer.x0 + 1, y, y % 2 === 0 ? '=' : '-', '#aaaaaa');
       }
     }
     if (rTile === '#' || rTile === 'B' || rTile === 'A' || rTile === 'G' || rTile === 'I') {
-      for (let y = outer.y0 + sideTopOff; y <= outer.y1; y++) {
+      for (let y = outer.y0 + 2; y <= outer.y1; y++) {
         putVP(outer.x1, y, '|', '#aa5500');
         if (d <= 2) putVP(outer.x1 - 1, y, y % 2 === 0 ? '=' : '-', '#aaaaaa');
       }
@@ -1200,13 +1044,13 @@ export function renderTownFirstPerson3D(
       const bld = getTownBuildingAt(tx, ty);
       const isDoor = tile === 'B' || tile === 'A' || tile === 'G' || tile === 'I';
       const w = outer.x1 - outer.x0 + 1;
-      const topY = outer.y0 + (VIEW_H <= 10 ? 1 : 2);
+      const topY = outer.y0 + 2;
       const botY = outer.y1;
 
       if (bld && bld.id !== 'gate') {
         const roofStr = '/' + '='.repeat(Math.max(2, w - 4)) + '\\';
         textVP(outer.x0 + 1, topY, roofStr, '#aa5500');
-        if (bld.hasChimney && d <= 2 && topY >= 2) {
+        if (bld.hasChimney && d <= 2) {
           textVP(outer.x1 - 6, topY - 2, '  ( )', '#aaaaaa');
           textVP(outer.x1 - 6, topY - 1, '  |_|', '#aa5500');
         }
@@ -1217,20 +1061,16 @@ export function renderTownFirstPerson3D(
             putVP(x, y, ch, border ? '#aa5500' : '#aaaaaa');
           }
         }
-        const signY = VIEW_H <= 10 ? topY + 1 : topY + 2;
         if (d <= 3 && bld.sign.length + 2 <= w) {
-          textVP(cx - Math.floor(bld.sign.length / 2) - 1, signY, `[${bld.sign}]`, '#ffff55');
+          textVP(cx - Math.floor(bld.sign.length / 2) - 1, topY + 2, `[${bld.sign}]`, '#ffff55');
         }
-        if (d <= 2 && w >= 18 && botY - topY >= 6) {
+        if (d <= 2 && w >= 18) {
           textVP(outer.x0 + 3, topY + 4, '[##]', '#55ffff');
           textVP(outer.x1 - 6, topY + 4, '[##]', '#55ffff');
         }
         if (isDoor || d >= 2) {
           const dw = d === 1 ? 6 : 4;
-          const dh =
-            VIEW_H <= 10
-              ? Math.max(2, Math.floor((botY - topY) * 0.45))
-              : Math.max(3, Math.floor((botY - topY) * 0.52));
+          const dh = Math.max(3, Math.floor((botY - topY) * 0.52));
           const dx0 = cx - Math.floor(dw / 2);
           const dy0 = botY - dh + 1;
           for (let y = dy0; y <= botY; y++) {
@@ -1306,14 +1146,11 @@ export function renderTownFirstPerson3D(
   const aheadTile = townTileAt(ax, ay);
   const aheadNpc = TOWN_NPCS.find((n) => n.x === ax && n.y === ay);
   if (aheadNpc) {
-    const text = VIEW_W <= 30 ? `${aheadNpc.name.toUpperCase()} [ENT]` : `${aheadNpc.name.toUpperCase()} [W/ENT] TALK`;
-    grid.textCentered(vy, text.slice(0, VIEW_W), '#ffff55', vx, VIEW_W);
+    grid.textCentered(vy, `${aheadNpc.name.toUpperCase()} [W/ENT] TALK`, '#ffff55', vx, VIEW_W);
   } else if (aheadTile === 'B' || aheadTile === 'A' || aheadTile === 'G' || aheadTile === 'I') {
     const bld = getTownBuildingAt(ax, ay);
-    const text = VIEW_W <= 30 ? `${bld?.sign ?? 'BUILDING'} [ENT]` : `${bld?.sign ?? 'BUILDING'} [W/ENT] ENTER`;
-    grid.textCentered(vy, text.slice(0, VIEW_W), '#ffff55', vx, VIEW_W);
+    grid.textCentered(vy, `${bld?.sign ?? 'BUILDING'} [W/ENT] ENTER`, '#ffff55', vx, VIEW_W);
   } else if (aheadTile === '^') {
-    const text = VIEW_W <= 30 ? 'GATE [ENT]' : 'STONE GATE [W/ENT] REALM SELECT';
-    grid.textCentered(vy, text.slice(0, VIEW_W), '#55ffff', vx, VIEW_W);
+    grid.textCentered(vy, 'STONE GATE [W/ENT] REALM SELECT', '#55ffff', vx, VIEW_W);
   }
 }

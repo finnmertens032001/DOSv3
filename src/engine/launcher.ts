@@ -1,10 +1,8 @@
 import type { PhosphorMode } from '../config';
 import type { RetroAudio } from './audio';
-import type { Cp437FontKey } from './cp437Fonts';
 import type { GameModule } from './gameInterface';
 import type { CharGrid } from './grid';
 import type { InputState } from './input';
-import type { TextModeSpec } from './textMode';
 
 import {
   DEFAULT_SYSTEM_SETTINGS,
@@ -23,7 +21,6 @@ export interface LauncherCallbacks {
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
   onOsdToggle?: () => void;
   getSystemSettings?: () => DosSystemSettings;
-  requestTextMode?: (cols: number, rows: number, fontKey?: Cp437FontKey) => TextModeSpec | null;
 }
 
 const BOOT_DEVICE_LINES = [
@@ -74,7 +71,6 @@ export class DosLauncher {
   private clock = 0;
   private statusNotice = '';
   private statusNoticeTimer = 0;
-  private galaxyDisplayMode: '132x50' | '132x60' = '132x50';
 
   constructor(
     games: GameModule[],
@@ -85,7 +81,6 @@ export class DosLauncher {
     this.games = games;
     this.audio = audio;
     this.callbacks = callbacks;
-    this.galaxyDisplayMode = this.loadGalaxyDisplayMode();
 
     if (autostart) {
       const firstAvailable = this.games.findIndex((g) => g.available);
@@ -99,24 +94,6 @@ export class DosLauncher {
     } else {
       this.mode = 'standby';
       this.callbacks.onModeChange?.('standby', null);
-    }
-  }
-
-  private loadGalaxyDisplayMode(): '132x50' | '132x60' {
-    try {
-      const val = window.localStorage.getItem('ascii_galaxy_display_mode_v1');
-      return val === '132x60' ? '132x60' : '132x50';
-    } catch {
-      return '132x50';
-    }
-  }
-
-  private saveGalaxyDisplayMode(mode: '132x50' | '132x60'): void {
-    this.galaxyDisplayMode = mode;
-    try {
-      window.localStorage.setItem('ascii_galaxy_display_mode_v1', mode);
-    } catch {
-      // ignore storage errors
     }
   }
 
@@ -189,7 +166,6 @@ export class DosLauncher {
       this.activeGame.exit();
       this.activeGame = null;
     }
-    this.callbacks.requestTextMode?.(80, 25, 'vga9x16');
     this.mode = 'launcher';
     this.audio.playMenuMove();
     this.callbacks.onModeChange?.('launcher', null);
@@ -213,8 +189,6 @@ export class DosLauncher {
       triggerPowerOn: this.callbacks.triggerPowerOn,
       triggerPowerOff: this.callbacks.triggerPowerOff,
       clientToScreenUV: this.callbacks.clientToScreenUV,
-      requestTextMode: this.callbacks.requestTextMode,
-      getAgingValue: () => this.getSettings().age,
     });
     this.callbacks.onModeChange?.('game', chosen.id);
     return true;
@@ -253,8 +227,7 @@ export class DosLauncher {
       this.mode === 'game'
         ? this.activeGame?.id === 'crypt' ||
           this.activeGame?.id === 'deepdig' ||
-          this.activeGame?.id === 'aquarium' ||
-          this.activeGame?.id === 'lastsector'
+          this.activeGame?.id === 'aquarium'
         : !input.wasCodeJustPressed('KeyM');
     if (input.has('toggleMute') && allowGlobalMute) {
       this.audio.toggle();
@@ -305,21 +278,6 @@ export class DosLauncher {
     } else if (input.has('num7') && this.games.length >= 7) {
       this.selectedIndex = 6;
       this.launchSelected();
-    } else if (input.has('num8') && this.games.length >= 8) {
-      this.selectedIndex = 7;
-      this.launchSelected();
-    } else if (input.has('num9') && this.games.length >= 9) {
-      this.selectedIndex = 8;
-      this.launchSelected();
-    } else if ((input.wasCodeJustPressed('Digit0') || input.wasCodeJustPressed('Numpad0')) && this.games.length >= 10) {
-      this.selectedIndex = 9;
-      this.launchSelected();
-    } else if (input.wasCodeJustPressed('KeyV')) {
-      const next = this.galaxyDisplayMode === '132x50' ? '132x60' : '132x50';
-      this.saveGalaxyDisplayMode(next);
-      this.statusNotice = `DISPLAY MODE SET TO ${next} (FOR ASCII GALAXY)`;
-      this.statusNoticeTimer = 2.4;
-      this.playKeyClick();
     } else if (input.has('confirm')) {
       this.launchSelected();
     }
@@ -481,11 +439,11 @@ export class DosLauncher {
     });
 
     const rowSpacing = this.games.length > 5 ? 1 : 2;
-    const startRow = this.games.length >= 10 ? 9 : this.games.length === 6 ? 11 : 10;
+    const startRow = this.games.length === 6 ? 11 : this.games.length > 6 ? 10 : 10;
     this.games.forEach((game, idx) => {
       const rowY = startRow + idx * rowSpacing;
       const isSelected = idx === this.selectedIndex;
-      const numLabel = idx === 9 ? '0.' : `${idx + 1}.`;
+      const numLabel = `${idx + 1}.`;
       const tag = game.available ? '[READY]' : '[COMING SOON]';
       const lineText = ` ${numLabel} ${game.title.padEnd(22, ' ')} ${game.subtitle.padEnd(17, ' ')} ${tag.padStart(14, ' ')} `;
 
@@ -510,12 +468,6 @@ export class DosLauncher {
     grid.text(15, 20, promptLine.slice(0, 61), this.statusNotice ? 'bright' : 'normal');
 
     // Footer key hints & toggles
-    grid.text(
-      4,
-      21,
-      `[V] DISPLAY MODE: ${this.galaxyDisplayMode}  (VESA TEXT)`,
-      'dim'
-    );
     grid.text(3, 22, '──────────────────────────────────────────────────────────────────────────', 'dim');
     grid.text(
       4,

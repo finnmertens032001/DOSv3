@@ -21,8 +21,6 @@ export type InputAction =
   | 'num5'
   | 'num6'
   | 'num7'
-  | 'num8'
-  | 'num9'
   | 'toggleColor'
   | 'toggleMute'
   | 'toggleOsd';
@@ -33,12 +31,10 @@ export interface InputState {
   heldCodes: Set<string>;
   justPressedCodes: Set<string>;
   anyKeyJustPressed: boolean;
-  typedKeys?: string[];
   has(action: InputAction): boolean;
   isHeld(action: InputAction): boolean;
   isCodeHeld(code: string): boolean;
   wasCodeJustPressed(code: string): boolean;
-  wasCodeShifted?(code: string): boolean;
 }
 
 const KEY_TO_ACTION: Record<string, InputAction> = {
@@ -53,7 +49,6 @@ const KEY_TO_ACTION: Record<string, InputAction> = {
   KeyQ: 'strafeLeft',
   KeyE: 'strafeRight',
   Enter: 'confirm',
-  NumpadEnter: 'confirm',
   Space: 'confirm',
   Escape: 'cancel',
   Digit1: 'num1',
@@ -70,90 +65,49 @@ const KEY_TO_ACTION: Record<string, InputAction> = {
   Numpad6: 'num6',
   Digit7: 'num7',
   Numpad7: 'num7',
-  Digit8: 'num8',
-  Numpad8: 'num8',
-  Digit9: 'num9',
-  Numpad9: 'num9',
   KeyC: 'toggleColor',
   F2: 'toggleColor',
   KeyM: 'toggleMute',
   F10: 'toggleOsd',
 };
 
-const PREVENT_DEFAULT_CODES = new Set<string>([
-  'ArrowUp',
-  'ArrowDown',
-  'ArrowLeft',
-  'ArrowRight',
-  'Space',
-  'Tab',
-  'Backspace',
-  'PageUp',
-  'PageDown',
-  'Home',
-  'End',
-  'F1',
-  'F2',
-  'F10',
-]);
-
 export class InputManager {
   private heldCodes = new Set<string>();
   private queuedActions = new Set<InputAction>();
   private queuedCodes = new Set<string>();
-  private queuedShiftedCodes = new Set<string>();
-  private queuedTypedKeys: string[] = [];
   private anyKeyQueued = false;
   private onFirstGesture?: () => void;
-
-  private isMetaEvent(e: KeyboardEvent): boolean {
-    return e.key === 'Meta' || e.code === 'MetaLeft' || e.code === 'MetaRight';
-  }
 
   private handleKeyDown = (e: KeyboardEvent): void => {
     this.onFirstGesture?.();
 
-    const target = e.target as HTMLElement | null;
-    if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
-      return;
-    }
-
-    // macOS drops keyup events while Cmd (Meta) is held — clear all pressed keys
-    if (this.isMetaEvent(e) || e.metaKey) {
-      this.heldCodes.clear();
-      return;
-    }
-
-    if (PREVENT_DEFAULT_CODES.has(e.code) && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
-    }
-
-    // Ignore IME composition & dead keys for text entry
-    if (!e.isComposing && e.key !== 'Dead' && e.key !== 'Process' && !e.ctrlKey && !e.altKey) {
-      if (e.key.length === 1) {
-        this.queuedTypedKeys.push(e.key);
-      }
-    }
-
     if (!e.repeat) {
       this.queuedCodes.add(e.code);
-      const isShiftedChar =
-        e.shiftKey ||
-        e.key === '*' ||
-        e.key === '?' ||
-        e.key === '+' ||
-        e.key === '_' ||
-        e.key === '>' ||
-        e.key === '<' ||
-        e.key === ':' ||
-        (e.key.length === 1 && e.key >= 'A' && e.key <= 'Z');
-      if (isShiftedChar) {
-        this.queuedShiftedCodes.add(e.code);
-      }
+    }
+
+    if (e.code === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
     }
 
     const action = KEY_TO_ACTION[e.code];
     if (action) {
+      if (
+        e.code === 'ArrowUp' ||
+        e.code === 'ArrowDown' ||
+        e.code === 'ArrowLeft' ||
+        e.code === 'ArrowRight' ||
+        e.code === 'Space' ||
+        e.code === 'PageUp' ||
+        e.code === 'PageDown' ||
+        e.code === 'Home' ||
+        e.code === 'End' ||
+        e.code === 'F1' ||
+        e.code === 'F2' ||
+        e.code === 'F10'
+      ) {
+        e.preventDefault();
+      }
+
       if (!e.repeat || action === 'up' || action === 'down' || action === 'left' || action === 'right') {
         this.queuedActions.add(action);
       }
@@ -161,16 +115,12 @@ export class InputManager {
 
     this.heldCodes.add(e.code);
 
-    if (!e.repeat && !e.ctrlKey && !e.altKey) {
+    if (!e.repeat && !e.metaKey && !e.ctrlKey && !e.altKey) {
       this.anyKeyQueued = true;
     }
   };
 
   private handleKeyUp = (e: KeyboardEvent): void => {
-    if (this.isMetaEvent(e)) {
-      this.heldCodes.clear();
-      return;
-    }
     this.heldCodes.delete(e.code);
   };
 
@@ -178,8 +128,6 @@ export class InputManager {
     this.heldCodes.clear();
     this.queuedActions.clear();
     this.queuedCodes.clear();
-    this.queuedShiftedCodes.clear();
-    this.queuedTypedKeys.length = 0;
     this.anyKeyQueued = false;
   };
 
@@ -222,11 +170,6 @@ export class InputManager {
     const justPressedCodes = new Set<string>(this.queuedCodes);
     this.queuedCodes.clear();
 
-    const shiftedCodes = new Set<string>(this.queuedShiftedCodes);
-    this.queuedShiftedCodes.clear();
-
-    const typedKeys = this.queuedTypedKeys.splice(0, this.queuedTypedKeys.length);
-
     const heldCodes = new Set<string>(this.heldCodes);
 
     const held = new Set<InputAction>();
@@ -244,12 +187,10 @@ export class InputManager {
       heldCodes,
       justPressedCodes,
       anyKeyJustPressed,
-      typedKeys,
       has: (action: InputAction) => justPressed.has(action),
       isHeld: (action: InputAction) => held.has(action),
       isCodeHeld: (code: string) => heldCodes.has(code),
       wasCodeJustPressed: (code: string) => justPressedCodes.has(code),
-      wasCodeShifted: (code: string) => shiftedCodes.has(code),
     };
   }
 }
