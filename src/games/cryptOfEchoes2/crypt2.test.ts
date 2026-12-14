@@ -219,8 +219,8 @@ test('Walkable Emberfall Town supports movement, doors, Esc exit positioning, NP
   assert.ok(txt.includes('EMBERFALL PLAZA'));
   assert.ok(txt.includes('TOWN MAP'));
   assert.ok(txt.includes('STATUS'));
-  assert.ok(txt.includes('CHRONICLE'));
-  assert.ok(txt.includes(TOWN_MAP_LEGEND));
+  assert.ok(txt.includes('[TAB] MAP'));
+  assert.ok(txt.includes('[H] HELP'));
   assert.equal(/[░▒▓]/.test(txt), false);
 
   // Walk in front of Blacksmith door (4, 5) facing North (0) and step onto B (4, 4)
@@ -947,10 +947,12 @@ test('Layout Swap: MAP MAIN default geometry, [V] toggle in Title/Town/Dungeon, 
 
   // Exact panel dimensions check for 80x25 in both modes with zero overlap
   const mapMain = computeHudLayout(80, 25, 'mapMain');
-  assert.deepEqual(mapMain.map, { x: 1, y: 1, w: 47, h: 22 });
-  assert.deepEqual(mapMain.view3d, { x: 49, y: 1, w: 30, h: 10 });
-  assert.deepEqual(mapMain.status, { x: 49, y: 11, w: 30, h: 7 });
-  assert.deepEqual(mapMain.chronicle, { x: 49, y: 18, w: 30, h: 5 });
+  assert.deepEqual(mapMain.map, { x: 1, y: 1, w: 51, h: 11 });
+  assert.deepEqual(mapMain.view3d, { x: 52, y: 1, w: 27, h: 8 });
+  assert.deepEqual(mapMain.status, { x: 52, y: 9, w: 27, h: 7 });
+  assert.deepEqual(mapMain.chronicle, { x: 1, y: 16, w: 51, h: 8 });
+  assert.deepEqual(mapMain.skills, { x: 1, y: 12, w: 51, h: 3 });
+  assert.deepEqual(mapMain.questJournal, { x: 52, y: 16, w: 27, h: 8 });
 
   const viewMain = computeHudLayout(80, 25, 'viewMain');
   assert.deepEqual(viewMain.view3d, { x: 1, y: 1, w: 42, h: 22 });
@@ -987,7 +989,7 @@ test('Layout Swap: MAP MAIN default geometry, [V] toggle in Title/Town/Dungeon, 
   let townTxt = gridText(grid);
   assert.ok(townTxt.includes('EMBERFALL TOWN MAP'));
   assert.ok(townTxt.includes('EMBERFALL SQUARE'));
-  assert.ok(townTxt.includes('[V]VIEW'));
+  assert.ok(townTxt.includes('[V] VIEW'));
   assert.equal(/[░▒▓]/.test(townTxt), false);
 
   // Switch to viewMain in Town, save & reload -> remembers 'viewMain'

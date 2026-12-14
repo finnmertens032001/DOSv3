@@ -623,7 +623,10 @@ export function renderTownScreen(
   grid: CharGrid,
   core: CryptOfEchoes2Core,
   renderStatusBox: (grid: CharGrid, core: CryptOfEchoes2Core, rect?: PanelRect) => void,
-  renderChronicleBox: (grid: CharGrid, core: CryptOfEchoes2Core, rect?: PanelRect) => void
+  renderChronicleBox: (grid: CharGrid, core: CryptOfEchoes2Core, rect?: PanelRect) => void,
+  renderSkillHotbar?: (grid: CharGrid, core: CryptOfEchoes2Core, rect: PanelRect) => void,
+  renderResourceBarsRow?: (grid: CharGrid, core: CryptOfEchoes2Core, y: number, x: number, w: number) => void,
+  renderQuestJournalBox?: (grid: CharGrid, core: CryptOfEchoes2Core, rect: PanelRect) => void
 ): void {
   renderTopBar(
     grid,
@@ -661,17 +664,22 @@ export function renderTownScreen(
     });
     renderTownFirstPerson3D(grid, core, layout.view3d);
     renderTownMapBox(grid, core, layout.map, layout.mode);
-    renderStatusBox(grid, core, layout.status);
+    if (layout.mode === 'mapMain') {
+      if (renderSkillHotbar) renderSkillHotbar(grid, core, layout.skills);
+      if (renderResourceBarsRow) renderResourceBarsRow(grid, core, layout.barsY, 1, 51);
+      if (renderQuestJournalBox) renderQuestJournalBox(grid, core, layout.questJournal);
+    }
     renderChronicleBox(grid, core, layout.chronicle);
+    renderStatusBox(grid, core, layout.status);
 
-    const viewBtn = layout.mode === 'mapMain' ? '[V]VIEW' : '[V]MAP';
-    grid.text(
-      1,
-      layout.hintRow1Y,
-      fitText(`[W/S]WALK [A/D]TURN [ENT]ACT [TAB]MAP ${viewBtn} [C]HAR [I]NV [M]GATE`, 78, 'clip'),
+    const viewBtn = layout.mode === 'mapMain' ? '[V] VIEW' : '[V] MAP';
+    grid.textCentered(
+      layout.footerY,
+      fitText(`[TAB] MAP   ${viewBtn}   [C] CHAR   [I] INV   [H] HELP`, 78, 'clip'),
       GLYPH_PALETTE.uiDim
     );
-    grid.text(1, layout.hintRow2Y, fitText(`${TOWN_MAP_LEGEND}  [H]ELP  [ESC] MENU`, 78, 'clip'), GLYPH_PALETTE.item);
+
+
 
     if (core.regionEntrancePrompt) {
       const boxW = 46;
@@ -752,7 +760,7 @@ function renderTownMapBox(
 
   const innerW = rect.w - 2;
   const innerH = rect.h - 2;
-  const hasRichFooter = isMain && rect.h >= 14;
+  const hasRichFooter = isMain && rect.h >= 10;
   const footerRows = hasRichFooter ? 2 : 1;
   const mapRowsAvail = Math.max(3, innerH - footerRows);
   const maxTileCols = Math.max(5, Math.floor((innerW - 1) / 2));
@@ -902,16 +910,24 @@ function renderTownMapBox(
       : `${EMBERFALL_REGION_LEGEND_TEXT} [TAB]`;
     grid.text(rowX, legendY, fitText(footerLegend, maxRowW, 'clip'), GLYPH_PALETTE.uiDim);
   } else {
+    const questTag = hasTurnIn ? '[?]GUILD' : hasAvailable ? '[!]GUILD' : '';
+    const footerLegend = inTown ? 'B:Sm A:Al G:Gd I:In ^:Gt P:Pad' : EMBERFALL_REGION_LEGEND_TEXT;
+    const maxRowW = Math.max(10, rect.w - 4);
+    const roomSpace = questTag ? Math.max(8, maxRowW - questTag.length - 1) : maxRowW;
     grid.text(
       rect.x + 2,
       rect.y + rect.h - 2,
-      fitText(
-        inTown ? 'B:Sm A:Al G:Gd I:In ^:Gt P:Pad' : EMBERFALL_REGION_LEGEND_TEXT,
-        Math.max(10, rect.w - 4),
-        'clip'
-      ),
+      fitText(footerLegend, roomSpace, 'clip'),
       GLYPH_PALETTE.uiDim
     );
+    if (questTag) {
+      grid.text(
+        rect.x + rect.w - 2 - questTag.length,
+        rect.y + rect.h - 2,
+        questTag,
+        hasTurnIn ? GLYPH_PALETTE.good : GLYPH_PALETTE.item
+      );
+    }
   }
 }
 

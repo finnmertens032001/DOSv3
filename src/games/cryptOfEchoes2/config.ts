@@ -251,7 +251,7 @@ export const GLYPH_PALETTE: Record<
   cyan: '#55ffff',
 };
 
-export type LayoutMode = 'mapMain' | 'viewMain';
+export type LayoutMode = 'mapMain' | 'viewMain' | 'sketch';
 
 export const DEFAULT_LAYOUT_MODE: LayoutMode = 'mapMain';
 
@@ -268,14 +268,25 @@ export interface HudLayout {
   view3d: PanelRect;
   status: PanelRect;
   chronicle: PanelRect;
+  skills: PanelRect;
+  barsY: number;
+  questJournal: PanelRect;
   topBarY: number;
+  footerY: number;
   hintRow1Y: number;
   hintRow2Y: number;
 }
 
 /**
- * Computes non-overlapping 4-panel HUD geometry for both 'mapMain' (default)
- * and 'viewMain' (classic) across 80x25 or larger text grids.
+ * Computes non-overlapping HUD geometry adhering to the user's layout sketch:
+ * - Top-left: Main Map (or 3D view in viewMain)
+ * - Under Map: 9 Skill, Spell & item slots box
+ * - Below Hotbar: Resource progress bars row (HP red, ENE blue, EXP yellow)
+ * - Bottom-left: Large Chronicle and NPC dialogue box
+ * - Top-right: 3D Preview viewport (or Map in viewMain)
+ * - Middle-right: Status box
+ * - Bottom-right: Quest Journal box
+ * - Row 24: Single bloatless footer row
  */
 export function computeHudLayout(
   cols: number,
@@ -284,48 +295,60 @@ export function computeHudLayout(
 ): HudLayout {
   const safeCols = Math.max(78, cols);
   const safeRows = Math.max(25, rows);
-  const wsY = 1;
-  const wsH = safeRows - 3; // Leaves row 0 top bar & rows-2..rows-1 bottom hints
-  const usableW = safeCols - 2; // x = 1 .. cols - 2
   const topBarY = 0;
-  const hintRow1Y = safeRows - 2;
+  const footerY = safeRows - 1; // Row 24 in 80x25
+  const hintRow1Y = safeRows - 1;
   const hintRow2Y = safeRows - 1;
 
+  // Left column width = 51 (x = 1..51), Right column width = 27 (x = 52..78)
+  const leftW = safeCols === 80 ? 51 : Math.round((safeCols - 2) * 0.65);
+  const rightX = 1 + leftW;
+  const rightW = safeCols - 2 - leftW;
+
+  const mapH = 11;
+  const skillsH = 3;
+  const barsY = 1 + mapH + skillsH; // 15
+  const chronicleH = safeRows - 1 - (barsY + 1); // 24 - 16 = 8
+
+  const view3dH = 8;
+  const statusH = 7;
+  const questJournalH = safeRows - 1 - (1 + view3dH + statusH); // 24 - 16 = 8
+
   if (mode === 'viewMain') {
-    const viewW = safeCols === 80 ? 42 : Math.round(usableW * 0.54);
+    const viewW = safeCols === 80 ? 42 : Math.round((safeCols - 2) * 0.54);
     const rightX = 1 + viewW + 1;
-    const rightW = usableW - viewW - 1;
-    const mapH = safeRows === 25 ? 10 : Math.max(10, Math.round(wsH * 0.45));
-    const statusH = Math.min(7, Math.max(5, wsH - mapH - 5));
-    const chronicleH = wsH - mapH - statusH;
+    const rightW = safeCols - 2 - viewW - 1;
+    const mapH = 10;
+    const statusH = 7;
+    const chronicleH = 5;
     return {
       mode,
-      view3d: { x: 1, y: wsY, w: viewW, h: wsH },
-      map: { x: rightX, y: wsY, w: rightW, h: mapH },
-      status: { x: rightX, y: wsY + mapH, w: rightW, h: statusH },
-      chronicle: { x: rightX, y: wsY + mapH + statusH, w: rightW, h: chronicleH },
+      view3d: { x: 1, y: 1, w: viewW, h: 22 },
+      map: { x: rightX, y: 1, w: rightW, h: mapH },
+      status: { x: rightX, y: 1 + mapH, w: rightW, h: statusH },
+      chronicle: { x: rightX, y: 1 + mapH + statusH, w: rightW, h: chronicleH },
+      skills: { x: rightX, y: 1 + mapH, w: rightW, h: 3 },
+      barsY: 15,
+      questJournal: { x: rightX, y: 1 + mapH + statusH, w: rightW, h: chronicleH },
       topBarY,
+      footerY,
       hintRow1Y,
       hintRow2Y,
     };
   }
 
-  // 'mapMain' (default): ~60-65% wide MAP on Left, ~38-40% wide & ~45% tall 3D VIEW on Right Top
-  const mapW = safeCols === 80 ? 47 : Math.round(usableW * 0.62);
-  const rightX = 1 + mapW + 1;
-  const rightW = usableW - mapW - 1;
-  const viewH = safeRows === 25 ? 10 : Math.max(9, Math.round(wsH * 0.42));
-  const remH = wsH - viewH;
-  const statusH = remH >= 12 ? 7 : Math.max(5, Math.ceil(remH * 0.56));
-  const chronicleH = wsH - viewH - statusH;
-
+  // 'mapMain' (default sketch layout):
   return {
     mode,
-    map: { x: 1, y: wsY, w: mapW, h: wsH },
-    view3d: { x: rightX, y: wsY, w: rightW, h: viewH },
-    status: { x: rightX, y: wsY + viewH, w: rightW, h: statusH },
-    chronicle: { x: rightX, y: wsY + viewH + statusH, w: rightW, h: chronicleH },
+    map: { x: 1, y: 1, w: leftW, h: mapH },
+    skills: { x: 1, y: 1 + mapH, w: leftW, h: skillsH },
+    barsY,
+    chronicle: { x: 1, y: barsY + 1, w: leftW, h: chronicleH },
+    view3d: { x: rightX, y: 1, w: rightW, h: view3dH },
+    status: { x: rightX, y: 1 + view3dH, w: rightW, h: statusH },
+    questJournal: { x: rightX, y: 1 + view3dH + statusH, w: rightW, h: questJournalH },
     topBarY,
+    footerY,
     hintRow1Y,
     hintRow2Y,
   };

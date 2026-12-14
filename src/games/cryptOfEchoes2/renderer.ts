@@ -176,7 +176,15 @@ export function renderCryptOfEchoes2(grid: CharGrid, core: CryptOfEchoes2Core): 
         renderJournalScreen(grid, core);
         return;
       case 'town':
-        renderTownScreen(grid, core, renderStatusBox, renderChronicleBox);
+        renderTownScreen(
+          grid,
+          core,
+          renderStatusBox,
+          renderChronicleBox,
+          renderSkillHotbar,
+          renderResourceBarsRow,
+          renderQuestJournalBox
+        );
         return;
       case 'dungeon':
         renderDungeonScreen(grid, core);
@@ -348,26 +356,125 @@ function renderHelpScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
 
   const lines: Array<[string, CellColor]> = [
     ['DUNGEON & TOWN WALKING CONTROLS:', GLYPH_PALETTE.uiTitle],
-    ['  W / UP       Move forward (dungeon bump attacks / town enters door)', GLYPH_PALETTE.uiText],
+    ['  W / UP       Move forward (hold down to keep moving, turns smoothly)', GLYPH_PALETTE.uiText],
     ['  S / DOWN     Step backward   |   A / D / L/R   Turn left / right', GLYPH_PALETTE.uiText],
     ['  Q / E        Strafe left / right   |   SPACE   Attack ahead', GLYPH_PALETTE.uiText],
-    ['  1 / 2        [1] Drink Heal Potion  |  [2] Skills (Strike/Heal/Guard)', GLYPH_PALETTE.uiText],
-    ['  ENTER        Use stairs (< / >), talk to NPCs, or confirm menu', GLYPH_PALETTE.uiText],
+    ['  1..4         [1] Potion  [2] Strike  [3] Heal (LV5)  [4] Guard (LV10)', GLYPH_PALETTE.uiText],
+    ['  ENTER        Use stairs (< / >), talk to NPCs, enter buildings', GLYPH_PALETTE.uiText],
     ['', GLYPH_PALETTE.uiText],
     ['SCREENS, INVENTORY & TRAVEL:', GLYPH_PALETTE.uiTitle],
-    ['  TAB          Full-Screen Explored Map Overlay (Dungeon & Town)', GLYPH_PALETTE.uiText],
-    ['  C            Character screen (allocate STR/AGI/VIT/ENE)', GLYPH_PALETTE.uiText],
-    ['  I            Inventory & Live Gear Compare ([D] Drop, [S] Sell in town)', GLYPH_PALETTE.uiText],
-    ['  J / M / T    [J] Quests  |  [M] World Map Gate  |  [T] Town Portal', GLYPH_PALETTE.uiText],
-    ['  V            Toggle HUD layout: MAP MAIN (default) / 3D VIEW MAIN', GLYPH_PALETTE.uiText],
-    ['  HEARTH INN   Rest & Save, or Rename / Restyle symbol & VGA color', GLYPH_PALETTE.uiText],
-    ['  F10 / ESC    F10: CRT Monitor OSD  |  ESC: Close / Exit to DOS', GLYPH_PALETTE.uiText],
+    ['  TAB          Full-Screen Explored Region & Dungeon Map Overlay', GLYPH_PALETTE.uiText],
+    ['  V            Toggle primary view: MAP MAIN / 3D VIEW MAIN', GLYPH_PALETTE.uiText],
+    ['  C / I / J    [C] Character & Stats  |  [I] Inventory  |  [J] Quest Log', GLYPH_PALETTE.uiText],
+    ['  M / T        [M] World Map Gate  |  [T] Town Recall Portal', GLYPH_PALETTE.uiText],
+    ['  TOWN SHOPS   B=Blacksmith  A=Alchemist  G=Guild  I=Inn  ^=Gate  P=Portal', GLYPH_PALETTE.item],
+    ['  F10 / ESC    F10: CRT Monitor OSD  |  ESC: Menu / Exit to DOS', GLYPH_PALETTE.uiDim],
   ];
   lines.forEach(([txt, col], idx) => {
     grid.text(4, 3 + idx, fitText(txt, 72, 'clip'), col);
   });
 
   grid.textCentered(23, fitText('[ENTER / ESC / H] RETURN TO GAME', 78, 'clip'), GLYPH_PALETTE.uiHighlight);
+}
+
+export function renderSkillHotbar(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core,
+  rect: PanelRect
+): void {
+  const potCount = core.potionCount;
+  grid.box(rect.x, rect.y, rect.w, rect.h, {
+    color: GLYPH_PALETTE.uiFrame,
+    title: `SKILLS & ITEMS [POT:${potCount}]`,
+    titleColor: GLYPH_PALETTE.uiTitle,
+  });
+
+  const rowY = rect.y + 1;
+  const hasPot = potCount > 0;
+  const canStrike = core.ep >= 6;
+  const canHeal = core.level >= 5 && core.ep >= 8;
+  const canGuard = core.level >= 10 && core.ep >= 7;
+
+  const slots: Array<{ text: string; color: CellColor }> = [
+    { text: '[1]POT', color: hasPot ? GLYPH_PALETTE.good : GLYPH_PALETTE.uiDim },
+    { text: '[2]STR', color: canStrike ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiDim },
+    { text: core.level < 5 ? '[3]L.5' : '[3]HEL', color: canHeal ? '#55ffff' : GLYPH_PALETTE.uiDim },
+    { text: core.level < 10 ? '[4]L10' : '[4]GRD', color: canGuard ? '#ffaa55' : GLYPH_PALETTE.uiDim },
+    { text: '[5]', color: GLYPH_PALETTE.uiDim },
+    { text: '[6]', color: GLYPH_PALETTE.uiDim },
+    { text: '[7]', color: GLYPH_PALETTE.uiDim },
+    { text: '[8]', color: GLYPH_PALETTE.uiDim },
+    { text: '[9]', color: GLYPH_PALETTE.uiDim },
+  ];
+
+  let curX = rect.x + 2;
+  slots.forEach((s) => {
+    grid.text(curX, rowY, s.text, s.color);
+    curX += s.text.length + 1;
+  });
+}
+
+export function renderResourceBarsRow(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core,
+  y: number,
+  startX = 1,
+  totalW = 51
+): void {
+  const hpBarW = 5;
+  const hpRatio = core.maxHp > 0 ? Math.max(0, Math.min(1, core.hp / core.maxHp)) : 0;
+  const hpFilled = Math.round(hpRatio * hpBarW);
+  const hpEmpty = hpBarW - hpFilled;
+  const hpText = `HP:[${'#'.repeat(hpFilled)}${'-'.repeat(hpEmpty)}] ${core.hp}/${core.maxHp}`;
+
+  const eneBarW = 5;
+  const eneRatio = core.maxEp > 0 ? Math.max(0, Math.min(1, core.ep / core.maxEp)) : 0;
+  const eneFilled = Math.round(eneRatio * eneBarW);
+  const eneEmpty = eneBarW - eneFilled;
+  const eneText = `ENE:[${'#'.repeat(eneFilled)}${'-'.repeat(eneEmpty)}] ${core.ep}/${core.maxEp}`;
+
+  const expBarW = 5;
+  const expNeeded = core.level * 100;
+  const expRatio = expNeeded > 0 ? Math.max(0, Math.min(1, core.exp / expNeeded)) : 0;
+  const expFilled = Math.round(expRatio * expBarW);
+  const expEmpty = expBarW - expFilled;
+  const expPct = Math.min(999, Math.floor(expRatio * 100));
+  const expText = `EXP:[${'#'.repeat(expFilled)}${'-'.repeat(expEmpty)}] ${expPct}%`;
+
+  let curX = startX;
+  for (let i = 0; i < hpText.length; i++) {
+    const ch = hpText[i]!;
+    let col: CellColor = GLYPH_PALETTE.uiText;
+    if (i < 3) col = '#ff5555';
+    else if (ch === '[' || ch === ']') col = GLYPH_PALETTE.uiFrame;
+    else if (ch === '#') col = '#ff5555';
+    else if (ch === '-') col = GLYPH_PALETTE.uiDim;
+    grid.put(curX + i, y, ch, col);
+  }
+
+  curX += hpText.length + 2;
+
+  for (let i = 0; i < eneText.length; i++) {
+    const ch = eneText[i]!;
+    let col: CellColor = GLYPH_PALETTE.uiText;
+    if (i < 4) col = '#5555ff';
+    else if (ch === '[' || ch === ']') col = GLYPH_PALETTE.uiFrame;
+    else if (ch === '#') col = '#5555ff';
+    else if (ch === '-') col = GLYPH_PALETTE.uiDim;
+    grid.put(curX + i, y, ch, col);
+  }
+
+  curX += eneText.length + 2;
+
+  for (let i = 0; i < expText.length; i++) {
+    const ch = expText[i]!;
+    let col: CellColor = GLYPH_PALETTE.item;
+    if (i < 4) col = '#ffff55';
+    else if (ch === '[' || ch === ']') col = GLYPH_PALETTE.uiFrame;
+    else if (ch === '#') col = '#ffff55';
+    else if (ch === '-') col = GLYPH_PALETTE.uiDim;
+    grid.put(curX + i, y, ch, col);
+  }
 }
 
 // ==================== DUNGEON 80x25 VIEW ====================
@@ -412,20 +519,18 @@ function renderDungeonScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
   }
 
   renderDungeonAutomap(grid, core, fl, layout.map, layout.mode);
-  renderStatusBox(grid, core, layout.status);
+  if (layout.mode === 'mapMain') {
+    renderSkillHotbar(grid, core, layout.skills);
+    renderResourceBarsRow(grid, core, layout.barsY, 1, 51);
+    renderQuestJournalBox(grid, core, layout.questJournal);
+  }
   renderChronicleBox(grid, core, layout.chronicle);
+  renderStatusBox(grid, core, layout.status);
 
-  grid.text(
-    1,
-    layout.hintRow1Y,
-    fitText('[W/UP]FWD [A/D]TURN [Q/E]STRF [SPC]ATK [1]POT [2]SKL [TAB]MAP', 78, 'clip'),
-    GLYPH_PALETTE.uiDim
-  );
-  const viewBtn = layout.mode === 'mapMain' ? '[V]VIEW' : '[V]MAP';
-  grid.text(
-    1,
-    layout.hintRow2Y,
-    fitText(`[C]HAR [I]NV [J]OURNAL [M]AP [T]OWN ${viewBtn} [H]ELP [ESC] MENU`, 78, 'clip'),
+  const viewBtn = layout.mode === 'mapMain' ? '[V] VIEW' : '[V] MAP';
+  grid.textCentered(
+    layout.footerY,
+    fitText(`[TAB] MAP   ${viewBtn}   [C] CHAR   [I] INV   [H] HELP`, 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
 }
@@ -473,7 +578,7 @@ function renderDungeonAutomap(
 
   const innerW = rect.w - 2;
   const innerH = rect.h - 2;
-  const hasRichFooter = isMain && rect.h >= 14;
+  const hasRichFooter = isMain && rect.h >= 10;
   const footerRows = hasRichFooter ? 2 : 1;
   const mapRowsAvail = Math.max(3, innerH - footerRows);
   const maxTileCols = Math.max(5, Math.floor((innerW - 1) / 2));
@@ -724,6 +829,57 @@ export function renderChronicleBox(
   renderWrappedLogBlock(grid, core.logs, rect.x + 2, rect.y + 1, maxW, maxLines, '#ffffff');
 }
 
+export function renderQuestJournalBox(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core,
+  rect: PanelRect
+): void {
+  grid.box(rect.x, rect.y, rect.w, rect.h, {
+    color: GLYPH_PALETTE.uiFrame,
+    title: 'QUEST JOURNAL',
+    titleColor: GLYPH_PALETTE.uiTitle,
+  });
+
+  const innerW = Math.max(10, rect.w - 4);
+  const innerX = rect.x + 2;
+  const startY = rect.y + 1;
+
+  const curQuest =
+    core.getCurrentActiveQuest() ??
+    (core.activeQuests[0]
+      ? {
+          record: core.activeQuests[0],
+          def: QUESTS_CONFIG.find((q) => q.id === core.activeQuests[0]!.questId)!,
+        }
+      : null);
+
+  if (!curQuest || !curQuest.def) {
+    grid.text(innerX, startY, fitText('No active quest.', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(innerX, startY + 1, fitText('Visit Adventurers Guild', innerW, 'clip'), GLYPH_PALETTE.uiText);
+    grid.text(innerX, startY + 2, fitText('in Emberfall Town [G]', innerW, 'clip'), GLYPH_PALETTE.item);
+    grid.text(innerX, startY + 4, fitText('Bounties award gold,', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(innerX, startY + 5, fitText('rare loot & EXP!', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    return;
+  }
+
+  const { record, def } = curQuest;
+  grid.text(innerX, startY, scrollText(def.title, innerW, core.clock), GLYPH_PALETTE.uiTitle);
+  grid.text(innerX, startY + 1, scrollText(`Tgt: ${def.targetName}`, innerW, core.clock), GLYPH_PALETTE.uiText);
+
+  if (record.completed) {
+    grid.text(innerX, startY + 2, fitText('READY TO TURN IN!', innerW, 'clip'), GLYPH_PALETTE.uiHighlight);
+    grid.text(innerX, startY + 3, fitText('Return to Guild [G]', innerW, 'clip'), GLYPH_PALETTE.good);
+  } else {
+    grid.text(innerX, startY + 2, fitText(`Kills: ${record.progress}/${def.targetCount}`, innerW, 'clip'), GLYPH_PALETTE.uiText);
+    const hab = getQuestHabitatInfo(core.overworldMonsters, def);
+    grid.text(innerX, startY + 3, scrollText(`Loc: ${hab.shortLabel}`, innerW, core.clock), GLYPH_PALETTE.item);
+  }
+
+  grid.text(innerX, startY + 4, fitText(`Rwd: ${def.rewardGold}G + ${def.rewardExp}XP`, innerW, 'clip'), GLYPH_PALETTE.item);
+  const cycleHint = core.activeQuests.length > 1 ? '[L/R] Cycle  [J]Log' : '[J] Full Journal';
+  grid.text(innerX, startY + 5, fitText(cycleHint, innerW, 'clip'), GLYPH_PALETTE.uiDim);
+}
+
 // ==================== MAP SELECTOR SCREEN ====================
 
 function renderMapSelector(grid: CharGrid, core: CryptOfEchoes2Core): void {
@@ -803,7 +959,7 @@ function renderMapSelector(grid: CharGrid, core: CryptOfEchoes2Core): void {
     grid.textCentered(12, fitText('[ENTER / Y] TELEPORT     [ESC / N] STAY', 46, 'clip'), GLYPH_PALETTE.uiHighlight, 15, 50);
   }
 
-  grid.textCentered(23, fitText('[UP/DN] SELECT  [ENTER] TRAVEL  [R] NEW MAP  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
+  grid.textCentered(23, fitText('[UP/DN] SELECT  [ENTER] TRAVEL  [R] NEW EXPEDITION  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
 }
 
 // ==================== CHARACTER SCREEN ====================
