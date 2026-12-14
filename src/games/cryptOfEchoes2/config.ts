@@ -189,3 +189,83 @@ export const GLYPH_PALETTE: Record<
   bad: '#ff5555',
   cyan: '#55ffff',
 };
+
+export type LayoutMode = 'mapMain' | 'viewMain';
+
+export const DEFAULT_LAYOUT_MODE: LayoutMode = 'mapMain';
+
+export interface PanelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface HudLayout {
+  mode: LayoutMode;
+  map: PanelRect;
+  view3d: PanelRect;
+  status: PanelRect;
+  chronicle: PanelRect;
+  topBarY: number;
+  hintRow1Y: number;
+  hintRow2Y: number;
+}
+
+/**
+ * Computes non-overlapping 4-panel HUD geometry for both 'mapMain' (default)
+ * and 'viewMain' (classic) across 80x25 or larger text grids.
+ */
+export function computeHudLayout(
+  cols: number,
+  rows: number,
+  mode: LayoutMode = DEFAULT_LAYOUT_MODE
+): HudLayout {
+  const safeCols = Math.max(78, cols);
+  const safeRows = Math.max(25, rows);
+  const wsY = 1;
+  const wsH = safeRows - 3; // Leaves row 0 top bar & rows-2..rows-1 bottom hints
+  const usableW = safeCols - 2; // x = 1 .. cols - 2
+  const topBarY = 0;
+  const hintRow1Y = safeRows - 2;
+  const hintRow2Y = safeRows - 1;
+
+  if (mode === 'viewMain') {
+    const viewW = safeCols === 80 ? 42 : Math.round(usableW * 0.54);
+    const rightX = 1 + viewW + 1;
+    const rightW = usableW - viewW - 1;
+    const mapH = safeRows === 25 ? 10 : Math.max(10, Math.round(wsH * 0.45));
+    const statusH = Math.min(7, Math.max(5, wsH - mapH - 5));
+    const chronicleH = wsH - mapH - statusH;
+    return {
+      mode,
+      view3d: { x: 1, y: wsY, w: viewW, h: wsH },
+      map: { x: rightX, y: wsY, w: rightW, h: mapH },
+      status: { x: rightX, y: wsY + mapH, w: rightW, h: statusH },
+      chronicle: { x: rightX, y: wsY + mapH + statusH, w: rightW, h: chronicleH },
+      topBarY,
+      hintRow1Y,
+      hintRow2Y,
+    };
+  }
+
+  // 'mapMain' (default): ~60-65% wide MAP on Left, ~38-40% wide & ~45% tall 3D VIEW on Right Top
+  const mapW = safeCols === 80 ? 47 : Math.round(usableW * 0.62);
+  const rightX = 1 + mapW + 1;
+  const rightW = usableW - mapW - 1;
+  const viewH = safeRows === 25 ? 10 : Math.max(9, Math.round(wsH * 0.42));
+  const remH = wsH - viewH;
+  const statusH = remH >= 12 ? 7 : Math.max(5, Math.ceil(remH * 0.56));
+  const chronicleH = wsH - viewH - statusH;
+
+  return {
+    mode,
+    map: { x: 1, y: wsY, w: mapW, h: wsH },
+    view3d: { x: rightX, y: wsY, w: rightW, h: viewH },
+    status: { x: rightX, y: wsY + viewH, w: rightW, h: statusH },
+    chronicle: { x: rightX, y: wsY + viewH + statusH, w: rightW, h: chronicleH },
+    topBarY,
+    hintRow1Y,
+    hintRow2Y,
+  };
+}

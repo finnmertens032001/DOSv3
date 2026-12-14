@@ -1,9 +1,11 @@
 import {
+  DEFAULT_LAYOUT_MODE,
   DEFAULT_PLAYER_COLOR_ID,
   DEFAULT_PLAYER_SYMBOL,
   GAME2_CONFIG,
   PLAYER_COLOR_SWATCHES,
   PLAYER_SYMBOLS,
+  type LayoutMode,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -93,6 +95,7 @@ export interface SaveDataV1 {
   mapLeftAt?: Record<string, number>;
   visitSeed: number;
   slainCount: number;
+  layoutMode?: LayoutMode;
   savedAt: number;
 }
 
@@ -210,6 +213,10 @@ export function normalizePlayerColorId(colorId?: string): string {
   return colorId && PLAYER_COLOR_SWATCHES.some((c) => c.id === colorId)
     ? colorId
     : DEFAULT_PLAYER_COLOR_ID;
+}
+
+export function normalizeLayoutMode(mode?: string): LayoutMode {
+  return mode === 'viewMain' ? 'viewMain' : DEFAULT_LAYOUT_MODE;
 }
 
 const memoryFallback = new Map<string, string>();

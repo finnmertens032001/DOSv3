@@ -4,10 +4,13 @@ import { CharGrid } from '../../engine/grid';
 import type { InputAction, InputState } from '../../engine/input';
 import { compareGearItem } from './compare';
 import {
+  DEFAULT_LAYOUT_MODE,
   DUNGEON_GEN_CONFIG,
   GAME2_CONFIG,
   PLAYER_COLOR_SWATCHES,
   PLAYER_SYMBOLS,
+  computeHudLayout,
+  type PanelRect,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -374,8 +377,8 @@ test('Dungeon movement, room reveal, compass, dying frame, [TAB] full map, and f
   const grid = new CharGrid();
   renderCryptOfEchoes2(grid, core);
   const fullText = gridText(grid);
-  assert.ok(fullText.includes('ROOM VIEW [') || fullText.includes('CORRIDOR VIEW ['));
-  assert.ok(fullText.includes('AUTOMAP'));
+  assert.ok(fullText.includes('3D [') || fullText.includes('ROOM VIEW ['));
+  assert.ok(fullText.includes('FL.1 MAP') || fullText.includes('AUTOMAP'));
   assert.ok(fullText.includes('STATUS'));
   assert.ok(fullText.includes('CHRONICLE'));
   assert.equal(/[░▒▓]/.test(fullText), false);
@@ -456,18 +459,26 @@ function buildControlledFloor(rows: string[], roomRect?: { x: number; y: number;
   };
 }
 
-function viewportRowSlice(grid: CharGrid, vpInnerRow: number): string {
-  // VP_X=1, VP_Y=1 -> inner viewport spans cols 2..41, rows 2..21
+function viewportRowSlice(grid: CharGrid, vpInnerRow: number, rect: PanelRect = { x: 1, y: 1, w: 42, h: 22 }): string {
   let s = '';
-  const gy = 2 + vpInnerRow;
-  for (let gx = 2; gx < 42; gx++) {
+  const gy = rect.y + 1 + vpInnerRow;
+  for (let gx = rect.x + 1; gx < rect.x + rect.w - 1; gx++) {
     s += grid.get(gx, gy)?.char ?? ' ';
   }
   return s;
 }
 
+function viewportAllText(grid: CharGrid, rect: PanelRect): string {
+  const rows: string[] = [];
+  for (let r = 0; r < rect.h - 2; r++) {
+    rows.push(viewportRowSlice(grid, r, rect));
+  }
+  return rows.join('\n');
+}
+
 test('FIX 1: Tile-accurate 3D view handles (a) rooms all 4 facings, (b) corridors, (c) doorways, (d) side openings, (e) against wall, and [F2] debug grid', () => {
   const core = new CryptOfEchoes2Core(true);
+  core.layoutMode = 'viewMain'; // Test exact 40x20 classic geometry
   const grid = new CharGrid();
 
   // (a) Large 7x7 open room surrounded by walls: standing in center (4,4) facing N, E, S, W
@@ -850,7 +861,8 @@ test('Cracked Seal and themed TRINKET junk loot: floor spawns, Chronicle log, In
   core.transition.active = false;
   const grid = new CharGrid();
   renderCryptOfEchoes2(grid, core);
-  assert.ok(viewportRowSlice(grid, 15).includes('o'), 'Expected small flat glyph o on dungeon floor');
+  const vpRect = computeHudLayout(80, 25, core.layoutMode).view3d;
+  assert.ok(viewportAllText(grid, vpRect).includes('o'), 'Expected small flat glyph o on dungeon floor');
 
   const bagBefore = core.inventory.length;
   core.update(makeInput(['up']), 0.016);
@@ -918,5 +930,175 @@ test('Cracked Seal and themed TRINKET junk loot: floor spawns, Chronicle log, In
   core.update(makeInput(['confirm'], ['Enter']), 0.016);
   assert.equal(core.gold, goldBeforeCoin + coin.value);
 });
+
+test('Layout Swap: MAP MAIN default geometry, [V] toggle in Title/Town/Dungeon, modifier guard, persistence & old save migration', () => {
+  clearSaveData();
+
+  // Exact panel dimensions check for 80x25 in both modes with zero overlap
+  const mapMain = computeHudLayout(80, 25, 'mapMain');
+  assert.deepEqual(mapMain.map, { x: 1, y: 1, w: 47, h: 22 });
+  assert.deepEqual(mapMain.view3d, { x: 49, y: 1, w: 30, h: 10 });
+  assert.deepEqual(mapMain.status, { x: 49, y: 11, w: 30, h: 7 });
+  assert.deepEqual(mapMain.chronicle, { x: 49, y: 18, w: 30, h: 5 });
+
+  const viewMain = computeHudLayout(80, 25, 'viewMain');
+  assert.deepEqual(viewMain.view3d, { x: 1, y: 1, w: 42, h: 22 });
+  assert.deepEqual(viewMain.map, { x: 44, y: 1, w: 35, h: 10 });
+  assert.deepEqual(viewMain.status, { x: 44, y: 11, w: 35, h: 7 });
+  assert.deepEqual(viewMain.chronicle, { x: 44, y: 18, w: 35, h: 5 });
+
+  // Title defaults to MAP MAIN and toggles via KeyV (ignored when Ctrl/Alt/Meta held)
+  const titleCore = new CryptOfEchoes2Core(false);
+  assert.equal(titleCore.screen, 'title');
+  assert.equal(titleCore.layoutMode, DEFAULT_LAYOUT_MODE);
+  assert.equal(titleCore.layoutMode, 'mapMain');
+
+  titleCore.update(
+    {
+      ...makeInput([], ['KeyV']),
+      isCodeHeld: (c) => c === 'ControlLeft',
+    },
+    0.016
+  );
+  assert.equal(titleCore.layoutMode, 'mapMain');
+
+  titleCore.update(makeInput([], ['KeyV']), 0.016);
+  assert.equal(titleCore.layoutMode, 'viewMain');
+  const grid = new CharGrid();
+  renderCryptOfEchoes2(grid, titleCore);
+  assert.ok(gridText(grid).includes('3D VIEW MAIN'));
+
+  // Town toggles via KeyV and persists in save
+  const core = new CryptOfEchoes2Core(true);
+  assert.equal(core.screen, 'town');
+  assert.equal(core.layoutMode, 'mapMain');
+  renderCryptOfEchoes2(grid, core);
+  let townTxt = gridText(grid);
+  assert.ok(townTxt.includes('EMBERFALL TOWN MAP'));
+  assert.ok(townTxt.includes('EMBERFALL SQUARE'));
+  assert.ok(townTxt.includes('[V]VIEW'));
+  assert.equal(/[░▒▓]/.test(townTxt), false);
+
+  // Switch to viewMain in Town, save & reload -> remembers 'viewMain'
+  core.update(makeInput([], ['KeyV']), 0.016);
+  assert.equal(core.layoutMode, 'viewMain');
+  core.autosave();
+  const reloaded = new CryptOfEchoes2Core();
+  assert.equal(reloaded.loadFromSave(), true);
+  assert.equal(reloaded.layoutMode, 'viewMain');
+
+  // Switch back to mapMain in Dungeon
+  reloaded.enterDungeonMap(0, 1, true);
+  reloaded.update(makeInput([], ['KeyV']), 0.016);
+  assert.equal(reloaded.layoutMode, 'mapMain');
+  renderCryptOfEchoes2(grid, reloaded);
+  const dngTxt = gridText(grid);
+  assert.ok(dngTxt.includes('FL.1 MAP'));
+  assert.ok(dngTxt.includes('3D ['));
+  assert.ok(dngTxt.includes('KEY:'));
+  assert.ok(dngTxt.includes('?QST'));
+  assert.equal(/[░▒▓]/.test(dngTxt), false);
+
+  // Old save without layoutMode migrates to default 'mapMain'
+  writeSaveData({
+    version: 1,
+    heroName: 'MIGRATE',
+    playerSymbol: '@',
+    playerColorId: 'yellow',
+    hasProfile: true,
+    level: 2,
+    exp: 10,
+    hp: 30,
+    ep: 20,
+    gold: 50,
+    stats: { str: 5, agi: 5, vit: 5, ene: 5 },
+    unspentPoints: 0,
+    equipped: { weapon: null, armor: null, charm: null },
+    inventory: [],
+    activeQuests: [],
+    completedQuestIds: [],
+    defeatedBossMapIds: [],
+    highestMapIndex: 0,
+    location: 'town',
+    currentMapIndex: 0,
+    currentFloor: 1,
+    visitSeed: 10,
+    slainCount: 0,
+    savedAt: Date.now(),
+  });
+  const legacy = new CryptOfEchoes2Core();
+  assert.equal(legacy.loadFromSave(), true);
+  assert.equal(legacy.layoutMode, 'mapMain');
+});
+
+test('Layout Swap: Compact 30x10 3D viewport & upgraded Main Map dim-vs-bright rooms, whole Town Y fit, and sprite fallback work cleanly', () => {
+  const core = new CryptOfEchoes2Core(true);
+  assert.equal(core.layoutMode, 'mapMain');
+  const layout = computeHudLayout(80, 25, 'mapMain');
+  const grid = new CharGrid();
+
+  // Town Map 28x13 renders whole vertically without scrolling & shows Guild quest cue
+  renderCryptOfEchoes2(grid, core);
+  assert.equal(grid.get(layout.map.x, layout.map.y)?.char, '┌');
+  assert.equal(grid.get(layout.view3d.x, layout.view3d.y)?.char, '┌');
+  assert.ok(gridText(grid).includes('[!]GUILD'));
+
+  // Room vs Corridor in 30x10 3D viewport + compact monster sprite fallback without clipping box border
+  const roomRows = [
+    '#######',
+    '#.....#',
+    '#.....#',
+    '#.....#',
+    '#.....#',
+    '#######',
+  ];
+  const fl = buildControlledFloor(roomRows, { x: 1, y: 1, w: 5, h: 4, name: 'Vault' });
+  fl.visited[1]![1] = true;
+  fl.visited[5]![6] = false; // unexplored tile
+  fl.monsters.push({
+    uid: 'giant_test',
+    templateId: 'boss_test',
+    def: {
+      id: 'boss_test',
+      name: 'OVERSIZED WYRM',
+      shortGlyph: 'W',
+      hp: 40,
+      atk: 5,
+      def: 1,
+      exp: 50,
+      goldMin: 10,
+      goldMax: 10,
+      special: 'none',
+      // Intentionally huge spriteNear (wider/taller than 28x8) -> must fall back to compact spriteMid!
+      spriteNear: Array.from({ length: 12 }, () => 'WWWWWWWWWWWWWWWWWWWWWW'),
+      spriteMid: [' /W\\ ', '<[W]>'],
+      spriteFar: 'W',
+    },
+    x: 3,
+    y: 3,
+    hp: 40,
+    maxHp: 40,
+    awake: true,
+    dead: false,
+    turnCounter: 0,
+    isBoss: true,
+  });
+
+  core.floorStates[core.floorKey(core.currentMapConfig.id, 1)] = fl;
+  core.screen = 'dungeon';
+  core.returnScreen = 'dungeon';
+  core.transition.active = false;
+  core.playerPos = { x: 3, y: 4, facing: 0 }; // monster 1 tile ahead at (3,3)
+
+  renderCryptOfEchoes2(grid, core);
+  // Check 3D box frame borders remain completely intact (not overwritten by oversized spriteNear)
+  assert.equal(grid.get(layout.view3d.x, layout.view3d.y + 4)?.char, '│');
+  assert.equal(grid.get(layout.view3d.x + layout.view3d.w - 1, layout.view3d.y + 4)?.char, '│');
+  assert.equal(grid.get(layout.view3d.x + 1, layout.view3d.y + layout.view3d.h - 1)?.char, '─');
+  assert.ok(viewportAllText(grid, layout.view3d).includes('<[W]>'));
+  assert.ok(gridText(grid).includes('POS:(03,04) N VAULT'));
+  assert.equal(/[░▒▓]/.test(gridText(grid)), false);
+});
+
 
 

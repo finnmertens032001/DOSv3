@@ -1,6 +1,7 @@
 import type { InputState } from '../../engine/input';
 import { formatLootComparisonLine } from './compare';
 import {
+  DEFAULT_LAYOUT_MODE,
   DEFAULT_PLAYER_COLOR_ID,
   DEFAULT_PLAYER_SYMBOL,
   GAME2_CONFIG,
@@ -9,6 +10,7 @@ import {
   RESPAWN_MONSTERS_ON_MAP_REENTRY,
   RESPAWN_TIMER_MINUTES,
   getPlayerColorSwatch,
+  type LayoutMode,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -52,6 +54,7 @@ import {
   deserializeFloorStates,
   hasSaveData,
   needsProfileMigration,
+  normalizeLayoutMode,
   normalizePlayerColorId,
   normalizePlayerSymbol,
   readSaveData,
@@ -123,6 +126,7 @@ export class CryptOfEchoes2Core {
   public playerSymbol = DEFAULT_PLAYER_SYMBOL;
   public playerColorId = DEFAULT_PLAYER_COLOR_ID;
   public hasProfile = false;
+  public layoutMode: LayoutMode = DEFAULT_LAYOUT_MODE;
 
   // Character creation / migration / restyle draft state
   public charCreateMode: CharCreateMode = 'new';
@@ -468,6 +472,7 @@ export class CryptOfEchoes2Core {
     this.playerSymbol = normalizePlayerSymbol(data.playerSymbol);
     this.playerColorId = normalizePlayerColorId(data.playerColorId);
     this.hasProfile = !needsProfileMigration(data);
+    this.layoutMode = normalizeLayoutMode(data.layoutMode);
 
     this.level = Math.max(1, Math.min(GAME2_CONFIG.maxLevel, data.level));
     this.exp = Math.max(0, data.exp);
@@ -564,10 +569,36 @@ export class CryptOfEchoes2Core {
       mapLeftAt: { ...this.mapLeftAt },
       visitSeed: this.visitSeed,
       slainCount: this.slainCount,
+      layoutMode: this.layoutMode,
       savedAt: Date.now(),
     };
     writeSaveData(payload);
     this.saveExists = true;
+  }
+
+  public toggleLayoutMode(): LayoutMode {
+    this.layoutMode = this.layoutMode === 'mapMain' ? 'viewMain' : 'mapMain';
+    const label = this.layoutMode === 'mapMain' ? 'MAP MAIN' : 'VIEW MAIN';
+    this.addLog(`Layout switched: ${label}`);
+    if (this.screen === 'town') {
+      this.townNotice = `Layout: ${label} ([V] toggle)`;
+    }
+    this.queueSound('menuMove');
+    if (this.screen === 'dungeon' || this.screen === 'town') {
+      this.autosave();
+    }
+    return this.layoutMode;
+  }
+
+  private hasModifierHeld(input: InputState): boolean {
+    return (
+      input.isCodeHeld('ControlLeft') ||
+      input.isCodeHeld('ControlRight') ||
+      input.isCodeHeld('AltLeft') ||
+      input.isCodeHeld('AltRight') ||
+      input.isCodeHeld('MetaLeft') ||
+      input.isCodeHeld('MetaRight')
+    );
   }
 
   // ==================== QUEST HELPERS ====================
@@ -1059,6 +1090,8 @@ export class CryptOfEchoes2Core {
       this.returnScreen = 'town';
       this.screen = 'helpScreen';
       this.queueSound('menuMove');
+    } else if (input.wasCodeJustPressed('KeyV') && !this.hasModifierHeld(input)) {
+      this.toggleLayoutMode();
     }
   }
 
@@ -1231,6 +1264,10 @@ export class CryptOfEchoes2Core {
       }
       if (input.wasCodeJustPressed('KeyH') || input.wasCodeJustPressed('F1')) {
         this.openSubScreen('helpScreen');
+        return;
+      }
+      if (input.wasCodeJustPressed('KeyV') && !this.hasModifierHeld(input)) {
+        this.toggleLayoutMode();
         return;
       }
 
@@ -1906,6 +1943,10 @@ export class CryptOfEchoes2Core {
     }
     if (input.wasCodeJustPressed('KeyT')) {
       this.teleportToTown();
+      return;
+    }
+    if (input.wasCodeJustPressed('KeyV') && !this.hasModifierHeld(input)) {
+      this.toggleLayoutMode();
       return;
     }
 

@@ -4,7 +4,10 @@ import {
   GLYPH_PALETTE,
   PLAYER_COLOR_SWATCHES,
   PLAYER_SYMBOLS,
+  computeHudLayout,
   getPlayerColorSwatch,
+  type LayoutMode,
+  type PanelRect,
 } from './config';
 import {
   MAPS_CONFIG,
@@ -239,9 +242,26 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
         }
         if (!fl.visited[y]![x]) continue;
 
+        const curRid = fl.roomIdGrid[core.playerPos.y]?.[core.playerPos.x] ?? -1;
+        const tileRid = fl.roomIdGrid[y]?.[x] ?? -1;
+        const room = curRid >= 0 ? fl.rooms[curRid] : undefined;
+        const inSight =
+          (curRid >= 0 && tileRid === curRid) ||
+          (room !== undefined &&
+            x >= room.x - 1 &&
+            x <= room.x + room.w &&
+            y >= room.y - 1 &&
+            y <= room.y + room.h) ||
+          Math.abs(x - core.playerPos.x) + Math.abs(y - core.playerPos.y) <= 2;
+
         const foe = core.monsterAt(x, y);
         if (foe) {
-          grid.put(gx, gy, foe.isBoss ? 'B' : '!', foe.isBoss ? GLYPH_PALETTE.boss : GLYPH_PALETTE.monster);
+          grid.put(
+            gx,
+            gy,
+            foe.isBoss ? 'B' : '!',
+            foe.isBoss ? GLYPH_PALETTE.boss : inSight ? '#ff5555' : '#aa5500'
+          );
           continue;
         }
 
@@ -251,16 +271,16 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
           continue;
         }
 
-        if (cell === '#') grid.put(gx, gy, '█', GLYPH_PALETTE.wallMid);
+        if (cell === '#') grid.put(gx, gy, '█', inSight ? '#aaaaaa' : GLYPH_PALETTE.wallFar);
         else if (cell === 'D') {
-          grid.put(gx, gy, '+', core.floorHasKey ? GLYPH_PALETTE.item : GLYPH_PALETTE.lockedDoor);
+          grid.put(gx, gy, '+', core.floorHasKey ? GLYPH_PALETTE.good : GLYPH_PALETTE.lockedDoor);
         } else if (cell === '+') grid.put(gx, gy, '+', '#ffff55');
         else if (cell === '>' || cell === '<') grid.put(gx, gy, cell, GLYPH_PALETTE.stairs);
         else if (cell === 'K') grid.put(gx, gy, 'k', GLYPH_PALETTE.item);
         else if (cell === 'C') grid.put(gx, gy, 'c', GLYPH_PALETTE.item);
         else if (cell === 'o') grid.put(gx, gy, 'o', GLYPH_PALETTE.item);
-        else if (cell === '?') grid.put(gx, gy, '?', GLYPH_PALETTE.quest);
-        else grid.put(gx, gy, '.', GLYPH_PALETTE.floor);
+        else if (cell === '?') grid.put(gx, gy, '?', GLYPH_PALETTE.good);
+        else grid.put(gx, gy, '.', inSight ? GLYPH_PALETTE.wallFar : GLYPH_PALETTE.floor);
       }
     }
 
@@ -297,8 +317,8 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
 export function renderTownScreen(
   grid: CharGrid,
   core: CryptOfEchoes2Core,
-  renderStatusBox: (grid: CharGrid, core: CryptOfEchoes2Core) => void,
-  renderChronicleBox: (grid: CharGrid, core: CryptOfEchoes2Core) => void
+  renderStatusBox: (grid: CharGrid, core: CryptOfEchoes2Core, rect?: PanelRect) => void,
+  renderChronicleBox: (grid: CharGrid, core: CryptOfEchoes2Core, rect?: PanelRect) => void
 ): void {
   grid.text(1, 0, 'CRYPT OF ECHOES II - EMBERFALL TOWN', GLYPH_PALETTE.uiTitle);
   grid.text(61, 0, '[ESC] EXIT TO DOS', GLYPH_PALETTE.uiDim);
@@ -317,82 +337,109 @@ export function renderTownScreen(
     return;
   }
 
-  // Left: 3D Walkable Town View (or building view when inside Inn / Guild)
   const compass = ['N', 'E', 'S', 'W'][core.townPos.facing]!;
+  if (core.townSubMode === 'menu') {
+    const layout = computeHudLayout(grid.cols, grid.rows, core.layoutMode);
+    grid.box(layout.view3d.x, layout.view3d.y, layout.view3d.w, layout.view3d.h, {
+      color: GLYPH_PALETTE.uiFrame,
+      title: `EMBERFALL PLAZA [${compass}]`.slice(0, Math.max(8, layout.view3d.w - 4)),
+      titleColor: GLYPH_PALETTE.uiTitle,
+    });
+    renderTownFirstPerson3D(grid, core, layout.view3d);
+    renderTownMapBox(grid, core, layout.map, layout.mode);
+    renderStatusBox(grid, core, layout.status);
+    renderChronicleBox(grid, core, layout.chronicle);
+
+    const viewBtn = layout.mode === 'mapMain' ? '[V]VIEW' : '[V]MAP';
+    grid.text(
+      1,
+      layout.hintRow1Y,
+      `[W/S]WALK [A/D]TURN [ENT]ENTER/TALK [TAB]MAP ${viewBtn} [C]HAR [I]NV [M]GATE`,
+      GLYPH_PALETTE.uiDim
+    );
+    grid.text(1, layout.hintRow2Y, `${TOWN_MAP_LEGEND}  [H]ELP  [ESC] DOS`, GLYPH_PALETTE.item);
+    return;
+  }
+
+  // Interior Building View (Guild / Inn) keeps wide side-by-side modal panels
   grid.box(VP_X, VP_Y, VP_W, VP_H, {
     color: GLYPH_PALETTE.uiFrame,
-    title:
-      core.townSubMode === 'menu'
-        ? `EMBERFALL PLAZA [${compass}]`
-        : `TOWN: ${core.townLocation.toUpperCase()}`,
+    title: `TOWN: ${core.townLocation.toUpperCase()}`,
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
-  if (core.townSubMode === 'menu') {
-    renderTownFirstPerson3D(grid, core);
-  } else {
-    const art = TOWN_ART[core.townLocation];
-    art.forEach((line, i) => {
-      grid.text(VP_X + 3, 4 + i, line.slice(0, 36), GLYPH_PALETTE.uiTitle);
-    });
-    grid.text(VP_X + 2, 16, '──────────────────────────────────────', GLYPH_PALETTE.uiDim);
-    grid.text(
-      VP_X + 2,
-      17,
-      `HERO: ${core.heroName} [${core.playerSymbol}]  LV:${core.level}`,
-      GLYPH_PALETTE.uiTitle
-    );
-    grid.text(VP_X + 2, 18, `HP:${core.hp}/${core.maxHp}  EP:${core.ep}/${core.maxEp}`, GLYPH_PALETTE.uiText);
-    grid.text(VP_X + 2, 19, `GOLD:${core.gold}G   BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`, GLYPH_PALETTE.item);
-    grid.text(VP_X + 2, 20, core.townNotice.slice(0, 38), GLYPH_PALETTE.uiTitle);
-  }
+  const art = TOWN_ART[core.townLocation];
+  art.forEach((line, i) => {
+    grid.text(VP_X + 3, 4 + i, line.slice(0, 36), GLYPH_PALETTE.uiTitle);
+  });
+  grid.text(VP_X + 2, 16, '──────────────────────────────────────', GLYPH_PALETTE.uiDim);
+  grid.text(
+    VP_X + 2,
+    17,
+    `HERO: ${core.heroName} [${core.playerSymbol}]  LV:${core.level}`,
+    GLYPH_PALETTE.uiTitle
+  );
+  grid.text(VP_X + 2, 18, `HP:${core.hp}/${core.maxHp}  EP:${core.ep}/${core.maxEp}`, GLYPH_PALETTE.uiText);
+  grid.text(VP_X + 2, 19, `GOLD:${core.gold}G   BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`, GLYPH_PALETTE.item);
+  grid.text(VP_X + 2, 20, core.townNotice.slice(0, 38), GLYPH_PALETTE.uiTitle);
 
-  // Right: Guild / Inn / Walkable Town Map + Status + Chronicle
   if (core.townSubMode === 'guild') {
     renderGuildPanel(grid, core);
     grid.text(1, 23, '[UP/DN] QUEST  [ENTER] ACCEPT / TURN IN  [0/ESC] BACK TO SQUARE', GLYPH_PALETTE.uiDim);
     grid.text(1, 24, '[ESC] LEAVE GUILD', GLYPH_PALETTE.uiDim);
-  } else if (core.townSubMode === 'inn') {
+  } else {
     renderInnPanel(grid, core);
     grid.text(1, 23, '[1-3] CHOICE  [UP/DN+ENT] SELECT  [0/ESC] LEAVE INN', GLYPH_PALETTE.uiDim);
     grid.text(1, 24, '[ESC] STEP BACK INTO EMBERFALL SQUARE', GLYPH_PALETTE.uiDim);
-  } else {
-    renderTownMapBox(grid, core);
-    renderStatusBox(grid, core);
-    renderChronicleBox(grid, core);
-    grid.text(
-      1,
-      23,
-      '[W/S]WALK [A/D]TURN [ENT]ENTER/TALK [TAB]FULL MAP [C]HAR [I]NV [M]GATE',
-      GLYPH_PALETTE.uiDim
-    );
-    grid.text(1, 24, `${TOWN_MAP_LEGEND}  [ESC] DOS`, GLYPH_PALETTE.item);
   }
 }
 
-function renderTownMapBox(grid: CharGrid, core: CryptOfEchoes2Core): void {
-  grid.box(PANEL_X, 1, PANEL_W, 10, {
+function renderTownMapBox(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core,
+  rect: PanelRect,
+  mode: LayoutMode
+): void {
+  const isMain = mode === 'mapMain';
+  grid.box(rect.x, rect.y, rect.w, rect.h, {
     color: GLYPH_PALETTE.uiFrame,
-    title: 'TOWN MAP',
+    title: isMain ? 'EMBERFALL TOWN MAP' : 'TOWN MAP',
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
-  const viewCols = 15;
-  const viewRows = 7;
-  const startX = Math.max(
-    0,
-    Math.min(TOWN_MAP_WIDTH - viewCols, core.townPos.x - Math.floor(viewCols / 2))
-  );
-  const startY = Math.max(
-    0,
-    Math.min(TOWN_MAP_HEIGHT - viewRows, core.townPos.y - Math.floor(viewRows / 2))
-  );
-  const gx0 = PANEL_X + 2;
-  const gy0 = 2;
+  const innerW = rect.w - 2;
+  const innerH = rect.h - 2;
+  const hasRichFooter = isMain && rect.h >= 14;
+  const footerRows = hasRichFooter ? 2 : 1;
+  const mapRowsAvail = Math.max(3, innerH - footerRows);
+  const maxTileCols = Math.max(5, Math.floor((innerW - 1) / 2));
+
+  const viewCols = isMain ? Math.min(TOWN_MAP_WIDTH, maxTileCols) : Math.min(TOWN_MAP_WIDTH, 15);
+  const viewRows = Math.min(TOWN_MAP_HEIGHT, mapRowsAvail);
+  const showWholeX = TOWN_MAP_WIDTH <= viewCols;
+  const showWholeY = TOWN_MAP_HEIGHT <= viewRows;
+
+  const startX = showWholeX
+    ? 0
+    : Math.max(0, Math.min(TOWN_MAP_WIDTH - viewCols, core.townPos.x - Math.floor(viewCols / 2)));
+  const startY = showWholeY
+    ? 0
+    : Math.max(0, Math.min(TOWN_MAP_HEIGHT - viewRows, core.townPos.y - Math.floor(viewRows / 2)));
+
+  const usedGridW = viewCols * 2 - 1;
+  const gx0 = isMain ? rect.x + 1 + Math.floor((innerW - usedGridW) / 2) : rect.x + 2;
+  const gy0 = showWholeY
+    ? rect.y + 1 + Math.floor((mapRowsAvail - viewRows) / 2)
+    : rect.y + 1;
+
   const facingGlyph = ['^', '>', 'v', '<'][core.townPos.facing]!;
   const frontX = core.townPos.x + DX[core.townPos.facing]!;
   const frontY = core.townPos.y + DY[core.townPos.facing]!;
   const pColor = getPlayerColorSwatch(core.playerColorId).hex;
+
+  const guildQuests = core.getAllGuildQuests();
+  const hasTurnIn = guildQuests.some((q) => q.kind === 'turnin');
+  const hasAvailable = guildQuests.some((q) => q.kind === 'available');
 
   for (let vy = 0; vy < viewRows; vy++) {
     const my = startY + vy;
@@ -418,18 +465,54 @@ function renderTownMapBox(grid: CharGrid, core: CryptOfEchoes2Core): void {
         continue;
       }
 
+      const nearHero = Math.abs(mx - core.townPos.x) + Math.abs(my - core.townPos.y) <= 3;
       if (cell === '#') grid.put(gx, gy, '█', '#aa5500');
-      else if (cell === 'B' || cell === 'A' || cell === 'G' || cell === 'I') {
+      else if (cell === 'G') {
+        grid.put(gx, gy, 'G', hasTurnIn ? GLYPH_PALETTE.good : '#ffff55');
+      } else if (cell === 'B' || cell === 'A' || cell === 'I') {
         grid.put(gx, gy, cell, '#ffff55');
       } else if (cell === '^' || cell === 'P' || cell === '(' || cell === ')') {
         grid.put(gx, gy, cell, '#55ffff');
       } else {
-        grid.put(gx, gy, '.', '#aaaaaa');
+        grid.put(gx, gy, '.', nearHero ? '#aaaaaa' : GLYPH_PALETTE.wallFar);
       }
     }
   }
 
-  grid.text(PANEL_X + 2, 9, 'B:Sm A:Al G:Gd I:In ^:Gt P:Pad', GLYPH_PALETTE.uiDim);
+  if (hasRichFooter) {
+    const infoY = rect.y + rect.h - 3;
+    const legendY = rect.y + rect.h - 2;
+    const rowX = rect.x + 2;
+    const maxRowW = Math.max(12, rect.w - 4);
+    const pxStr = String(core.townPos.x).padStart(2, '0');
+    const pyStr = String(core.townPos.y).padStart(2, '0');
+    const dirStr = ['N', 'E', 'S', 'W'][core.townPos.facing]!;
+    const questTag = hasTurnIn ? '[?]GUILD' : hasAvailable ? '[!]GUILD' : '';
+    const leftMeta = `POS:(${pxStr},${pyStr}) ${dirStr} EMBERFALL SQUARE`;
+    const roomSpace = questTag ? Math.max(10, maxRowW - questTag.length - 1) : maxRowW;
+    grid.text(rowX, infoY, leftMeta.slice(0, roomSpace), GLYPH_PALETTE.uiText);
+    if (questTag) {
+      grid.text(
+        rect.x + rect.w - 2 - questTag.length,
+        infoY,
+        questTag,
+        hasTurnIn ? GLYPH_PALETTE.good : GLYPH_PALETTE.item
+      );
+    }
+    grid.text(
+      rowX,
+      legendY,
+      'B:Sm A:Al G:Gd I:In ^:Gt P:Pad n:NPC [TAB]'.slice(0, maxRowW),
+      GLYPH_PALETTE.uiDim
+    );
+  } else {
+    grid.text(
+      rect.x + 2,
+      rect.y + rect.h - 2,
+      'B:Sm A:Al G:Gd I:In ^:Gt P:Pad'.slice(0, Math.max(10, rect.w - 4)),
+      GLYPH_PALETTE.uiDim
+    );
+  }
 }
 
 function renderInnPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
