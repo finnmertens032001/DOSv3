@@ -123,9 +123,9 @@ export interface RegionSignpost {
 }
 
 export const BRIDGE_X_MIN = 98;
-export const BRIDGE_X_MAX = 100;
+export const BRIDGE_X_MAX = 101;
 export const BRIDGE_RAIL_LEFT_X = 97;
-export const BRIDGE_RAIL_RIGHT_X = 101;
+export const BRIDGE_RAIL_RIGHT_X = 102;
 export const BRIDGE_Y_MIN = 44;
 export const BRIDGE_Y_MAX = 47;
 
@@ -144,7 +144,7 @@ export const MOAT_OUTER_Y_MAX = 89;
 
 export const GATE_GUARD_POSITIONS: ReadonlyArray<{ x: number; y: number; name: string; line: string }> = [
   { x: 97, y: 65, name: 'Gate Captain Vane', line: 'Gate Guard: Keep watch beyond the moat, traveler!' },
-  { x: 101, y: 65, name: 'Sentry Kael', line: 'Gate Guard: Stay on the bridge—the moat runs deep.' },
+  { x: 102, y: 65, name: 'Sentry Kael', line: 'Gate Guard: Stay on the bridge—the moat runs deep.' },
 ];
 
 export interface RegionEntrance {
@@ -208,9 +208,9 @@ export function getEntranceByMapId(mapId: string): RegionEntrance | null {
 }
 
 export const REGION_SIGNPOSTS: readonly RegionSignpost[] = [
-  { x: 98, y: 57, text: 'N: RVR BRDG  E: S TOWER' },
+  { x: 97, y: 57, text: 'N: RVR BRDG  E: S TOWER' },
   { x: 98, y: 52, text: 'W: WHISPER WOODS  N: BRDG' },
-  { x: 101, y: 49, text: 'WOOD BRIDGE -> N PLAINS' },
+  { x: 102, y: 49, text: 'WOOD BRIDGE -> N PLAINS' },
   { x: 101, y: 34, text: 'N: GRAVEYARD  E: CAVE MT' },
   { x: 98, y: 17, text: 'N: NORTH GRAVEYARD & TOMB' },
   { x: 161, y: 34, text: 'N: MOUNTAIN CAVE PATH' },
@@ -503,10 +503,11 @@ function buildEmberfallRegionRows(): readonly string[] {
     }
   }
 
-  // Inner land berm around the fortified town & corner towers (81..118, 63..85)
+  // Inner land berm around the fortified town & corner towers (81..118, 63..85), symmetric around x=99.5
   for (let y = 63; y <= 85; y++) {
     for (let x = 81; x <= 118; x++) {
-      grid[y]![x] = (x + y) % 5 === 0 ? '.' : ' ';
+      const symX = Math.min(x, 199 - x);
+      grid[y]![x] = (symX + y) % 5 === 0 ? '.' : ' ';
     }
   }
 
@@ -571,7 +572,7 @@ function buildEmberfallRegionRows(): readonly string[] {
   paintRoadTile(grid, 99, 114);
   paintRoadTile(grid, 100, 114);
 
-  // ONE wood bridge over the RIVER (3 tiles wide deck 98..100, railings 97 & 101, stone pillars H)
+  // ONE wood bridge over the RIVER (4 tiles wide deck 98..101, railings 97 & 102, stone pillars H)
   for (let y = BRIDGE_Y_MIN; y <= BRIDGE_Y_MAX; y++) {
     grid[y]![BRIDGE_RAIL_LEFT_X] = '|';
     for (let x = BRIDGE_X_MIN; x <= BRIDGE_X_MAX; x++) {
@@ -583,10 +584,16 @@ function buildEmberfallRegionRows(): readonly string[] {
   grid[BRIDGE_Y_MIN - 1]![BRIDGE_RAIL_RIGHT_X] = 'H';
   grid[BRIDGE_Y_MAX + 1]![BRIDGE_RAIL_LEFT_X] = 'H';
   grid[BRIDGE_Y_MAX + 1]![BRIDGE_RAIL_RIGHT_X] = 'H';
-  paintRoadTile(grid, BRIDGE_X_MIN, BRIDGE_Y_MIN - 1);
-  paintRoadTile(grid, BRIDGE_X_MIN, BRIDGE_Y_MAX + 1);
+  grid[BRIDGE_Y_MIN - 1]![BRIDGE_X_MIN] = ' ';
+  grid[BRIDGE_Y_MIN - 1]![BRIDGE_X_MAX] = ' ';
+  grid[BRIDGE_Y_MAX + 1]![BRIDGE_X_MIN] = ' ';
+  grid[BRIDGE_Y_MAX + 1]![BRIDGE_X_MAX] = ' ';
+  paintRoadTile(grid, 99, BRIDGE_Y_MIN - 1);
+  paintRoadTile(grid, 100, BRIDGE_Y_MIN - 1);
+  paintRoadTile(grid, 99, BRIDGE_Y_MAX + 1);
+  paintRoadTile(grid, 100, BRIDGE_Y_MAX + 1);
 
-  // ONE wood bridge over the MOAT in front of the gate (perpendicular to water, 3 tiles wide, railings, land on both ends)
+  // ONE wood bridge over the MOAT in front of the gate (perpendicular to water, 4 tiles wide, railings, land on both ends)
   for (let y = MOAT_BRIDGE_Y_MIN; y <= MOAT_BRIDGE_Y_MAX; y++) {
     grid[y]![BRIDGE_RAIL_LEFT_X] = '|';
     for (let x = BRIDGE_X_MIN; x <= BRIDGE_X_MAX; x++) {
@@ -598,8 +605,14 @@ function buildEmberfallRegionRows(): readonly string[] {
   grid[MOAT_BRIDGE_Y_MIN - 1]![BRIDGE_RAIL_RIGHT_X] = 'H';
   grid[MOAT_BRIDGE_Y_MAX + 1]![BRIDGE_RAIL_LEFT_X] = 'H';
   grid[MOAT_BRIDGE_Y_MAX + 1]![BRIDGE_RAIL_RIGHT_X] = 'H';
-  paintRoadTile(grid, BRIDGE_X_MIN, MOAT_BRIDGE_Y_MIN - 1);
-  paintRoadTile(grid, BRIDGE_X_MIN, MOAT_BRIDGE_Y_MAX + 1);
+  grid[MOAT_BRIDGE_Y_MIN - 1]![BRIDGE_X_MIN] = ' ';
+  grid[MOAT_BRIDGE_Y_MIN - 1]![BRIDGE_X_MAX] = ' ';
+  grid[MOAT_BRIDGE_Y_MAX + 1]![BRIDGE_X_MIN] = ' ';
+  grid[MOAT_BRIDGE_Y_MAX + 1]![BRIDGE_X_MAX] = ' ';
+  paintRoadTile(grid, 99, MOAT_BRIDGE_Y_MIN - 1);
+  paintRoadTile(grid, 100, MOAT_BRIDGE_Y_MIN - 1);
+  paintRoadTile(grid, 99, MOAT_BRIDGE_Y_MAX + 1);
+  paintRoadTile(grid, 100, MOAT_BRIDGE_Y_MAX + 1);
 
   // 3-tile-thick stone wall (# and X in two greys) enclosing the town
   for (let y = WALL_Y_MIN; y <= WALL_Y_MAX; y++) {

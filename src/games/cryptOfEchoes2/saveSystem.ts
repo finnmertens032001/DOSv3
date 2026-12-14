@@ -9,13 +9,16 @@ import {
 } from './config';
 import {
   MAPS_CONFIG,
+  TOWN_SPAWN_POS,
   scaleMonsterForMap,
   type EquipSlot,
   type Facing,
   type InventoryItem,
   type StatBlock,
+  type TownLocationId,
 } from './data';
 import {
+  TOWN_PORTAL_REGION_POS,
   buildOverworldMonsterFromTemplate,
   type OverworldMonsterInstance,
   type OverworldZoneId,
@@ -89,8 +92,10 @@ export interface SerializedOverworldMonsterState {
   deadAt: number;
 }
 
-export interface SaveDataV2 {
-  version: 1 | 2;
+export const CURRENT_SAVE_VERSION = 3 as const;
+
+export interface SaveDataV3 {
+  version: 1 | 2 | 3;
   heroName: string;
   playerSymbol?: string;
   playerColorId?: string;
@@ -111,14 +116,18 @@ export interface SaveDataV2 {
   location: 'town' | 'dungeon';
   currentMapIndex: number;
   currentFloor: number;
+  currentAreaName?: string;
+  townLocation?: TownLocationId;
   playerPos?: { x: number; y: number; facing: Facing };
+  townPos?: { x: number; y: number; facing: Facing };
   overworldPos?: { x: number; y: number; facing: Facing };
   overworldExitPos?: { x: number; y: number; facing: Facing } | null;
+  discoveredEntrances?: string[];
   overworldMonsters?: SerializedOverworldMonsterState[];
   floorStates?: Record<string, SerializedFloorState>;
   mapLeftAt?: Record<string, number>;
-  exploredTiles?: string[]; // "rx,ry" set
-  lootedChests?: string[]; // "rx,ry" or dungeon chest keys
+  exploredTiles?: string[];
+  lootedChests?: string[];
   visitedQuestLandmarks?: string[];
   visitSeed: number;
   slainCount: number;
@@ -126,7 +135,7 @@ export interface SaveDataV2 {
   savedAt: number;
 }
 
-export type SaveData = SaveDataV2;
+export type SaveData = SaveDataV3;
 
 export function serializeOverworldMonsters(
   list: readonly OverworldMonsterInstance[]
@@ -268,7 +277,7 @@ export function deserializeFloorStates(
   return out;
 }
 
-export function needsProfileMigration(data: SaveDataV2): boolean {
+export function needsProfileMigration(data: SaveData): boolean {
   const validSymbol =
     typeof data.playerSymbol === 'string' && PLAYER_SYMBOLS.includes(data.playerSymbol);
   const validColor =
@@ -293,7 +302,14 @@ export function normalizeLayoutMode(mode?: string): LayoutMode {
 
 const memoryFallback = new Map<string, string>();
 
-export function writeSaveData(data: SaveDataV2): boolean {
+export function normalizeSaveData(data: SaveData): SaveData {
+  return {
+    ...data,
+    version: CURRENT_SAVE_VERSION,
+  };
+}
+
+export function writeSaveData(data: SaveData): boolean {
   const json = JSON.stringify(data);
   memoryFallback.set(GAME2_CONFIG.saveStorageKey, json);
   try {
@@ -306,7 +322,66 @@ export function writeSaveData(data: SaveDataV2): boolean {
   }
 }
 
-export function readSaveData(): SaveDataV2 | null {
+export function parseAndMigrateSaveJson(raw: string): { data: SaveData; migrated: boolean } | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<SaveData> & { version?: number };
+    if (!parsed || typeof parsed.level !== 'number' || !parsed.stats) {
+      return null;
+    }
+    const ver = typeof parsed.version === 'number' ? parsed.version : 1;
+    if (ver < CURRENT_SAVE_VERSION) {
+      const migrated: SaveData = {
+        version: CURRENT_SAVE_VERSION,
+        heroName: parsed.heroName ?? 'HERO',
+        playerSymbol: parsed.playerSymbol,
+        playerColorId: parsed.playerColorId,
+        hasProfile: parsed.hasProfile === true,
+        level: parsed.level,
+        exp: parsed.exp ?? 0,
+        hp: parsed.hp ?? 30,
+        ep: parsed.ep ?? 20,
+        gold: parsed.gold ?? 0,
+        stats: parsed.stats,
+        unspentPoints: parsed.unspentPoints ?? 0,
+        equipped: parsed.equipped ?? { weapon: null, armor: null, charm: null },
+        inventory: Array.isArray(parsed.inventory) ? parsed.inventory : [],
+        activeQuests: Array.isArray(parsed.activeQuests) ? parsed.activeQuests : [],
+        completedQuestIds: Array.isArray(parsed.completedQuestIds) ? parsed.completedQuestIds : [],
+        defeatedBossMapIds: Array.isArray(parsed.defeatedBossMapIds) ? parsed.defeatedBossMapIds : [],
+        highestMapIndex: parsed.highestMapIndex ?? 0,
+        location: 'town',
+        currentMapIndex: parsed.currentMapIndex ?? 0,
+        currentFloor: parsed.currentFloor ?? 1,
+        currentAreaName: 'EMBERFALL SQUARE',
+        townLocation: 'square',
+        townPos: { ...TOWN_SPAWN_POS },
+        overworldPos: {
+          x: TOWN_PORTAL_REGION_POS.x,
+          y: TOWN_PORTAL_REGION_POS.y,
+          facing: TOWN_PORTAL_REGION_POS.facing,
+        },
+        overworldExitPos: null,
+        discoveredEntrances: Array.isArray(parsed.discoveredEntrances) ? parsed.discoveredEntrances : [],
+        overworldMonsters: Array.isArray(parsed.overworldMonsters) ? parsed.overworldMonsters : [],
+        floorStates: parsed.floorStates ?? {},
+        mapLeftAt: parsed.mapLeftAt ?? {},
+        exploredTiles: Array.isArray(parsed.exploredTiles) ? parsed.exploredTiles : [],
+        lootedChests: Array.isArray(parsed.lootedChests) ? parsed.lootedChests : [],
+        visitedQuestLandmarks: Array.isArray(parsed.visitedQuestLandmarks) ? parsed.visitedQuestLandmarks : [],
+        visitSeed: parsed.visitSeed ?? 7,
+        slainCount: parsed.slainCount ?? 0,
+        layoutMode: parsed.layoutMode,
+        savedAt: parsed.savedAt ?? Date.now(),
+      };
+      return { data: migrated, migrated: true };
+    }
+    return { data: parsed as SaveData, migrated: false };
+  } catch {
+    return null;
+  }
+}
+
+export function readSaveData(): SaveData | null {
   let raw: string | null = null;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -320,56 +395,12 @@ export function readSaveData(): SaveDataV2 | null {
   }
   if (!raw) return null;
 
-  try {
-    const parsed = JSON.parse(raw) as Partial<SaveDataV2> & { version?: number };
-    if (!parsed || typeof parsed.level !== 'number' || !parsed.stats) {
-      return null;
-    }
-    // Migration from version 1 or unversioned saves
-    if (!parsed.version || (parsed.version as number) === 1) {
-      const migrated: SaveDataV2 = {
-        version: 2,
-        heroName: parsed.heroName ?? 'HERO',
-        playerSymbol: parsed.playerSymbol,
-        playerColorId: parsed.playerColorId,
-        hasProfile: parsed.hasProfile ?? true,
-        level: parsed.level,
-        exp: parsed.exp ?? 0,
-        hp: parsed.hp ?? 30,
-        ep: parsed.ep ?? 20,
-        gold: parsed.gold ?? 0,
-        stats: parsed.stats,
-        unspentPoints: parsed.unspentPoints ?? 0,
-        equipped: parsed.equipped ?? { weapon: null, armor: null, charm: null },
-        inventory: parsed.inventory ?? [],
-        activeQuests: parsed.activeQuests ?? [],
-        completedQuestIds: parsed.completedQuestIds ?? [],
-        defeatedBossMapIds: parsed.defeatedBossMapIds ?? [],
-        highestMapIndex: parsed.highestMapIndex ?? 0,
-        location: 'town',
-        currentMapIndex: parsed.currentMapIndex ?? 0,
-        currentFloor: parsed.currentFloor ?? 1,
-        overworldPos: { x: 99, y: 46, facing: 0 }, // Portal pad in Emberfall town
-        overworldExitPos: parsed.overworldExitPos ?? null,
-        overworldMonsters: parsed.overworldMonsters ?? [],
-        floorStates: parsed.floorStates ?? {},
-        mapLeftAt: parsed.mapLeftAt ?? {},
-        exploredTiles: [],
-        lootedChests: [],
-        visitedQuestLandmarks: [],
-        visitSeed: parsed.visitSeed ?? 7,
-        slainCount: parsed.slainCount ?? 0,
-        layoutMode: parsed.layoutMode,
-        savedAt: parsed.savedAt ?? Date.now(),
-      };
-      writeSaveData(migrated);
-      return migrated;
-    }
-
-    return parsed as SaveDataV2;
-  } catch {
-    return null;
+  const result = parseAndMigrateSaveJson(raw);
+  if (!result) return null;
+  if (result.migrated) {
+    writeSaveData(result.data);
   }
+  return result.data;
 }
 
 export function hasSaveData(): boolean {

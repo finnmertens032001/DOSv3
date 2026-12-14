@@ -1,9 +1,10 @@
 import type { CellColor } from '../../engine/grid';
 import { CharGrid } from '../../engine/grid';
 import { compareGearItem, type GearItem } from './compare';
-import { GAME2_CONFIG, GLYPH_PALETTE } from './config';
+import { fitText, GAME2_CONFIG, GLYPH_PALETTE, scrollText } from './config';
 import { TOWN_ART, getItemSellValue, type EquipSlot, type InventoryItem } from './data';
 import type { CryptOfEchoes2Core } from './engine';
+import { renderTopBar, renderWrappedLogBlock } from './renderer';
 import { VP_H, VP_W, VP_X, VP_Y } from './renderer3d';
 
 /**
@@ -37,31 +38,31 @@ export function drawCompareBox(
   });
 
   if (!candidate) {
-    grid.text(x + 2, y + 3, 'Select an item to inspect.', GLYPH_PALETTE.uiDim);
+    grid.text(x + 2, y + 3, fitText('Select an item to inspect.', Math.max(8, w - 4), 'clip'), GLYPH_PALETTE.uiDim);
     return;
   }
 
-  const innerW = w - 4;
+  const innerW = Math.max(10, w - 4);
   if (candidate.kind === 'potion') {
-    grid.text(x + 2, y + 2, candidate.name.slice(0, innerW), GLYPH_PALETTE.item);
-    grid.text(x + 2, y + 4, 'TYPE : CONSUMABLE POTION', GLYPH_PALETTE.uiText);
+    grid.text(x + 2, y + 2, scrollText(candidate.name, innerW, core.clock), GLYPH_PALETTE.item);
+    grid.text(x + 2, y + 4, fitText('TYPE : CONSUMABLE POTION', innerW, 'clip'), GLYPH_PALETTE.uiText);
     grid.text(
       x + 2,
       y + 5,
-      `POWER: +${candidate.power} ${candidate.restoresEp ? 'EP' : 'HP'}`,
+      fitText(`POWER: +${candidate.power} ${candidate.restoresEp ? 'EP' : 'HP'}`, innerW, 'clip'),
       GLYPH_PALETTE.good
     );
     const sellVal = getItemSellValue(candidate);
     grid.text(
       x + 2,
       y + 7,
-      opts.buyPrice !== undefined ? `PRICE: ${opts.buyPrice}G` : `SELL : +${sellVal}G`,
+      fitText(opts.buyPrice !== undefined ? `PRICE: ${opts.buyPrice}G` : `SELL : +${sellVal}G`, innerW, 'clip'),
       GLYPH_PALETTE.item
     );
     grid.text(
       x + 2,
       y + 9,
-      `PACK : ${core.potionCount} potion(s) carried`,
+      fitText(`PACK : ${core.potionCount} potion(s) carried`, innerW, 'clip'),
       GLYPH_PALETTE.uiDim
     );
     return;
@@ -69,19 +70,19 @@ export function drawCompareBox(
 
   if (candidate.kind === 'trinket') {
     const sellVal = getItemSellValue(candidate);
-    grid.text(x + 2, y + 2, candidate.name.slice(0, innerW), GLYPH_PALETTE.item);
+    grid.text(x + 2, y + 2, scrollText(candidate.name, innerW, core.clock), GLYPH_PALETTE.item);
     grid.text(
       x + 2,
       y + 4,
-      `TRINKET - sell value ${sellVal}g`.slice(0, innerW),
+      fitText(`TRINKET - sell value ${sellVal}g`, innerW, 'clip'),
       GLYPH_PALETTE.item
     );
-    grid.text(x + 2, y + 6, 'EFFECT: None (Junk Loot)', GLYPH_PALETTE.uiDim);
-    grid.text(x + 2, y + 7, `TIER  : ${candidate.tier}`, GLYPH_PALETTE.uiText);
+    grid.text(x + 2, y + 6, fitText('EFFECT: None (Junk Loot)', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(x + 2, y + 7, fitText(`TIER  : ${candidate.tier}`, innerW, 'clip'), GLYPH_PALETTE.uiText);
     grid.text(
       x + 2,
       y + 9,
-      opts.isShopSell ? `SELL  : +${sellVal}G [ENTER/S]` : 'SELL  : Blacksmith/Alchemist',
+      fitText(opts.isShopSell ? `SELL  : +${sellVal}G [ENTER/S]` : 'SELL  : Blacksmith/Alchemist', innerW, 'clip'),
       GLYPH_PALETTE.good
     );
     return;
@@ -95,25 +96,25 @@ export function drawCompareBox(
   grid.text(
     x + 2,
     y + 1,
-    `SLOT:${candidate.slot.toUpperCase()}  TIER ${candidate.tier}`,
+    fitText(`SLOT:${candidate.slot.toUpperCase()}  TIER ${candidate.tier}`, 20, 'clip'),
     GLYPH_PALETTE.uiTitle
   );
-  grid.text(x + 23, y + 1, tierDelta.text, tierDelta.color);
+  grid.text(x + 23, y + 1, fitText(tierDelta.text, Math.max(3, innerW - 21), 'clip'), tierDelta.color);
 
   // Column labels
   const midCol = x + 2 + Math.floor(innerW / 2);
   grid.text(x + 2, y + 2, 'EQUIPPED', GLYPH_PALETTE.uiDim);
-  grid.text(midCol, y + 2, opts.isShopSell ? 'IN BAG' : 'SELECTED', GLYPH_PALETTE.uiTitle);
+  grid.text(midCol, y + 2, fitText(opts.isShopSell ? 'IN BAG' : 'SELECTED', Math.max(6, innerW - Math.floor(innerW / 2)), 'clip'), GLYPH_PALETTE.uiTitle);
 
   const halfW = Math.max(8, Math.floor(innerW / 2) - 1);
   grid.text(
     x + 2,
     y + 3,
-    (eq ? eq.name : '(EMPTY)').slice(0, halfW),
+    scrollText(eq ? eq.name : '(EMPTY)', halfW, core.clock),
     eq ? GLYPH_PALETTE.uiText : GLYPH_PALETTE.uiDim
   );
   grid.text(x + 2, y + 4, '-> VS', GLYPH_PALETTE.uiDim);
-  grid.text(midCol, y + 3, candidate.name.slice(0, halfW), GLYPH_PALETTE.item);
+  grid.text(midCol, y + 3, scrollText(candidate.name, halfW, core.clock), GLYPH_PALETTE.item);
 
   // Stat rows with deltas
   const drawStatRow = (
@@ -125,8 +126,11 @@ export function drawCompareBox(
   ): void => {
     const b = deltaBadge(delta);
     const txt = `${label}:${String(eq ? eqVal : 0).padStart(2, ' ')} -> ${String(candVal).padStart(2, ' ')}`;
-    grid.text(x + 2, rowY, txt, GLYPH_PALETTE.uiText);
-    grid.text(x + 2 + txt.length + 1, rowY, b.text, b.color);
+    grid.text(x + 2, rowY, fitText(txt, innerW, 'clip'), GLYPH_PALETTE.uiText);
+    const badgeSpace = Math.max(0, innerW - txt.length - 1);
+    if (badgeSpace > 0) {
+      grid.text(x + 2 + txt.length + 1, rowY, fitText(b.text, badgeSpace, 'clip'), b.color);
+    }
   };
 
   drawStatRow(y + 5, 'ATK ', eq?.atkBonus ?? 0, candidate.atkBonus, cmp.atkDelta);
@@ -146,9 +150,9 @@ export function drawCompareBox(
   // Requirements & Cannot Equip warning
   const reqTxt = `REQ: LV ${candidate.reqLevel} STR ${candidate.reqStr}`;
   if (!cmp.canEquip) {
-    grid.text(x + 2, nextRow, `${reqTxt}  CANNOT EQUIP`.slice(0, innerW), GLYPH_PALETTE.bad);
+    grid.text(x + 2, nextRow, fitText(`${reqTxt}  CANNOT EQUIP`, innerW, 'clip'), GLYPH_PALETTE.bad);
   } else {
-    grid.text(x + 2, nextRow, `${reqTxt}  [OK]`, GLYPH_PALETTE.good);
+    grid.text(x + 2, nextRow, fitText(`${reqTxt}  [OK]`, innerW, 'clip'), GLYPH_PALETTE.good);
   }
   nextRow++;
 
@@ -157,7 +161,7 @@ export function drawCompareBox(
     opts.buyPrice !== undefined
       ? `COST: ${opts.buyPrice}G   SELL: ${cmp.sellValue}G`
       : `VALUE: ${candidate.value}G  SELL: ${cmp.sellValue}G`;
-  grid.text(x + 2, nextRow, valLine.slice(0, innerW), GLYPH_PALETTE.item);
+  grid.text(x + 2, nextRow, fitText(valLine, innerW, 'clip'), GLYPH_PALETTE.item);
   nextRow++;
 
   if (nextRow < y + h - 3) {
@@ -169,22 +173,28 @@ export function drawCompareBox(
   if (nextRow < y + h - 1) {
     const atkTot = deltaBadge(cmp.afterTotals.atk - cmp.beforeTotals.atk);
     const atkLine = `TOT ATK ${cmp.beforeTotals.atk}->${cmp.afterTotals.atk}`;
-    grid.text(x + 2, nextRow, atkLine, GLYPH_PALETTE.uiTitle);
-    grid.text(x + 2 + atkLine.length + 1, nextRow, atkTot.text, atkTot.color);
+    grid.text(x + 2, nextRow, fitText(atkLine, innerW, 'clip'), GLYPH_PALETTE.uiTitle);
+    const space = Math.max(0, innerW - atkLine.length - 1);
+    if (space > 0) {
+      grid.text(x + 2 + atkLine.length + 1, nextRow, fitText(atkTot.text, space, 'clip'), atkTot.color);
+    }
     nextRow++;
   }
   if (nextRow < y + h - 1) {
     const defTot = deltaBadge(cmp.afterTotals.def - cmp.beforeTotals.def);
     const defLine = `TOT DEF ${cmp.beforeTotals.def}->${cmp.afterTotals.def}`;
-    grid.text(x + 2, nextRow, defLine, GLYPH_PALETTE.uiText);
-    grid.text(x + 2 + defLine.length + 1, nextRow, defTot.text, defTot.color);
+    grid.text(x + 2, nextRow, fitText(defLine, innerW, 'clip'), GLYPH_PALETTE.uiText);
+    const space = Math.max(0, innerW - defLine.length - 1);
+    if (space > 0) {
+      grid.text(x + 2 + defLine.length + 1, nextRow, fitText(defTot.text, space, 'clip'), defTot.color);
+    }
     nextRow++;
   }
   if (nextRow < y + h - 1) {
     grid.text(
       x + 2,
       nextRow,
-      `HIT:${cmp.afterTotals.hitPct}% CRIT:${cmp.afterTotals.critPct}%`,
+      fitText(`HIT:${cmp.afterTotals.hitPct}% CRIT:${cmp.afterTotals.critPct}%`, innerW, 'clip'),
       GLYPH_PALETTE.uiDim
     );
   }
@@ -200,15 +210,15 @@ export function renderShopCompareLeft(grid: CharGrid, core: CryptOfEchoes2Core):
 
   const art = TOWN_ART[core.townSubMode === 'blacksmith' ? 'blacksmith' : 'alchemist'];
   for (let i = 0; i < 4 && i < art.length; i++) {
-    grid.text(VP_X + 3, 2 + i, art[i]!.slice(0, 36), GLYPH_PALETTE.uiTitle);
+    grid.text(VP_X + 3, 2 + i, fitText(art[i]!, 36, 'clip'), GLYPH_PALETTE.uiTitle);
   }
   grid.text(
     VP_X + 2,
     6,
-    `GOLD:${core.gold}G  BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`.slice(0, 38),
+    fitText(`GOLD:${core.gold}G  BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`, 38, 'clip'),
     GLYPH_PALETTE.item
   );
-  grid.text(VP_X + 2, 7, core.townNotice.slice(0, 38), GLYPH_PALETTE.uiText);
+  grid.text(VP_X + 2, 7, scrollText(core.townNotice, 38, core.clock), GLYPH_PALETTE.uiText);
 
   const selectedEntry =
     core.shopMode === 'buy' ? core.shopStock[core.shopCursor] ?? null : null;
@@ -224,14 +234,13 @@ export function renderShopCompareLeft(grid: CharGrid, core: CryptOfEchoes2Core):
 }
 
 export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
-  grid.text(1, 0, 'CRYPT OF ECHOES II - INVENTORY & GEAR COMPARISON', GLYPH_PALETTE.uiTitle);
-  grid.text(61, 0, '[ESC] EXIT TO DOS', GLYPH_PALETTE.uiDim);
+  renderTopBar(grid, 'CRYPT OF ECHOES II - INVENTORY & GEAR', core, '[ESC] BACK');
 
   // Top: Always-visible EQUIPPED box (h=5, rows 1..5)
   const eqFocused = core.invFocus === 'equipped';
   grid.box(2, 1, 76, 5, {
     color: eqFocused ? GLYPH_PALETTE.uiTitle : GLYPH_PALETTE.uiFrame,
-    title: eqFocused ? 'EQUIPPED [TAB->BAG | ENT UNEQUIP]' : 'EQUIPPED [TAB TO SELECT SLOT]',
+    title: fitText(eqFocused ? 'EQUIPPED [TAB->BAG | ENT UNEQUIP]' : 'EQUIPPED [TAB TO SELECT SLOT]', 70, 'clip'),
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
@@ -246,11 +255,12 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
     const stats = item
       ? `T${item.tier} ATK+${item.atkBonus} DEF+${item.defBonus} HP+${item.hpBonus} EP+${item.epBonus}`
       : 'empty slot';
-    const line = `${sel ? '>' : ' '} ${s.label}: ${(item?.name ?? '(EMPTY)').padEnd(20, ' ')}  ${stats}`;
+    const eqName = scrollText(item?.name ?? '(EMPTY)', 20, core.clock).padEnd(20, ' ');
+    const line = `${sel ? '>' : ' '} ${s.label}: ${eqName}  ${stats}`;
     grid.text(
       4,
       2 + idx,
-      line.slice(0, 72),
+      fitText(line, 72, 'clip'),
       sel ? GLYPH_PALETTE.uiHighlight : item ? GLYPH_PALETTE.uiText : GLYPH_PALETTE.uiDim
     );
   });
@@ -259,7 +269,7 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
   const bagFocused = core.invFocus === 'bag';
   grid.box(2, 6, 36, 15, {
     color: bagFocused ? GLYPH_PALETTE.uiTitle : GLYPH_PALETTE.uiFrame,
-    title: `PACK (${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity})`,
+    title: fitText(`PACK (${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity})`, 32, 'clip'),
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
@@ -278,7 +288,7 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
       const badgeText = badge.text;
 
       const rowY = 7 + i;
-      const rowText = `${sel ? '>' : ' '} ${item.name.slice(0, 24).padEnd(24, ' ')}`;
+      const rowText = `${sel ? '>' : ' '} ${scrollText(item.name, 24, core.clock).padEnd(24, ' ')}`;
       grid.text(4, rowY, rowText, sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText);
       grid.text(31, rowY, badgeText, sel ? GLYPH_PALETTE.uiHighlight : badgeCol);
     }
@@ -295,17 +305,16 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
   drawCompareBox(grid, 39, 6, 39, 15, inspectItem, core);
 
   // Log & Keys
-  const lastLog = core.logs[core.logs.length - 1] ?? '';
-  grid.text(2, 21, lastLog.slice(0, 76), GLYPH_PALETTE.item);
-  const sellHint = core.returnScreen === 'town' ? '  [S] SELL' : '';
+  renderWrappedLogBlock(grid, core.logs, 2, 21, 76, 2, GLYPH_PALETTE.item);
+  const sellHint = core.returnScreen === 'town' ? ' [S] SELL' : '';
   grid.textCentered(
     23,
-    `[UP/DN] SELECT  [TAB] EQUIPPED/PACK  [ENT] EQUIP/USE  [D] DROP${sellHint}  [ESC/I]`,
+    fitText(`[UP/DN] SEL [TAB] EQ/BAG [ENT] USE [D] DROP${sellHint} [ESC] BACK`, 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
   grid.textCentered(
     24,
-    'BADGES: ▲ UPGRADE  ▼ DOWNGRADE  = SAME  ! UNMET REQ (LV/STR)',
+    fitText('BADGES: ▲ UPGRADE  ▼ DOWNGRADE  = SAME  ! UNMET REQ', 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
 }
@@ -331,7 +340,8 @@ export function renderEquippedSummaryRow(
   grid: CharGrid,
   x: number,
   y: number,
-  gear: GearItem | null
+  gear: GearItem | null,
+  maxWidth = 32
 ): void {
-  grid.text(x, y, gear ? gear.name : '(EMPTY)', gear ? GLYPH_PALETTE.uiText : GLYPH_PALETTE.uiDim);
+  grid.text(x, y, fitText(gear ? gear.name : '(EMPTY)', maxWidth, 'clip'), gear ? GLYPH_PALETTE.uiText : GLYPH_PALETTE.uiDim);
 }

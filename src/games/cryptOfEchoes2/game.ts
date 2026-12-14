@@ -24,6 +24,7 @@ export class CryptOfEchoes2Game implements GameModule {
   public init(ctx: GameContext): void {
     this.ctx = ctx;
     this.pendingFlash = null;
+    this.core.setExitToDosCallback(() => this.ctx?.requestExitToLauncher());
     this.core.openTitle();
   }
 
@@ -90,8 +91,9 @@ export class CryptOfEchoes2Game implements GameModule {
 
   public exit(): void {
     if (this.core.screen !== 'title') {
-      this.core.autosave();
+      this.core.autosave(false);
     }
+    this.core.setExitToDosCallback(undefined);
     this.ctx = null;
   }
 }

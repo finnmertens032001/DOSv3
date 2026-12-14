@@ -1,6 +1,6 @@
 import type { CellColor } from '../../engine/grid';
 import { CharGrid } from '../../engine/grid';
-import { GLYPH_PALETTE } from './config';
+import { fitText, GLYPH_PALETTE, scrollText } from './config';
 import {
   MAP_THEMES,
   SKILLS,
@@ -701,10 +701,10 @@ export function renderFirstPerson3D(
     const barW = viewW < 34 ? 6 : 10;
     const bar = asciiBar(aheadFoe.hp, aheadFoe.maxHp, barW);
     const maxName = Math.max(6, viewW - bar.length - 8);
-    const label = `${aheadFoe.def.name.slice(0, maxName)} ${bar} ${aheadFoe.hp}/${aheadFoe.maxHp}`;
+    const label = `${scrollText(aheadFoe.def.name, maxName, core.clock)} ${bar} ${aheadFoe.hp}/${aheadFoe.maxHp}`;
     grid.textCentered(
       vy,
-      label.slice(0, viewW),
+      fitText(label, viewW, 'clip'),
       aheadFoe.isBoss ? GLYPH_PALETTE.boss : GLYPH_PALETTE.monster,
       vx,
       viewW
@@ -721,7 +721,7 @@ export function renderFirstPerson3D(
           : `SEALED: NEED ${core.currentMapConfig.keyName}`;
       grid.textCentered(
         vy,
-        msg.slice(0, viewW),
+        fitText(msg, viewW, 'clip'),
         core.floorHasKey ? GLYPH_PALETTE.good : GLYPH_PALETTE.lockedDoor,
         vx,
         viewW
@@ -735,7 +735,7 @@ export function renderFirstPerson3D(
         : viewW < 34
           ? 'STAIRS DN [ENT] DESCEND'
           : 'STAIRS DOWN [ENTER] NEXT FLOOR';
-      grid.textCentered(vy, msg.slice(0, viewW), isTower ? '#ffff55' : GLYPH_PALETTE.stairs, vx, viewW);
+      grid.textCentered(vy, fitText(msg, viewW, 'clip'), isTower ? '#ffff55' : GLYPH_PALETTE.stairs, vx, viewW);
     } else if (fl.tiles[core.playerPos.y]?.[core.playerPos.x] === '<') {
       const isTower = core.currentMapConfig.id === 'tower_darkness';
       const msg = isTower
@@ -749,7 +749,7 @@ export function renderFirstPerson3D(
         : viewW < 34
           ? 'STAIRS UP [ENT] ASCEND'
           : 'STAIRS UP [ENTER] PREV FLOOR';
-      grid.textCentered(vy, msg.slice(0, viewW), GLYPH_PALETTE.stairs, vx, viewW);
+      grid.textCentered(vy, fitText(msg, viewW, 'clip'), GLYPH_PALETTE.stairs, vx, viewW);
     }
   }
 
@@ -773,13 +773,14 @@ export function renderFirstPerson3D(
       const unlocked = core.level >= sk.unlockLevel;
       const sel = idx === core.skillCursor;
       const nameMax = Math.min(13, Math.max(8, viewW - 14));
+      const skName = fitText(sk.name, nameMax, 'clip').padEnd(nameMax, ' ');
       const line = unlocked
-        ? `${idx + 1}. ${sk.name.slice(0, nameMax).padEnd(nameMax, ' ')} ${sk.epCost}EP`
-        : `${idx + 1}. ${sk.name.slice(0, nameMax).padEnd(nameMax, ' ')} LV${sk.unlockLevel}`;
+        ? `${idx + 1}. ${skName} ${sk.epCost}EP`
+        : `${idx + 1}. ${skName} LV${sk.unlockLevel}`;
       grid.text(
         vx + 3,
         sy + 1 + idx,
-        ((sel ? '> ' : '  ') + line).slice(0, Math.max(8, viewW - 6)),
+        fitText((sel ? '> ' : '  ') + line, Math.max(8, viewW - 6), 'clip'),
         !unlocked ? GLYPH_PALETTE.uiDim : sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText
       );
     });
@@ -1046,7 +1047,7 @@ function drawLaneContent(
     const isFlashing = core.hitFlashTimer > 0 && core.hitFlashMonsterUid === foe.uid;
     const blinkInvert = isFlashing && Math.floor(core.hitFlashTimer * 24) % 2 === 0;
     const col: CellColor = blinkInvert
-      ? GLYPH_PALETTE.uiHighlight
+      ? GLYPH_PALETTE.bad
       : foe.isBoss
         ? GLYPH_PALETTE.boss
         : GLYPH_PALETTE.monster;
@@ -1724,7 +1725,7 @@ export function renderTownFirstPerson3D(
       const isFlashing = core.hitFlashTimer > 0 && core.hitFlashMonsterUid === foe.uid;
       const blinkInvert = isFlashing && Math.floor(core.hitFlashTimer * 24) % 2 === 0;
       const col: CellColor = blinkInvert
-        ? GLYPH_PALETTE.uiHighlight
+        ? GLYPH_PALETTE.bad
         : foe.awake
           ? '#ff5555'
           : '#ffff55';
@@ -1806,24 +1807,24 @@ export function renderTownFirstPerson3D(
     const lvStr = aheadFoe.def.level ? `L${aheadFoe.def.level} ` : '';
     grid.textCentered(
       vy,
-      `${lvStr}${aheadFoe.def.name} HP:${aheadFoe.hp}/${aheadFoe.maxHp} [SPC]`.slice(0, viewW),
+      scrollText(`${lvStr}${aheadFoe.def.name} HP:${aheadFoe.hp}/${aheadFoe.maxHp} [SPC]`, viewW, core.clock),
       '#ff5555',
       vx,
       viewW
     );
   } else if (aheadNpc) {
-    grid.textCentered(vy, `${aheadNpc.name.toUpperCase()} [W/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
+    grid.textCentered(vy, fitText(`${aheadNpc.name.toUpperCase()} [W/ENT]`, viewW, 'clip'), '#ffff55', vx, viewW);
   } else if (aheadTile === 'B' || aheadTile === 'A' || aheadTile === 'G' || aheadTile === 'I') {
     const bld = getTownBuildingAt(ax, ay);
-    grid.textCentered(vy, `${bld?.sign ?? 'BUILDING'} [W/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
+    grid.textCentered(vy, fitText(`${bld?.sign ?? 'BUILDING'} [W/ENT]`, viewW, 'clip'), '#ffff55', vx, viewW);
   } else if (aheadTile === '^') {
-    grid.textCentered(vy, 'STONE GATE [WALK]'.slice(0, viewW), '#55ffff', vx, viewW);
+    grid.textCentered(vy, fitText('STONE GATE [WALK]', viewW, 'clip'), '#55ffff', vx, viewW);
   } else if (aheadTile === 't' || aheadTile === 'c' || aheadTile === 'w') {
     const label = aheadTile === 't' ? 'TOMB DOOR' : aheadTile === 'c' ? 'CAVE MOUTH' : 'TOWER DOOR';
-    grid.textCentered(vy, `${label} [WALK/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
+    grid.textCentered(vy, fitText(`${label} [WALK/ENT]`, viewW, 'clip'), '#ffff55', vx, viewW);
   } else if (aheadTile === 'g') {
-    grid.textCentered(vy, 'GATE GUARD [ENT]'.slice(0, viewW), '#55ffff', vx, viewW);
+    grid.textCentered(vy, fitText('GATE GUARD [ENT]', viewW, 'clip'), '#55ffff', vx, viewW);
   } else if (aheadTile === 'T') {
-    grid.textCentered(vy, 'SIGNPOST [ENT]'.slice(0, viewW), '#ffff55', vx, viewW);
+    grid.textCentered(vy, fitText('SIGNPOST [ENT]', viewW, 'clip'), '#ffff55', vx, viewW);
   }
 }

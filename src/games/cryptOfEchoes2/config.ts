@@ -329,3 +329,102 @@ export function computeHudLayout(
     hintRow2Y,
   };
 }
+
+export function wrapTextLines(
+  text: string,
+  width: number,
+  continuationIndent = 0
+): string[] {
+  const safeW = Math.max(1, Math.floor(width));
+  const indent = Math.max(0, Math.min(safeW - 1, Math.floor(continuationIndent)));
+  const indentStr = indent > 0 ? ' '.repeat(indent) : '';
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [''];
+
+  const lines: string[] = [];
+  let current = '';
+
+  const pushWrappedWord = (word: string) => {
+    let idx = 0;
+    while (idx < word.length) {
+      const isCont = lines.length > 0;
+      const cap = isCont ? safeW - indent : safeW;
+      const prefix = isCont ? indentStr : '';
+      const chunk = word.slice(idx, idx + Math.max(1, cap));
+      lines.push(prefix + chunk);
+      idx += chunk.length;
+    }
+  };
+
+  for (const word of words) {
+    const isCont = lines.length > 0;
+    const cap = isCont ? safeW - indent : safeW;
+    const prefix = isCont ? indentStr : '';
+    if (!current) {
+      if (word.length <= cap) {
+        current = prefix + word;
+      } else {
+        pushWrappedWord(word);
+      }
+    } else if (current.length + 1 + word.length <= safeW) {
+      current += ' ' + word;
+    } else {
+      lines.push(current);
+      current = '';
+      if (word.length <= safeW - indent) {
+        current = indentStr + word;
+      } else {
+        pushWrappedWord(word);
+      }
+    }
+  }
+  if (current) {
+    lines.push(current);
+  }
+  return lines.length > 0 ? lines : [''];
+}
+
+export function fitText(text: string, width: number, mode: 'clip'): string;
+export function fitText(text: string, width: number, mode: 'wrap'): string[];
+export function fitText(text: string, width: number, mode: 'wrap' | 'clip'): string | string[] {
+  const safeW = Math.max(0, Math.floor(width));
+  const raw = String(text ?? '');
+  if (mode === 'clip') {
+    if (safeW === 0) return '';
+    if (raw.length <= safeW) return raw;
+    if (safeW === 1) return '>';
+    return raw.slice(0, safeW - 1) + '>';
+  }
+  return wrapTextLines(raw, Math.max(1, safeW), 0);
+}
+
+export function scrollText(
+  text: string,
+  width: number,
+  timeSec: number,
+  speedCharsPerSec = 5,
+  pauseSec = 1.2
+): string {
+  const safeW = Math.max(0, Math.floor(width));
+  if (safeW === 0) return '';
+  const raw = String(text ?? '');
+  if (raw.length <= safeW) return raw;
+
+  const overflow = raw.length - safeW;
+  const travelSec = overflow / Math.max(1, speedCharsPerSec);
+  const cycle = pauseSec * 2 + travelSec * 2;
+  const t = ((Math.max(0, timeSec) % cycle) + cycle) % cycle;
+
+  let offset = 0;
+  if (t < pauseSec) {
+    offset = 0;
+  } else if (t < pauseSec + travelSec) {
+    offset = Math.round(((t - pauseSec) / travelSec) * overflow);
+  } else if (t < pauseSec * 2 + travelSec) {
+    offset = overflow;
+  } else {
+    offset = Math.round((1 - (t - (pauseSec * 2 + travelSec)) / travelSec) * overflow);
+  }
+
+  return raw.slice(offset, offset + safeW);
+}

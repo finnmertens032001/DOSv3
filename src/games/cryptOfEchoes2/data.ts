@@ -2412,9 +2412,9 @@ export const TOWN_MAP_ROWS: readonly string[] = [
   '#........n........n........#',
   '#............()............#',
   '#..........................#',
-  '#.##G##......P.......##I##.#',
+  '#.##G##......PP......##I##.#',
   '#.#####..............#####.#',
-  '#.#####........n.....#####.#',
+  '#.#####.....n..n.....#####.#',
   '#..........................#',
   '############################',
 ];
@@ -2516,6 +2516,12 @@ export const TOWN_NPCS: readonly TownNpcInfo[] = [
     y: 5,
     name: 'Bard Lyra',
     line: 'Lyra: The Guild Board posts fresh bounties each realm.',
+  },
+  {
+    x: 12,
+    y: 10,
+    name: 'Scholar Vera',
+    line: 'Vera: The Portal Pad shimmers at the heart of the square.',
   },
   {
     x: 15,
