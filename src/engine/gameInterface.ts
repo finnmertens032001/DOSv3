@@ -49,6 +49,8 @@ export interface GameContext {
   triggerPowerOn?: () => void;
   triggerPowerOff?: (onComplete: () => void) => void;
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
+  requestTextMode?: (cols: number, rows: number, fontKey?: any) => any;
+  getAgingValue?: () => number;
 }
 
 export interface GameModule {

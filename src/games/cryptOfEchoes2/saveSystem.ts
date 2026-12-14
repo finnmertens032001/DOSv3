@@ -15,6 +15,11 @@ import {
   type InventoryItem,
   type StatBlock,
 } from './data';
+import {
+  buildOverworldMonsterFromTemplate,
+  type OverworldMonsterInstance,
+  type OverworldZoneId,
+} from './emberfallRegion';
 import type { FloorState, MonsterSpawnSpec, RoomMeta } from './mapGen';
 
 /**
@@ -68,8 +73,24 @@ export interface SerializedFloorState {
   hasKey: boolean;
 }
 
-export interface SaveDataV1 {
-  version: 1;
+export interface SerializedOverworldMonsterState {
+  uid: string;
+  templateId: string;
+  zone: OverworldZoneId;
+  homeX: number;
+  homeY: number;
+  rx: number;
+  ry: number;
+  hp: number;
+  maxHp: number;
+  awake: boolean;
+  turnCounter: number;
+  dead: boolean;
+  deadAt: number;
+}
+
+export interface SaveDataV2 {
+  version: 1 | 2;
   heroName: string;
   playerSymbol?: string;
   playerColorId?: string;
@@ -91,12 +112,63 @@ export interface SaveDataV1 {
   currentMapIndex: number;
   currentFloor: number;
   playerPos?: { x: number; y: number; facing: Facing };
+  overworldPos?: { x: number; y: number; facing: Facing };
+  overworldExitPos?: { x: number; y: number; facing: Facing } | null;
+  overworldMonsters?: SerializedOverworldMonsterState[];
   floorStates?: Record<string, SerializedFloorState>;
   mapLeftAt?: Record<string, number>;
+  exploredTiles?: string[]; // "rx,ry" set
+  lootedChests?: string[]; // "rx,ry" or dungeon chest keys
+  visitedQuestLandmarks?: string[];
   visitSeed: number;
   slainCount: number;
   layoutMode?: LayoutMode;
   savedAt: number;
+}
+
+export type SaveData = SaveDataV2;
+
+export function serializeOverworldMonsters(
+  list: readonly OverworldMonsterInstance[]
+): SerializedOverworldMonsterState[] {
+  return list.map((m) => ({
+    uid: m.uid,
+    templateId: m.templateId,
+    zone: m.zone,
+    homeX: m.homeX,
+    homeY: m.homeY,
+    rx: m.rx,
+    ry: m.ry,
+    hp: m.hp,
+    maxHp: m.maxHp,
+    awake: m.awake,
+    turnCounter: m.turnCounter,
+    dead: m.dead,
+    deadAt: m.deadAt,
+  }));
+}
+
+export function deserializeOverworldMonsters(
+  raw?: readonly SerializedOverworldMonsterState[]
+): OverworldMonsterInstance[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  return raw.map((s) => {
+    const inst = buildOverworldMonsterFromTemplate(
+      s.uid,
+      s.templateId,
+      s.zone,
+      s.homeX,
+      s.homeY,
+      s.rx,
+      s.ry
+    );
+    inst.hp = Math.max(0, Math.min(inst.maxHp, s.hp));
+    inst.awake = Boolean(s.awake);
+    inst.turnCounter = s.turnCounter ?? 0;
+    inst.dead = Boolean(s.dead || inst.hp <= 0);
+    inst.deadAt = s.deadAt ?? 0;
+    return inst;
+  });
 }
 
 export function serializeFloorStates(
@@ -196,7 +268,7 @@ export function deserializeFloorStates(
   return out;
 }
 
-export function needsProfileMigration(data: SaveDataV1): boolean {
+export function needsProfileMigration(data: SaveDataV2): boolean {
   const validSymbol =
     typeof data.playerSymbol === 'string' && PLAYER_SYMBOLS.includes(data.playerSymbol);
   const validColor =
@@ -221,7 +293,7 @@ export function normalizeLayoutMode(mode?: string): LayoutMode {
 
 const memoryFallback = new Map<string, string>();
 
-export function writeSaveData(data: SaveDataV1): boolean {
+export function writeSaveData(data: SaveDataV2): boolean {
   const json = JSON.stringify(data);
   memoryFallback.set(GAME2_CONFIG.saveStorageKey, json);
   try {
@@ -234,7 +306,7 @@ export function writeSaveData(data: SaveDataV1): boolean {
   }
 }
 
-export function readSaveData(): SaveDataV1 | null {
+export function readSaveData(): SaveDataV2 | null {
   let raw: string | null = null;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -249,11 +321,52 @@ export function readSaveData(): SaveDataV1 | null {
   if (!raw) return null;
 
   try {
-    const parsed = JSON.parse(raw) as Partial<SaveDataV1>;
-    if (!parsed || parsed.version !== 1 || typeof parsed.level !== 'number' || !parsed.stats) {
+    const parsed = JSON.parse(raw) as Partial<SaveDataV2> & { version?: number };
+    if (!parsed || typeof parsed.level !== 'number' || !parsed.stats) {
       return null;
     }
-    return parsed as SaveDataV1;
+    // Migration from version 1 or unversioned saves
+    if (!parsed.version || (parsed.version as number) === 1) {
+      const migrated: SaveDataV2 = {
+        version: 2,
+        heroName: parsed.heroName ?? 'HERO',
+        playerSymbol: parsed.playerSymbol,
+        playerColorId: parsed.playerColorId,
+        hasProfile: parsed.hasProfile ?? true,
+        level: parsed.level,
+        exp: parsed.exp ?? 0,
+        hp: parsed.hp ?? 30,
+        ep: parsed.ep ?? 20,
+        gold: parsed.gold ?? 0,
+        stats: parsed.stats,
+        unspentPoints: parsed.unspentPoints ?? 0,
+        equipped: parsed.equipped ?? { weapon: null, armor: null, charm: null },
+        inventory: parsed.inventory ?? [],
+        activeQuests: parsed.activeQuests ?? [],
+        completedQuestIds: parsed.completedQuestIds ?? [],
+        defeatedBossMapIds: parsed.defeatedBossMapIds ?? [],
+        highestMapIndex: parsed.highestMapIndex ?? 0,
+        location: 'town',
+        currentMapIndex: parsed.currentMapIndex ?? 0,
+        currentFloor: parsed.currentFloor ?? 1,
+        overworldPos: { x: 99, y: 46, facing: 0 }, // Portal pad in Emberfall town
+        overworldExitPos: parsed.overworldExitPos ?? null,
+        overworldMonsters: parsed.overworldMonsters ?? [],
+        floorStates: parsed.floorStates ?? {},
+        mapLeftAt: parsed.mapLeftAt ?? {},
+        exploredTiles: [],
+        lootedChests: [],
+        visitedQuestLandmarks: [],
+        visitSeed: parsed.visitSeed ?? 7,
+        slainCount: parsed.slainCount ?? 0,
+        layoutMode: parsed.layoutMode,
+        savedAt: parsed.savedAt ?? Date.now(),
+      };
+      writeSaveData(migrated);
+      return migrated;
+    }
+
+    return parsed as SaveDataV2;
   } catch {
     return null;
   }

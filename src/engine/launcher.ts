@@ -21,6 +21,8 @@ export interface LauncherCallbacks {
   clientToScreenUV?: (clientX: number, clientY: number) => { u: number; v: number } | null;
   onOsdToggle?: () => void;
   getSystemSettings?: () => DosSystemSettings;
+  requestTextMode?: (cols: number, rows: number, fontKey?: any) => any;
+  getAgingValue?: () => number;
 }
 
 const BOOT_DEVICE_LINES = [
@@ -167,6 +169,7 @@ export class DosLauncher {
       this.activeGame = null;
     }
     this.mode = 'launcher';
+    this.callbacks.requestTextMode?.(80, 25, 'vga9x16');
     this.audio.playMenuMove();
     this.callbacks.onModeChange?.('launcher', null);
   }
@@ -189,6 +192,8 @@ export class DosLauncher {
       triggerPowerOn: this.callbacks.triggerPowerOn,
       triggerPowerOff: this.callbacks.triggerPowerOff,
       clientToScreenUV: this.callbacks.clientToScreenUV,
+      requestTextMode: this.callbacks.requestTextMode,
+      getAgingValue: this.callbacks.getAgingValue ?? (() => this.callbacks.getSystemSettings?.().age ?? 0),
     });
     this.callbacks.onModeChange?.('game', chosen.id);
     return true;

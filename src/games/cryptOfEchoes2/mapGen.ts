@@ -142,10 +142,11 @@ export function chooseFacingOpen(tiles: string[][], x: number, y: number): Facin
 
 export function spawnMonstersForFloor(
   mapCfg: MapConfig,
-  specs: MonsterSpawnSpec[]
+  specs: MonsterSpawnSpec[],
+  targetLevel = mapCfg.reqLevel
 ): MonsterInstance[] {
   return specs.map((sp, idx) => {
-    const def = scaleMonsterForMap(sp.templateId, mapCfg);
+    const def = scaleMonsterForMap(sp.templateId, mapCfg, targetLevel);
     return {
       uid: `m_${mapCfg.id}_${sp.x}_${sp.y}_${idx}`,
       templateId: sp.templateId,
@@ -275,7 +276,8 @@ function tryBuildFloor(
   floor: number,
   visitSeed: number,
   placeQuestItems: boolean,
-  attempt: number
+  attempt: number,
+  targetLevel = mapCfg.reqLevel
 ): FloorState {
   const width = DUNGEON_WIDTH;
   const height = DUNGEON_HEIGHT;
@@ -589,10 +591,8 @@ function tryBuildFloor(
 
   let stairsUpPos: { x: number; y: number } | null = null;
   let stairsDownPos: { x: number; y: number } | null = null;
-  if (floor > 1) {
-    tiles[spawnY]![spawnX] = '<';
-    stairsUpPos = { x: spawnX, y: spawnY };
-  }
+  tiles[spawnY]![spawnX] = '<';
+  stairsUpPos = { x: spawnX, y: spawnY };
 
   // 7. Assign Room Flavors cleanly
   const usedFlavors = new Set<string>();
@@ -844,7 +844,7 @@ function tryBuildFloor(
   }
 
   const visited = Array.from({ length: height }, () => Array.from({ length: width }, () => false));
-  const monsters = spawnMonstersForFloor(mapCfg, monsterSpawns);
+  const monsters = spawnMonstersForFloor(mapCfg, monsterSpawns, targetLevel);
 
   return {
     floor,
@@ -870,14 +870,15 @@ export function generateFloorState(
   mapCfg: MapConfig,
   floor: number,
   visitSeed: number,
-  placeQuestItems: boolean
+  placeQuestItems: boolean,
+  targetLevel = mapCfg.reqLevel
 ): FloorState {
   for (let attempt = 0; attempt < DUNGEON_GEN_CONFIG.maxRegenAttempts; attempt++) {
-    const candidate = tryBuildFloor(mapCfg, floor, visitSeed, placeQuestItems, attempt);
+    const candidate = tryBuildFloor(mapCfg, floor, visitSeed, placeQuestItems, attempt, targetLevel);
     if (validateGeneratedFloor(candidate)) {
       return candidate;
     }
   }
   // Fallback deterministic attempt if all tries somehow failed
-  return tryBuildFloor(mapCfg, floor, visitSeed + 1009, placeQuestItems, 0);
+  return tryBuildFloor(mapCfg, floor, visitSeed + 1009, placeQuestItems, 0, targetLevel);
 }

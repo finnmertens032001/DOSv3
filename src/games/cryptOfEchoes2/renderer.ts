@@ -3,6 +3,7 @@ import {
   GAME2_CONFIG,
   GLYPH_PALETTE,
   computeHudLayout,
+  formatExpDisplay,
   type LayoutMode,
   type PanelRect,
 } from './config';
@@ -16,6 +17,7 @@ import {
   renderFullMapOverlay,
   renderTownScreen,
 } from './uiTownAndChar';
+import { renderSaveMenuScreen } from './uiSaveMenu';
 
 /**
  * ============================================================================
@@ -34,10 +36,13 @@ function asciiBar(cur: number, max: number, width: number): string {
   return '[' + '#'.repeat(filled) + '-'.repeat(width - filled) + ']';
 }
 
-function renderTopBar(grid: CharGrid, leftText: string): void {
-  const clipped = leftText.slice(0, 58);
+function renderTopBar(grid: CharGrid, leftText: string, core?: CryptOfEchoes2Core): void {
+  const clipped = leftText.slice(0, 48);
   grid.text(1, 0, clipped, GLYPH_PALETTE.uiTitle);
-  grid.text(61, 0, '[ESC] EXIT TO DOS', GLYPH_PALETTE.uiDim);
+  if (core && core.savedBadgeTimer > 0) {
+    grid.text(52, 0, ' [SAVED] ', GLYPH_PALETTE.uiHighlight);
+  }
+  grid.text(61, 0, '[ESC] EXIT', GLYPH_PALETTE.uiDim);
 }
 
 export function renderCryptOfEchoes2(grid: CharGrid, core: CryptOfEchoes2Core): void {
@@ -79,6 +84,9 @@ export function renderCryptOfEchoes2(grid: CharGrid, core: CryptOfEchoes2Core): 
       return;
     case 'dungeon':
       renderDungeonScreen(grid, core);
+      return;
+    case 'saveMenu':
+      renderSaveMenuScreen(grid, core);
       return;
   }
 }
@@ -205,7 +213,11 @@ function renderDungeonScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
   const fl = core.activeFloor;
   const mapCfg = core.currentMapConfig;
   const roomTag = core.currentRoomName || (fl ? fl.areaName : 'DEPTHS');
-  renderTopBar(grid, `${mapCfg.name} FL.${core.currentFloor} - ${roomTag}`);
+  const isTower = mapCfg.id === 'tower_darkness';
+  renderTopBar(
+    grid,
+    isTower ? `${mapCfg.name} - ${core.currentFloor}F` : `${mapCfg.name} FL.${core.currentFloor} - ${roomTag}`
+  );
 
   const compass = ['N', 'E', 'S', 'W'][core.playerPos.facing]!;
   const px = core.playerPos.x;
@@ -281,8 +293,11 @@ function renderDungeonAutomap(
   mode: LayoutMode
 ): void {
   const isMain = mode === 'mapMain';
+  const isTower = core.currentMapConfig.id === 'tower_darkness';
   const boxTitle = isMain
-    ? `${core.currentMapConfig.name.toUpperCase()} FL.${core.currentFloor} MAP`.slice(0, rect.w - 4)
+    ? isTower
+      ? `${core.currentMapConfig.name.toUpperCase()} ${core.currentFloor}F MAP`.slice(0, rect.w - 4)
+      : `${core.currentMapConfig.name.toUpperCase()} FL.${core.currentFloor} MAP`.slice(0, rect.w - 4)
     : 'AUTOMAP';
 
   grid.box(rect.x, rect.y, rect.w, rect.h, {
@@ -368,8 +383,10 @@ function renderDungeonAutomap(
           );
         } else if (cell === '+') {
           grid.put(gx, gy, '+', '#ffff55');
-        } else if (cell === '>' || cell === '<') {
-          grid.put(gx, gy, cell, GLYPH_PALETTE.stairs);
+        } else if (cell === '>') {
+          grid.put(gx, gy, '>', isTower ? '#ffff55' : GLYPH_PALETTE.stairs);
+        } else if (cell === '<') {
+          grid.put(gx, gy, '<', GLYPH_PALETTE.stairs);
         } else if (cell === 'K') {
           grid.put(gx, gy, 'k', GLYPH_PALETTE.item);
         } else if (cell === 'C') {
@@ -410,14 +427,20 @@ function renderDungeonAutomap(
     grid.text(
       rowX,
       legendY,
-      '█WALL +DR >ST kKEY cCHST !FOE ?QST [TAB]'.slice(0, maxRowW),
+      (isTower
+        ? '█WALL +DR >UP kKEY cCHST !FOE ?QST [TAB]'
+        : '█WALL +DR >ST kKEY cCHST !FOE ?QST [TAB]'
+      ).slice(0, maxRowW),
       GLYPH_PALETTE.uiDim
     );
   } else {
     grid.text(
       rect.x + 2,
       rect.y + rect.h - 2,
-      '█WALL +DR >EXIT kKEY !FOE [TAB]'.slice(0, Math.max(10, rect.w - 4)),
+      (isTower ? '█WALL +DR >UP kKEY !FOE [TAB]' : '█WALL +DR >EXIT kKEY !FOE [TAB]').slice(
+        0,
+        Math.max(10, rect.w - 4)
+      ),
       GLYPH_PALETTE.uiDim
     );
   }
@@ -439,7 +462,7 @@ export function renderStatusBox(
   const needExp = GAME2_CONFIG.expToNextLevel(core.level);
   const expBar = asciiBar(core.exp, needExp, wide ? 9 : 6);
   const lvStr = String(core.level).padStart(2, '0');
-  const heroClip = wide ? 10 : 8;
+  const heroClip = wide ? (lvStr.length >= 3 ? 9 : 10) : lvStr.length >= 3 ? 7 : 8;
   grid.put(rect.x + 2, rect.y + 1, core.playerSymbol, core.playerColorHex);
   grid.text(
     rect.x + 4,
@@ -483,7 +506,9 @@ export function renderStatusBox(
   grid.text(rect.x + 2, rect.y + 4, statsLine.slice(0, innerW), GLYPH_PALETTE.item);
 
   if (rect.h >= 7) {
-    if (core.unspentPoints > 0) {
+    if (core.screen === 'town' && core.activeSignpost) {
+      grid.text(rect.x + 2, rect.y + 5, core.activeSignpost.slice(0, innerW), GLYPH_PALETTE.item);
+    } else if (core.unspentPoints > 0) {
       grid.text(
         rect.x + 2,
         rect.y + 5,
@@ -635,7 +660,7 @@ function renderCharacterScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
   grid.text(
     8,
     3,
-    `${core.heroName}   LEVEL: ${core.level}/${GAME2_CONFIG.maxLevel}   EXP: ${core.exp}/${GAME2_CONFIG.expToNextLevel(core.level)}`,
+    `${core.heroName}   LEVEL: ${core.level}/${GAME2_CONFIG.maxLevel}   EXP: ${formatExpDisplay(core.exp)}/${formatExpDisplay(GAME2_CONFIG.expToNextLevel(core.level))}`,
     GLYPH_PALETTE.uiTitle
   );
   grid.text(6, 4, `HP: ${core.hp}/${core.maxHp}   EP: ${core.ep}/${core.maxEp}   ATK: ${core.totalAtk}   DEF: ${core.totalDef}`, GLYPH_PALETTE.uiText);
@@ -653,7 +678,7 @@ function renderCharacterScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
     const sel = idx === core.charCursor;
     const base = core.stats[r.key];
     const add = core.pendingStats[r.key];
-    const line = `${sel ? '>' : ' '} ${r.name.padEnd(10, ' ')}: ${String(base).padStart(2, ' ')} ${add > 0 ? `(+${add})` : '     '}  - ${r.desc}`;
+    const line = `${sel ? '>' : ' '} ${r.name.padEnd(10, ' ')}: ${String(base).padStart(3, ' ')} ${add > 0 ? `(+${add})` : '     '}  - ${r.desc}`;
     grid.text(6, 9 + idx * 2, line, sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText);
   });
 
@@ -682,9 +707,10 @@ function renderJournalScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
       const def = QUESTS_CONFIG.find((q) => q.id === aq.questId);
       if (!def) return;
       const mapCfg = MAPS_CONFIG.find((m) => m.id === def.mapId);
+      const mapName = mapCfg?.name ?? (def.mapId === 'emberfall_region' ? 'EMBERFALL REG' : '');
       const sel = idx === core.journalCursor;
       const status = aq.completed ? 'READY TO TURN IN' : `${aq.progress}/${def.targetCount}`;
-      const line = `${sel ? '>' : ' '} ${def.title.padEnd(25, ' ')} [${(mapCfg?.name ?? '').padEnd(16, ' ')}] ${status}`;
+      const line = `${sel ? '>' : ' '} ${def.title.padEnd(25, ' ')} [${mapName.padEnd(16, ' ')}] ${status}`;
       grid.text(
         4,
         5 + idx * 2,

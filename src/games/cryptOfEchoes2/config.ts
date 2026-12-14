@@ -10,17 +10,48 @@ import type { CellColor } from '../../engine/grid';
 
 export const RESPAWN_MONSTERS_ON_MAP_REENTRY = false;
 export const RESPAWN_TIMER_MINUTES = 0; // 0 = never
+export const MAX_LEVEL = 120;
+
+const EXP_NEED_TABLE: readonly number[] = Array.from({ length: MAX_LEVEL + 1 }, (_, lv) =>
+  lv <= 0 ? 0 : Math.round(40 * Math.pow(lv, 1.5))
+);
+
+export function formatExpDisplay(value: number): string {
+  const safe = Math.max(0, Math.floor(value));
+  if (safe >= 10000) {
+    return `${(safe / 1000).toFixed(1)}k`;
+  }
+  return String(safe);
+}
+
+export function tierMultiplier(level: number): number {
+  const lv = Math.max(1, Math.min(MAX_LEVEL, Math.round(level)));
+  return Number((1 + (lv - 1) * 0.11 + Math.pow((lv - 1) / 35, 1.65) * 1.4).toFixed(2));
+}
+
+export function computeGoldDrop(
+  baseGold: number,
+  playerLevel: number,
+  mapTier: number,
+  rng: () => number = Math.random
+): number {
+  const lv = Math.max(1, playerLevel);
+  const randFactor = 0.8 + rng() * 0.4;
+  return Math.max(1, Math.round(baseGold * (1 + 0.04 * lv) * Math.max(0.1, mapTier) * randFactor));
+}
 
 export const GAME2_CONFIG = {
-  maxLevel: 40,
+  maxLevel: MAX_LEVEL,
   statPointsPerLevel: 5,
   baseStat: 5,
   inventoryCapacity: 20,
   maxActiveQuests: 5,
 
   // Resource & Leveling Formulas
-  expToNextLevel: (level: number): number =>
-    Math.round(40 * Math.pow(Math.max(1, level), 1.5)),
+  expToNextLevel: (level: number): number => {
+    const lv = Math.max(1, Math.min(MAX_LEVEL, Math.floor(level)));
+    return EXP_NEED_TABLE[lv] ?? Math.round(40 * Math.pow(lv, 1.5));
+  },
   maxHpFor: (vitality: number, level: number): number =>
     20 + vitality * 5 + level * 3,
   maxEpFor: (energy: number): number =>
@@ -140,6 +171,35 @@ export const DUNGEON_GEN_CONFIG = {
   corridorMaxMonsters: 1,
   maxRegenAttempts: 24,
 };
+
+/**
+ * Overworld map ("EMBERFALL REGION") default dimensions & fixed-seed scatter parameters.
+ */
+export const EMBERFALL_REGION_CONFIG = {
+  id: 'emberfall_region',
+  name: 'EMBERFALL REGION',
+  width: 200,
+  height: 150,
+  seed: 0x454d4252,
+  groundDensity: 0.125, // 10-15% sparse dim ground glyphs
+  treeChance: 0.045,
+  rockChance: 0.014,
+  flowerChance: 0.006,
+  // Overworld entrance destinations (change caveMapId later when a dedicated cave map is added)
+  tombMapId: 'dungeon',
+  caveMapId: 'deeper_dungeon',
+  towerMapId: 'tower_darkness',
+} as const;
+
+export const OVERWORLD_MONSTER_CONFIG = {
+  respawnMinutes: 20,
+  respawnMinPlayerDist: 20,
+  gateNoSpawnRadius: 6,
+  noticeRange: 5,
+  chaseGiveUpRange: 12,
+  wanderRadius: 4,
+  maxMonsterLevel: 10,
+} as const;
 
 /**
  * Semantic glyph-class palette.

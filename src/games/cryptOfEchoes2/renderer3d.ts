@@ -4,14 +4,17 @@ import { GLYPH_PALETTE } from './config';
 import {
   MAP_THEMES,
   SKILLS,
-  TOWN_MAP_HEIGHT,
-  TOWN_MAP_ROWS,
-  TOWN_MAP_WIDTH,
   TOWN_NPCS,
   getTownBuildingAt,
   type MapVisualTheme,
   type WallPropKind,
 } from './data';
+import {
+  getRegionTileStyle,
+  getTownOrRegionTileAt,
+  isInsideEmberfallTown,
+  isWater,
+} from './emberfallRegion';
 import { DX, DY, type CryptOfEchoes2Core } from './engine';
 import type { FloorState, MonsterInstance } from './mapGen';
 
@@ -724,10 +727,28 @@ export function renderFirstPerson3D(
         viewW
       );
     } else if (fl.tiles[core.playerPos.y]?.[core.playerPos.x] === '>') {
-      const msg = viewW < 34 ? 'STAIRS DN [ENT] DESCEND' : 'STAIRS DOWN [ENTER] NEXT FLOOR';
-      grid.textCentered(vy, msg.slice(0, viewW), GLYPH_PALETTE.stairs, vx, viewW);
+      const isTower = core.currentMapConfig.id === 'tower_darkness';
+      const msg = isTower
+        ? viewW < 34
+          ? 'STAIRS UP [ENT] ASCEND'
+          : 'STAIRS UP [ENTER] NEXT FLOOR'
+        : viewW < 34
+          ? 'STAIRS DN [ENT] DESCEND'
+          : 'STAIRS DOWN [ENTER] NEXT FLOOR';
+      grid.textCentered(vy, msg.slice(0, viewW), isTower ? '#ffff55' : GLYPH_PALETTE.stairs, vx, viewW);
     } else if (fl.tiles[core.playerPos.y]?.[core.playerPos.x] === '<') {
-      const msg = viewW < 34 ? 'STAIRS UP [ENT] ASCEND' : 'STAIRS UP [ENTER] PREV FLOOR';
+      const isTower = core.currentMapConfig.id === 'tower_darkness';
+      const msg = isTower
+        ? core.currentFloor === 1
+          ? viewW < 34
+            ? 'EXIT [ENT] LEAVE TOWER'
+            : 'STAIRS DOWN [ENTER] LEAVE TOWER'
+          : viewW < 34
+            ? 'STAIRS DN [ENT] DESCEND'
+            : 'STAIRS DOWN [ENTER] PREV FLOOR'
+        : viewW < 34
+          ? 'STAIRS UP [ENT] ASCEND'
+          : 'STAIRS UP [ENTER] PREV FLOOR';
       grid.textCentered(vy, msg.slice(0, viewW), GLYPH_PALETTE.stairs, vx, viewW);
     }
   }
@@ -967,8 +988,10 @@ function drawLaneContent(
 
   // 1. Floor items & stairs
   if (tile === '>' || tile === '<') {
+    const isTower = core.currentMapConfig.id === 'tower_darkness';
+    const stairCol: CellColor = isTower && tile === '>' ? '#ffff55' : GLYPH_PALETTE.stairs;
     if (isSideLane) {
-      textVP(cx - 1, floorY, depth <= 2 ? `[${tile}]` : tile, GLYPH_PALETTE.stairs);
+      textVP(cx - 1, floorY, depth <= 2 ? `[${tile}]` : tile, stairCol);
     } else {
       const steps = compact ? (depth === 1 ? 2 : 1) : depth <= 2 ? 3 : 2;
       const widthBase = depth === 1 ? (compact ? 8 : 10) : depth === 2 ? 6 : 4;
@@ -977,11 +1000,17 @@ function drawLaneContent(
         const sx = cx - Math.floor(w / 2);
         const sy = floorY - s;
         const line = '[' + '='.repeat(Math.max(1, w - 2)) + ']';
-        textVP(sx, sy, line, GLYPH_PALETTE.stairs);
+        textVP(sx, sy, line, stairCol);
       }
       if (depth <= 2 && floorY - steps - 1 >= outer.y0 + 1) {
-        const tag = tile === '>' ? 'DN >' : 'UP <';
-        textVP(cx - 2, floorY - steps - 1, tag, GLYPH_PALETTE.stairs);
+        const tag = isTower
+          ? tile === '>'
+            ? 'UP >'
+            : 'DN <'
+          : tile === '>'
+            ? 'DN >'
+            : 'UP <';
+        textVP(cx - 2, floorY - steps - 1, tag, stairCol);
       }
     }
   } else if (tile === 'K') {
@@ -1075,9 +1104,263 @@ function drawLaneContent(
 // WALKABLE EMBERFALL TOWN 3D RENDERER (DAYLIGHT STONE/WOOD)
 // ============================================================================
 
-function townTileAt(x: number, y: number): string {
-  if (y < 0 || y >= TOWN_MAP_HEIGHT || x < 0 || x >= TOWN_MAP_WIDTH) return '#';
-  return TOWN_MAP_ROWS[y]![x]!;
+function drawOverworldFeature3D(
+  putVP: (x: number, y: number, ch: string, col: CellColor) => void,
+  textVP: (x: number, y: number, str: string, col: CellColor) => void,
+  tile: string,
+  depth: number,
+  cx: number,
+  outer: DepthRect,
+  floorY: number,
+  isSideLane: boolean,
+  compact: boolean
+): void {
+  const minY = outer.y0;
+  if (tile === '&' || tile === '%') {
+    const leaf = tile;
+    const leafCol: CellColor = tile === '&' ? '#00aa00' : '#55ff55';
+    const trunkCol: CellColor = '#aa5500';
+    if (!isSideLane && depth === 1 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 5), leaf.repeat(3), leafCol);
+      textVP(cx - 2, Math.max(minY, floorY - 4), leaf.repeat(5), leafCol);
+      textVP(cx - 3, Math.max(minY, floorY - 3), leaf.repeat(7), leafCol);
+      textVP(cx - 3, Math.max(minY, floorY - 2), leaf.repeat(7), leafCol);
+      putVP(cx, Math.max(minY, floorY - 1), '|', trunkCol);
+      putVP(cx, floorY, '|', trunkCol);
+    } else if (!isSideLane && depth === 1) {
+      textVP(cx - 1, Math.max(minY, floorY - 4), leaf.repeat(3), leafCol);
+      textVP(cx - 2, Math.max(minY, floorY - 3), leaf.repeat(5), leafCol);
+      textVP(cx - 2, Math.max(minY, floorY - 2), leaf.repeat(5), leafCol);
+      putVP(cx, Math.max(minY, floorY - 1), '|', trunkCol);
+      putVP(cx, floorY, '|', trunkCol);
+    } else if (depth <= 2) {
+      textVP(cx - 1, Math.max(minY, floorY - 2), leaf.repeat(3), leafCol);
+      textVP(cx - 2, Math.max(minY, floorY - 1), leaf.repeat(5), leafCol);
+      putVP(cx, floorY, '|', trunkCol);
+    } else {
+      putVP(cx, Math.max(minY, floorY - 1), leaf, leafCol);
+      putVP(cx, floorY, '|', trunkCol);
+    }
+    return;
+  }
+
+  if (tile === 'O') {
+    if (!isSideLane && depth === 1 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 1), '/O\\', '#aaaaaa');
+      textVP(cx - 2, floorY, '[OOO]', '#aaaaaa');
+    } else if (depth <= 2) {
+      textVP(cx - 1, floorY, '/O\\', '#aaaaaa');
+    } else {
+      putVP(cx, floorY, 'O', '#aaaaaa');
+    }
+    return;
+  }
+
+  if (tile === '*') {
+    if (depth <= 2 && !isSideLane) {
+      textVP(cx - 1, floorY, '.*.', '#ffff55');
+    } else {
+      putVP(cx, floorY, '*', '#ffff55');
+    }
+    return;
+  }
+
+  if (tile === '=') {
+    if (!isSideLane) {
+      const span = depth === 1 ? (compact ? 9 : 13) : depth === 2 ? 7 : 5;
+      const sx = cx - Math.floor(span / 2);
+      textVP(sx, floorY, '='.repeat(span), '#aa5500');
+    } else {
+      textVP(cx - 1, floorY, '===', '#aa5500');
+    }
+    return;
+  }
+
+  if (tile === '|') {
+    if (depth <= 2) {
+      putVP(cx, Math.max(minY, floorY - 1), '-', '#aa5500');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else {
+      putVP(cx, floorY, '|', '#aa5500');
+    }
+    return;
+  }
+
+  if (tile === 'H') {
+    if (!isSideLane && depth === 1) {
+      textVP(cx - 1, Math.max(minY, floorY - 2), '[#]', '#aaaaaa');
+      textVP(cx - 1, Math.max(minY, floorY - 1), '|H|', '#aaaaaa');
+      textVP(cx - 1, floorY, '[#]', '#aaaaaa');
+    } else if (depth <= 2) {
+      putVP(cx, Math.max(minY, floorY - 1), 'H', '#aaaaaa');
+      putVP(cx, floorY, 'H', '#aaaaaa');
+    } else {
+      putVP(cx, floorY, 'H', '#aaaaaa');
+    }
+    return;
+  }
+
+  if (tile === 'T') {
+    if (depth <= 2) {
+      textVP(cx - 2, Math.max(minY, floorY - 1), '[===]', '#ffff55');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else {
+      putVP(cx, Math.max(minY, floorY - 1), 'T', '#ffff55');
+      putVP(cx, floorY, '|', '#aa5500');
+    }
+    return;
+  }
+
+  if (tile === '-' || tile === ':') {
+    if (!isSideLane && depth <= 2) {
+      textVP(cx - 2, floorY, ': - :', tile === ':' ? '#ffff55' : '#aa5500');
+    } else {
+      putVP(cx, floorY, tile, tile === ':' ? '#ffff55' : '#aa5500');
+    }
+    return;
+  }
+
+  if (tile === 'g') {
+    if (!isSideLane && depth === 1 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 3), ' o ', '#ffff55');
+      textVP(cx - 1, Math.max(minY, floorY - 2), '/|\\', '#55ffff');
+      putVP(cx + 2, Math.max(minY, floorY - 2), '|', '#aaaaaa');
+      textVP(cx - 1, Math.max(minY, floorY - 1), '/ \\', '#aa5500');
+    } else if (depth === 1) {
+      textVP(cx - 1, Math.max(minY, floorY - 2), ' o ', '#ffff55');
+      textVP(cx - 1, Math.max(minY, floorY - 1), '/|\\', '#55ffff');
+      textVP(cx - 1, floorY, '/ \\', '#aa5500');
+    } else if (depth <= 2) {
+      textVP(cx - 1, Math.max(minY, floorY - 1), ' o ', '#ffff55');
+      textVP(cx - 1, floorY, '/|\\', '#55ffff');
+    } else {
+      putVP(cx, floorY, 'g', '#55ffff');
+    }
+    return;
+  }
+
+  if (isWater(tile) && tile !== '(' && tile !== ')') {
+    const wGlyph = tile === '≈' ? '≈' : '~';
+    const wCol: CellColor = tile === '≈' ? '#5555ff' : '#55ffff';
+    if (!isSideLane) {
+      for (let x = outer.x0; x <= outer.x1; x++) {
+        putVP(x, floorY, wGlyph, wCol);
+      }
+    } else if (depth <= 2) {
+      textVP(cx - 2, floorY, wGlyph.repeat(5), wCol);
+    } else {
+      textVP(cx - 1, floorY, wGlyph.repeat(3), wCol);
+    }
+    return;
+  }
+
+  if (tile === '†') {
+    if (!isSideLane && depth === 1 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 2), '.+.', '#aaaaaa');
+      textVP(cx - 1, Math.max(minY, floorY - 1), '|†|', '#aaaaaa');
+      textVP(cx - 2, floorY, '[___]', '#555555');
+    } else if (depth <= 2) {
+      putVP(cx, Math.max(minY, floorY - 1), '†', '#aaaaaa');
+      textVP(cx - 1, floorY, '[_]', '#555555');
+    } else {
+      putVP(cx, floorY, '†', '#aaaaaa');
+    }
+    return;
+  }
+
+  if (tile === 'Y') {
+    if (depth === 1 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 3), '\\|/', '#aa5500');
+      textVP(cx - 1, Math.max(minY, floorY - 2), ' Y ', '#aa5500');
+      putVP(cx, Math.max(minY, floorY - 1), '|', '#aa5500');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else if (depth <= 2) {
+      textVP(cx - 1, Math.max(minY, floorY - 1), '\\Y/', '#aa5500');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else {
+      putVP(cx, floorY, 'Y', '#aa5500');
+    }
+    return;
+  }
+
+  if (tile === '+' || tile === '─' || tile === '│') {
+    if (depth <= 2) {
+      textVP(cx - 1, Math.max(minY, floorY - 1), '+-+', '#aaaaaa');
+      textVP(cx - 1, floorY, '| |', '#aaaaaa');
+    } else {
+      putVP(cx, floorY, tile, '#aaaaaa');
+    }
+    return;
+  }
+
+  if (tile === 'f') {
+    if (depth === 1 && !compact) {
+      putVP(cx, Math.max(minY, floorY - 3), '^', '#ff5555');
+      textVP(cx - 1, Math.max(minY, floorY - 2), '(*)', '#ffff55');
+      putVP(cx, Math.max(minY, floorY - 1), '|', '#aa5500');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else if (depth <= 2) {
+      putVP(cx, Math.max(minY, floorY - 1), '*', '#ffff55');
+      putVP(cx, floorY, '|', '#aa5500');
+    } else {
+      putVP(cx, floorY, '*', '#ff5555');
+    }
+    return;
+  }
+
+  if (
+    tile === '/' ||
+    tile === '\\' ||
+    tile === 'M' ||
+    tile === 'm' ||
+    tile === 'p' ||
+    tile === 'S' ||
+    tile === 's' ||
+    tile === 'a'
+  ) {
+    const isSnow = tile === 'S' || tile === 's' || tile === 'a';
+    const peakCol: CellColor = isSnow ? '#ffffff' : tile === 'm' || tile === '\\' ? '#555555' : '#aaaaaa';
+    if (!isSideLane && depth <= 2 && !compact) {
+      textVP(cx - 1, Math.max(minY, floorY - 4), '/^\\', isSnow ? '#ffffff' : '#aaaaaa');
+      textVP(cx - 2, Math.max(minY, floorY - 3), '/AAA\\', isSnow ? '#ffffff' : '#aaaaaa');
+      textVP(cx - 3, Math.max(minY, floorY - 2), '/MMMMM\\', '#aaaaaa');
+      textVP(cx - 4, Math.max(minY, floorY - 1), '/XXXXXXX\\', '#555555');
+      textVP(cx - 4, floorY, '^^^^^^^^^', '#555555');
+    } else if (depth <= 2) {
+      textVP(cx - 1, Math.max(minY, floorY - 2), '/^\\', peakCol);
+      textVP(cx - 2, Math.max(minY, floorY - 1), '/MMM\\', '#aaaaaa');
+      textVP(cx - 2, floorY, '/XXX\\', '#555555');
+    } else {
+      putVP(cx, Math.max(minY, floorY - 1), isSnow ? '^' : 'M', peakCol);
+      putVP(cx, floorY, '^', '#555555');
+    }
+    return;
+  }
+
+  if (
+    tile !== ' ' &&
+    tile !== '.' &&
+    tile !== ',' &&
+    tile !== "'" &&
+    tile !== '(' &&
+    tile !== ')' &&
+    tile !== 'P' &&
+    tile !== '^' &&
+    tile !== '#' &&
+    tile !== 'X' &&
+    tile !== 'B' &&
+    tile !== 'A' &&
+    tile !== 'G' &&
+    tile !== 'I' &&
+    tile !== 't' &&
+    tile !== 'c' &&
+    tile !== 'w' &&
+    tile !== 'n' &&
+    tile !== 'g'
+  ) {
+    const unknown = getRegionTileStyle(tile);
+    putVP(cx, floorY, unknown.glyph, unknown.color);
+  }
 }
 
 export function renderTownFirstPerson3D(
@@ -1090,7 +1373,9 @@ export function renderTownFirstPerson3D(
   const viewW = Math.max(10, vpRect.w - 2);
   const viewH = Math.max(6, vpRect.h - 2);
   const rects = computeDepthRects(viewW, viewH);
+  const sideCenters = computeSideLaneCenters(rects, viewW, viewH);
   const compact = viewH <= 10;
+  const inTown = isInsideEmberfallTown(core.townPos.x, core.townPos.y);
 
   let panX = 0;
   let bobY = 0;
@@ -1120,7 +1405,7 @@ export function renderTownFirstPerson3D(
     }
   };
 
-  // Daylight sky & warm cobblestone plaza (scaled to viewW x viewH)
+  // Daylight sky & town cobblestone OR overworld grass plains
   textVP(2, compact ? 0 : 1, '~~~     ~~~      ~~~'.slice(0, Math.max(8, viewW - 10)), '#55ffff');
   if (!compact) {
     textVP(10, 2, '~~             ~~', '#55ffff');
@@ -1128,16 +1413,31 @@ export function renderTownFirstPerson3D(
   if (core.townPos.facing !== 2) {
     textVP(Math.max(1, viewW - 8), compact ? 0 : 1, '\\(*)/', '#ffff55');
   }
+  const standingTile = getTownOrRegionTileAt(core.townPos.x, core.townPos.y);
+  const onRoad = standingTile === '-' || standingTile === ':';
+  const onBridge = standingTile === '=';
   const horizonY = compact ? Math.floor(viewH * 0.42) : 8;
   const groundStartY = compact ? Math.floor(viewH * 0.62) : 13;
   for (let y = groundStartY; y < viewH; y++) {
     for (let x = 0; x < viewW; x++) {
-      if ((x + y * 3) % 7 === 0) putVP(x, y, ',', '#aa5500');
-      else if ((x * 2 + y) % 9 === 0) putVP(x, y, '.', '#aaaaaa');
+      if (inTown) {
+        if ((x + y * 3) % 7 === 0) putVP(x, y, ',', '#aa5500');
+        else if ((x * 2 + y) % 9 === 0) putVP(x, y, '.', '#aaaaaa');
+      } else if (onBridge && x >= Math.floor(viewW * 0.25) && x <= Math.floor(viewW * 0.75)) {
+        putVP(x, y, y % 2 === 0 ? '=' : '-', '#aa5500');
+      } else if (onRoad && x >= Math.floor(viewW * 0.28) && x <= Math.floor(viewW * 0.72)) {
+        if ((x + y) % 2 === 0) putVP(x, y, ':', '#ffff55');
+        else if ((x * 3 + y) % 5 === 0) putVP(x, y, '-', '#aa5500');
+      } else {
+        const h = (x * 7 + y * 13) % 19;
+        if (h === 0) putVP(x, y, ',', '#00aa00');
+        else if (h === 5) putVP(x, y, "'", 'dim');
+        else if (h === 11) putVP(x, y, '.', 'dim');
+      }
     }
   }
   for (let x = 0; x < viewW; x++) {
-    putVP(x, horizonY, x % 3 === 0 ? '_' : '-', '#aaaaaa');
+    putVP(x, horizonY, x % 3 === 0 ? '_' : '-', inTown ? '#aaaaaa' : '#00aa00');
   }
 
   const f = core.townPos.facing;
@@ -1152,8 +1452,19 @@ export function renderTownFirstPerson3D(
   for (let d = 1; d <= 5; d++) {
     const tx = core.townPos.x + fx * d;
     const ty = core.townPos.y + fy * d;
-    const t = townTileAt(tx, ty);
-    if (t === '#' || t === 'B' || t === 'A' || t === 'G' || t === 'I' || t === '^') {
+    const t = getTownOrRegionTileAt(tx, ty);
+    if (
+      t === '#' ||
+      t === 'X' ||
+      t === 'B' ||
+      t === 'A' ||
+      t === 'G' ||
+      t === 'I' ||
+      t === '^' ||
+      t === 't' ||
+      t === 'c' ||
+      t === 'w'
+    ) {
       maxDepth = d;
       break;
     }
@@ -1162,28 +1473,107 @@ export function renderTownFirstPerson3D(
   for (let d = Math.min(4, maxDepth); d >= 1; d--) {
     const tx = core.townPos.x + fx * d;
     const ty = core.townPos.y + fy * d;
-    const tile = townTileAt(tx, ty);
+    const tile = getTownOrRegionTileAt(tx, ty);
     const outer = rects[d]!;
     const cx = Math.floor((outer.x0 + outer.x1) / 2);
     const floorY = Math.max(outer.y0 + 1, outer.y1 - (compact ? 0 : 1));
 
-    const lTile = townTileAt(tx + lxDir, ty + lyDir);
-    const rTile = townTileAt(tx + rxDir, ty + ryDir);
+    const lTile = getTownOrRegionTileAt(tx + lxDir, ty + lyDir);
+    const rTile = getTownOrRegionTileAt(tx + rxDir, ty + ryDir);
     const sideTop = outer.y0 + (compact ? 1 : 2);
-    if (lTile === '#' || lTile === 'B' || lTile === 'A' || lTile === 'G' || lTile === 'I') {
+    if (lTile === '#' || lTile === 'X' || lTile === 'B' || lTile === 'A' || lTile === 'G' || lTile === 'I') {
+      const lBld = getTownBuildingAt(tx + lxDir, ty + lyDir);
+      const isStone = (lTile === '#' || lTile === 'X') && !(lBld && lBld.id !== 'gate');
       for (let y = sideTop; y <= outer.y1; y++) {
-        putVP(outer.x0, y, '|', '#aa5500');
-        if (d <= 2 && outer.x0 + 1 < outer.x1) putVP(outer.x0 + 1, y, y % 2 === 0 ? '=' : '-', '#aaaaaa');
+        const ch = isStone ? (y === sideTop ? '=' : y % 2 === 0 ? '#' : 'X') : '|';
+        const col = isStone ? (y % 2 === 0 ? '#aaaaaa' : '#555555') : '#aa5500';
+        putVP(outer.x0, y, ch, col);
+        if (d <= 2 && outer.x0 + 1 < outer.x1) {
+          putVP(
+            outer.x0 + 1,
+            y,
+            isStone ? (y === sideTop ? '#' : y % 2 === 0 ? 'X' : '#') : y % 2 === 0 ? '=' : '-',
+            isStone ? (y % 2 === 0 ? '#555555' : '#aaaaaa') : '#aaaaaa'
+          );
+        }
+      }
+    } else {
+      drawOverworldFeature3D(
+        putVP,
+        textVP,
+        lTile,
+        d,
+        sideCenters[d]!,
+        outer,
+        floorY,
+        true,
+        compact
+      );
+      const lFoe = core.overworldMonsterAtTownPos(tx + lxDir, ty + lyDir);
+      if (lFoe) {
+        const lMaxW = Math.max(1, Math.floor((outer.x1 - outer.x0) * 0.45));
+        const lMaxH = Math.max(1, outer.y1 - outer.y0);
+        const art = d <= 2 && fitsArt(lFoe.def.spriteMid, lMaxW, lMaxH)
+          ? lFoe.def.spriteMid
+          : [`[${lFoe.def.shortGlyph}]`];
+        const topY = Math.max(outer.y0 + 1, floorY - art.length + (compact ? 1 : 0));
+        const fCol: CellColor = lFoe.awake ? '#ff5555' : '#ffff55';
+        for (let r = 0; r < art.length; r++) {
+          textVP(sideCenters[d]! - Math.floor(art[r]!.length / 2), topY + r, art[r]!, fCol);
+        }
+        if (lFoe.awake && topY - 1 >= outer.y0) {
+          putVP(sideCenters[d]!, topY - 1, '!', '#ffff55');
+        }
       }
     }
-    if (rTile === '#' || rTile === 'B' || rTile === 'A' || rTile === 'G' || rTile === 'I') {
+    if (rTile === '#' || rTile === 'X' || rTile === 'B' || rTile === 'A' || rTile === 'G' || rTile === 'I') {
+      const rBld = getTownBuildingAt(tx + rxDir, ty + ryDir);
+      const isStone = (rTile === '#' || rTile === 'X') && !(rBld && rBld.id !== 'gate');
       for (let y = sideTop; y <= outer.y1; y++) {
-        putVP(outer.x1, y, '|', '#aa5500');
-        if (d <= 2 && outer.x1 - 1 > outer.x0) putVP(outer.x1 - 1, y, y % 2 === 0 ? '=' : '-', '#aaaaaa');
+        const ch = isStone ? (y === sideTop ? '=' : y % 2 === 0 ? '#' : 'X') : '|';
+        const col = isStone ? (y % 2 === 0 ? '#aaaaaa' : '#555555') : '#aa5500';
+        putVP(outer.x1, y, ch, col);
+        if (d <= 2 && outer.x1 - 1 > outer.x0) {
+          putVP(
+            outer.x1 - 1,
+            y,
+            isStone ? (y === sideTop ? '#' : y % 2 === 0 ? 'X' : '#') : y % 2 === 0 ? '=' : '-',
+            isStone ? (y % 2 === 0 ? '#555555' : '#aaaaaa') : '#aaaaaa'
+          );
+        }
+      }
+    } else {
+      drawOverworldFeature3D(
+        putVP,
+        textVP,
+        rTile,
+        d,
+        viewW - 1 - sideCenters[d]!,
+        outer,
+        floorY,
+        true,
+        compact
+      );
+      const rFoe = core.overworldMonsterAtTownPos(tx + rxDir, ty + ryDir);
+      if (rFoe) {
+        const rMaxW = Math.max(1, Math.floor((outer.x1 - outer.x0) * 0.45));
+        const rMaxH = Math.max(1, outer.y1 - outer.y0);
+        const rCenter = viewW - 1 - sideCenters[d]!;
+        const art = d <= 2 && fitsArt(rFoe.def.spriteMid, rMaxW, rMaxH)
+          ? rFoe.def.spriteMid
+          : [`[${rFoe.def.shortGlyph}]`];
+        const topY = Math.max(outer.y0 + 1, floorY - art.length + (compact ? 1 : 0));
+        const fCol: CellColor = rFoe.awake ? '#ff5555' : '#ffff55';
+        for (let r = 0; r < art.length; r++) {
+          textVP(rCenter - Math.floor(art[r]!.length / 2), topY + r, art[r]!, fCol);
+        }
+        if (rFoe.awake && topY - 1 >= outer.y0) {
+          putVP(rCenter, topY - 1, '!', '#ffff55');
+        }
       }
     }
 
-    if (tile === 'B' || tile === 'A' || tile === 'G' || tile === 'I' || tile === '#') {
+    if (tile === 'B' || tile === 'A' || tile === 'G' || tile === 'I' || tile === '#' || tile === 'X') {
       const bld = getTownBuildingAt(tx, ty);
       const isDoor = tile === 'B' || tile === 'A' || tile === 'G' || tile === 'I';
       const w = outer.x1 - outer.x0 + 1;
@@ -1226,29 +1616,74 @@ export function renderTownFirstPerson3D(
           }
         }
       } else {
-        for (let y = topY + 1; y <= botY; y++) {
+        const wallTop = compact ? topY : topY + 1;
+        for (let x = outer.x0; x <= outer.x1; x++) {
+          const isCren = (x - outer.x0) % 2 === 0;
+          putVP(x, wallTop, isCren ? '#' : '=', isCren ? '#aaaaaa' : '#555555');
+        }
+        for (let y = wallTop + 1; y <= botY; y++) {
           for (let x = outer.x0; x <= outer.x1; x++) {
-            const ch = y === topY + 1 ? '=' : (x + y) % 3 === 0 ? '|' : '-';
-            putVP(x, y, ch, '#aaaaaa');
+            const isLight = (x + y) % 2 === 0;
+            putVP(x, y, isLight ? '#' : 'X', isLight ? '#aaaaaa' : '#555555');
           }
         }
       }
-      break;
+      continue;
+    }
+
+    if (tile === 't' || tile === 'c' || tile === 'w') {
+      const topY = outer.y0 + (compact ? 0 : 1);
+      const botY = outer.y1;
+      const w = outer.x1 - outer.x0 + 1;
+      const label = tile === 't' ? 'TOMB' : tile === 'c' ? 'CAVE' : 'TOWER';
+      for (let x = outer.x0; x <= outer.x1; x++) {
+        const isCren = (x - outer.x0) % 2 === 0;
+        putVP(x, topY, tile === 'c' ? (isCren ? '^' : 'M') : isCren ? '#' : '=', isCren ? '#aaaaaa' : '#555555');
+      }
+      for (let y = topY + 1; y <= botY; y++) {
+        for (let x = outer.x0; x <= outer.x1; x++) {
+          const isLight = (x + y) % 2 === 0;
+          putVP(x, y, isLight ? '#' : 'X', isLight ? '#aaaaaa' : '#555555');
+        }
+      }
+      if (d <= 3 && label.length + 2 <= w) {
+        textVP(cx - Math.floor(label.length / 2) - 1, topY + 1, `[${label}]`, '#ffff55');
+      }
+      const dw = d === 1 && w >= 18 ? 6 : 4;
+      const dh = Math.max(2, Math.floor((botY - topY) * 0.56));
+      const dx0 = cx - Math.floor(dw / 2);
+      const dy0 = Math.max(topY + 2, botY - dh + 1);
+      for (let y = dy0; y <= botY; y++) {
+        for (let x = dx0; x < dx0 + dw; x++) {
+          const border = x === dx0 || x === dx0 + dw - 1;
+          if (y === dy0) {
+            putVP(x, y, border ? '+' : '=', '#aaaaaa');
+          } else {
+            putVP(x, y, border ? '|' : ' ', border ? '#aaaaaa' : '#555555');
+          }
+        }
+      }
+      continue;
     }
 
     if (tile === '^') {
       const topY = outer.y0 + (compact ? 0 : 1);
       const botY = outer.y1;
-      textVP(cx - 8, topY, '___/========\\___', '#aaaaaa');
+      for (let x = outer.x0; x <= outer.x1; x++) {
+        const isCren = (x - outer.x0) % 2 === 0;
+        putVP(x, topY, isCren ? '#' : '=', isCren ? '#aaaaaa' : '#555555');
+      }
       textVP(cx - 8, topY + 1, '/  STONE GATE   \\', '#ffff55');
       for (let y = topY + 2; y <= botY; y++) {
-        putVP(cx - 7, y, '|', '#aaaaaa');
-        putVP(cx + 8, y, '|', '#aaaaaa');
-        if (y > topY + (compact ? 2 : 3)) {
-          textVP(cx - 4, y, '*   **   *', '#55ffff');
+        putVP(cx - 7, y, '#', '#aaaaaa');
+        putVP(cx - 6, y, 'X', '#555555');
+        putVP(cx + 6, y, 'X', '#555555');
+        putVP(cx + 7, y, '#', '#aaaaaa');
+        if (y === topY + 2) {
+          textVP(cx - 5, y, '+=========+', '#aaaaaa');
         }
       }
-      break;
+      continue;
     }
 
     if (tile === '(' || tile === ')') {
@@ -1269,6 +1704,76 @@ export function renderTownFirstPerson3D(
         textVP(cx - 3, floorY, 'PORTAL', '#ffff55');
       } else {
         textVP(cx - 1, Math.max(outer.y0 + 1, floorY - (compact ? 0 : 1)), '[P]', '#55ffff');
+      }
+    } else {
+      drawOverworldFeature3D(
+        putVP,
+        textVP,
+        tile,
+        d,
+        cx,
+        outer,
+        floorY,
+        false,
+        compact
+      );
+    }
+
+    const foe = core.overworldMonsterAtTownPos(tx, ty);
+    if (foe) {
+      const isFlashing = core.hitFlashTimer > 0 && core.hitFlashMonsterUid === foe.uid;
+      const blinkInvert = isFlashing && Math.floor(core.hitFlashTimer * 24) % 2 === 0;
+      const col: CellColor = blinkInvert
+        ? GLYPH_PALETTE.uiHighlight
+        : foe.awake
+          ? '#ff5555'
+          : '#ffff55';
+      const maxSpriteW = Math.max(1, outer.x1 - outer.x0 - 1);
+      const maxSpriteH = Math.max(1, outer.y1 - outer.y0 - (d === 1 ? 1 : 0));
+      let topY = floorY;
+      if (d === 1) {
+        const art = fitsArt(foe.def.spriteNear, maxSpriteW, maxSpriteH)
+          ? foe.def.spriteNear
+          : fitsArt(foe.def.spriteMid, maxSpriteW, maxSpriteH)
+            ? foe.def.spriteMid
+            : [`[${foe.def.shortGlyph}]`];
+        topY = Math.max(outer.y0 + 1, floorY - art.length + (compact ? 1 : 0));
+        for (let r = 0; r < art.length; r++) {
+          const line = art[r]!;
+          textVP(cx - Math.floor(line.length / 2), topY + r, line, col);
+        }
+      } else if (d <= 2) {
+        const d2MaxH = compact ? Math.max(1, outer.y1 - outer.y0 - 1) : maxSpriteH;
+        const art = fitsArt(foe.def.spriteMid, maxSpriteW, d2MaxH)
+          ? foe.def.spriteMid
+          : [`[${foe.def.shortGlyph}]`];
+        topY = Math.max(outer.y0, floorY - art.length + (compact ? 1 : 0));
+        for (let r = 0; r < art.length; r++) {
+          const line = art[r]!;
+          textVP(cx - Math.floor(line.length / 2), topY + r, line, col);
+        }
+      } else {
+        const inner = rects[d]!;
+        const midY = Math.floor((inner.y0 + inner.y1) / 2);
+        topY = midY;
+        if (maxSpriteW >= 3) {
+          textVP(cx - 1, midY, `[${foe.def.shortGlyph}]`, col);
+        } else {
+          putVP(cx, midY, foe.def.shortGlyph, col);
+        }
+      }
+      if (foe.awake && topY - 1 >= outer.y0) {
+        textVP(cx - 1, topY - 1, '[!]', '#ffff55');
+      }
+    } else {
+      const dying = core.dyingMonsterAt(tx, ty);
+      if (dying && d <= 2) {
+        const art = dying.def.spriteDeath ?? ['.. x _ x ..'];
+        const topY = Math.max(outer.y0, floorY - art.length);
+        for (let r = 0; r < art.length; r++) {
+          const line = art[r]!;
+          textVP(cx - Math.floor(line.length / 2), topY + r, line, GLYPH_PALETTE.alert);
+        }
       }
     }
 
@@ -1294,14 +1799,31 @@ export function renderTownFirstPerson3D(
 
   const ax = core.townPos.x + fx;
   const ay = core.townPos.y + fy;
-  const aheadTile = townTileAt(ax, ay);
+  const aheadFoe = core.overworldMonsterAtTownPos(ax, ay);
+  const aheadTile = getTownOrRegionTileAt(ax, ay);
   const aheadNpc = TOWN_NPCS.find((n) => n.x === ax && n.y === ay);
-  if (aheadNpc) {
+  if (aheadFoe) {
+    const lvStr = aheadFoe.def.level ? `L${aheadFoe.def.level} ` : '';
+    grid.textCentered(
+      vy,
+      `${lvStr}${aheadFoe.def.name} HP:${aheadFoe.hp}/${aheadFoe.maxHp} [SPC]`.slice(0, viewW),
+      '#ff5555',
+      vx,
+      viewW
+    );
+  } else if (aheadNpc) {
     grid.textCentered(vy, `${aheadNpc.name.toUpperCase()} [W/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
   } else if (aheadTile === 'B' || aheadTile === 'A' || aheadTile === 'G' || aheadTile === 'I') {
     const bld = getTownBuildingAt(ax, ay);
     grid.textCentered(vy, `${bld?.sign ?? 'BUILDING'} [W/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
   } else if (aheadTile === '^') {
-    grid.textCentered(vy, 'STONE GATE [W/ENT]'.slice(0, viewW), '#55ffff', vx, viewW);
+    grid.textCentered(vy, 'STONE GATE [WALK]'.slice(0, viewW), '#55ffff', vx, viewW);
+  } else if (aheadTile === 't' || aheadTile === 'c' || aheadTile === 'w') {
+    const label = aheadTile === 't' ? 'TOMB DOOR' : aheadTile === 'c' ? 'CAVE MOUTH' : 'TOWER DOOR';
+    grid.textCentered(vy, `${label} [WALK/ENT]`.slice(0, viewW), '#ffff55', vx, viewW);
+  } else if (aheadTile === 'g') {
+    grid.textCentered(vy, 'GATE GUARD [ENT]'.slice(0, viewW), '#55ffff', vx, viewW);
+  } else if (aheadTile === 'T') {
+    grid.textCentered(vy, 'SIGNPOST [ENT]'.slice(0, viewW), '#ffff55', vx, viewW);
   }
 }

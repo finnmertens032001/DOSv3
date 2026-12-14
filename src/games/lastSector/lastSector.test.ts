@@ -267,7 +267,7 @@ test('LastSectorGame boots in 132x50, launches from launcher, and restores 80x25
   const audio = new RetroAudio();
 
   const launcher = new DosLauncher([game], audio, {
-    requestTextMode: (cols, rows, fontKey) => modeMgr.requestTextMode(cols, rows, fontKey).mode,
+    requestTextMode: (cols: number, rows: number, fontKey?: any) => modeMgr.requestTextMode(cols, rows, fontKey).mode,
   });
 
   launcher.skipBoot();

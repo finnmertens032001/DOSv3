@@ -21,6 +21,9 @@ export type InputAction =
   | 'num5'
   | 'num6'
   | 'num7'
+  | 'num8'
+  | 'num9'
+  | 'num0'
   | 'toggleColor'
   | 'toggleMute'
   | 'toggleOsd';
@@ -35,6 +38,7 @@ export interface InputState {
   isHeld(action: InputAction): boolean;
   isCodeHeld(code: string): boolean;
   wasCodeJustPressed(code: string): boolean;
+  wasCodeShifted?(code: string): boolean;
 }
 
 const KEY_TO_ACTION: Record<string, InputAction> = {
@@ -65,6 +69,12 @@ const KEY_TO_ACTION: Record<string, InputAction> = {
   Numpad6: 'num6',
   Digit7: 'num7',
   Numpad7: 'num7',
+  Digit8: 'num8',
+  Numpad8: 'num8',
+  Digit9: 'num9',
+  Numpad9: 'num9',
+  Digit0: 'num0',
+  Numpad0: 'num0',
   KeyC: 'toggleColor',
   F2: 'toggleColor',
   KeyM: 'toggleMute',
@@ -75,6 +85,7 @@ export class InputManager {
   private heldCodes = new Set<string>();
   private queuedActions = new Set<InputAction>();
   private queuedCodes = new Set<string>();
+  private queuedShiftedCodes = new Set<string>();
   private anyKeyQueued = false;
   private onFirstGesture?: () => void;
 
@@ -83,6 +94,9 @@ export class InputManager {
 
     if (!e.repeat) {
       this.queuedCodes.add(e.code);
+      if (e.shiftKey || this.heldCodes.has('ShiftLeft') || this.heldCodes.has('ShiftRight')) {
+        this.queuedShiftedCodes.add(e.code);
+      }
     }
 
     if (e.code === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
@@ -128,6 +142,7 @@ export class InputManager {
     this.heldCodes.clear();
     this.queuedActions.clear();
     this.queuedCodes.clear();
+    this.queuedShiftedCodes.clear();
     this.anyKeyQueued = false;
   };
 
@@ -170,6 +185,9 @@ export class InputManager {
     const justPressedCodes = new Set<string>(this.queuedCodes);
     this.queuedCodes.clear();
 
+    const shiftedCodes = new Set<string>(this.queuedShiftedCodes);
+    this.queuedShiftedCodes.clear();
+
     const heldCodes = new Set<string>(this.heldCodes);
 
     const held = new Set<InputAction>();
@@ -191,6 +209,8 @@ export class InputManager {
       isHeld: (action: InputAction) => held.has(action),
       isCodeHeld: (code: string) => heldCodes.has(code),
       wasCodeJustPressed: (code: string) => justPressedCodes.has(code),
+      wasCodeShifted: (code: string) =>
+        shiftedCodes.has(code) || heldCodes.has('ShiftLeft') || heldCodes.has('ShiftRight'),
     };
   }
 }

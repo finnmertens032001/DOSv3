@@ -271,7 +271,7 @@ test('AsciiGalaxyGame initializes 132x50, navigates to Sol, toggles modals & mon
   game.init({
     audio,
     requestExitToLauncher: () => {},
-    requestTextMode: (cols, rows) => {
+    requestTextMode: (cols: number, rows: number) => {
       modeRequested = { cols, rows };
       return null;
     },
