@@ -9,7 +9,7 @@ import type { CellColor } from '../../engine/grid';
  */
 
 export const RESPAWN_MONSTERS_ON_MAP_REENTRY = false;
-export const RESPAWN_TIMER_MINUTES = 0; // 0 = never
+export const RESPAWN_TIMER_MINUTES = 2; // Timed non-boss respawn in minutes (0 = never)
 export const MAX_LEVEL = 120;
 
 const EXP_NEED_TABLE: readonly number[] = Array.from({ length: MAX_LEVEL + 1 }, (_, lv) =>
@@ -168,7 +168,7 @@ export const DUNGEON_GEN_CONFIG = {
   maxRooms: 10,
   extraLoopsMin: 1,
   extraLoopsMax: 2,
-  corridorMaxMonsters: 1,
+  corridorMaxMonsters: 2,
   maxRegenAttempts: 24,
 };
 
@@ -192,9 +192,10 @@ export const EMBERFALL_REGION_CONFIG = {
 } as const;
 
 export const OVERWORLD_MONSTER_CONFIG = {
-  respawnMinutes: 20,
-  respawnMinPlayerDist: 20,
+  respawnMinutes: 1.5,
+  respawnMinPlayerDist: 8,
   gateNoSpawnRadius: 6,
+  cityNoSpawnBuffer: 8,
   noticeRange: 5,
   chaseGiveUpRange: 12,
   wanderRadius: 4,

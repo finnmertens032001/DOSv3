@@ -327,8 +327,9 @@ export function createCrtBezel(
         vec3 lipSpecular = (edgeLight * 1.8 + screenGlow * 0.7) * spec1 * (0.35 + vLipFactor * 2.2) * uGlossiness * attenEdge;
         vec3 faceSpecular = (midLight * 0.9 + screenGlow * 1.2) * spec2 * 0.42 * uGlossiness * outerFalloff;
         vec3 rimBounce = (edgeLight * 0.5 + screenGlow) * fresnel * outerFalloff * 0.45;
+        vec3 innerRimGlow = edgeLight * (0.24 + 0.56 * vLipFactor) * exp(-vEdgeDist * 13.0) * 0.42;
 
-        vec3 color = (diffuse + lipSpecular + faceSpecular + rimBounce) * uPowerOn * uAmbientGlowScale;
+        vec3 color = (diffuse + lipSpecular + faceSpecular + rimBounce + innerRimGlow) * uPowerOn * uAmbientGlowScale;
 
         // Smooth fade to pure black at outer edge so no hard silhouette cuts against #000
         float outerMask = 1.0 - smoothstep(0.84, 1.0, vEdgeDist);

@@ -1,4 +1,4 @@
-import { computeGoldDrop, GAME2_CONFIG, DEFAULT_LAYOUT_MODE, DEFAULT_PLAYER_COLOR_ID, DEFAULT_PLAYER_SYMBOL, OVERWORLD_MONSTER_CONFIG, PLAYER_COLOR_SWATCHES, PLAYER_SYMBOLS, getPlayerColorSwatch, type LayoutMode } from './config';
+import { computeGoldDrop, GAME2_CONFIG, DEFAULT_LAYOUT_MODE, DEFAULT_PLAYER_COLOR_ID, DEFAULT_PLAYER_SYMBOL, OVERWORLD_MONSTER_CONFIG, PLAYER_COLOR_SWATCHES, PLAYER_SYMBOLS, RESPAWN_TIMER_MINUTES, getPlayerColorSwatch, type LayoutMode } from './config';
 import {
   MAPS_CONFIG,
   MONSTER_TEMPLATES,
@@ -21,6 +21,7 @@ import {
   type InventoryItem,
   type MapConfig,
   type MonsterDef,
+  type QuestDef,
   type StatBlock,
   type StatKey,
   type TownLocationId,
@@ -33,15 +34,19 @@ import {
   TOWN_ORIGIN_Y,
   TOWN_PORTAL_REGION_POS,
   canOverworldMonsterStepTo,
+  canSpawnOverworldMonsterAt,
   generateInitialOverworldMonsterPacks,
   getEntranceAtRegionPos,
   getNearbySignpost,
   getOverworldZoneAt,
   getOverworldZoneTier,
+  getQuestHabitatInfo,
   getRegionTileAt,
   getSignpostAtRegionPos,
+  isForestSlowAt,
   isInsideEmberfallTown,
   isInsideTownWalls,
+  isNearEmberfallCity,
   isNearTownGate,
   isWalkable,
   townToRegionCoords,
@@ -188,6 +193,7 @@ export class CryptOfEchoes2Core {
 
   // Quests & Realms
   public activeQuests: QuestProgressRecord[] = [];
+  public focusedQuestId: string | null = null;
   public completedQuestIds: string[] = [];
   public defeatedBossMapIds: string[] = [];
   public highestMapIndex = 0;
@@ -224,6 +230,9 @@ export class CryptOfEchoes2Core {
   public burnTurns = 0;
   public slowTurns = 0;
   private stepRegenCounter = 0;
+  private walkCooldown = 0;
+  private wasForwardHeld = false;
+  private forwardCooldownInForest = false;
 
   // Sub-screen Cursors & Modes
   public innCursor = 0;
@@ -255,6 +264,7 @@ export class CryptOfEchoes2Core {
   public saveMenuNotice = '';
   public savedBadgeTimer = 0;
   private autosaveTimer = 0;
+  private respawnCheckTimer = 0;
   private onExitToDos?: () => void;
 
   // Visual / Audio FX
@@ -367,6 +377,7 @@ export class CryptOfEchoes2Core {
     this.hp = this.maxHp;
     this.ep = this.maxEp;
     this.activeQuests = [];
+    this.focusedQuestId = null;
     this.completedQuestIds = [];
     this.defeatedBossMapIds = [];
     this.highestMapIndex = 0;
@@ -398,6 +409,9 @@ export class CryptOfEchoes2Core {
     this.poisonTurns = 0;
     this.burnTurns = 0;
     this.slowTurns = 0;
+    this.walkCooldown = 0;
+    this.wasForwardHeld = false;
+    this.forwardCooldownInForest = false;
     this.dyingMonsters = [];
     this.logs = ['Arrived at Emberfall Frontier.'];
     this.portalTimer = 0;
@@ -555,7 +569,33 @@ export class CryptOfEchoes2Core {
     this.overworldExitPos = data.overworldExitPos ? { ...data.overworldExitPos } : null;
 
     const restoredMonsters = deserializeOverworldMonsters(data.overworldMonsters);
-    this.overworldMonsters = restoredMonsters ?? generateInitialOverworldMonsterPacks();
+    const freshOverworldMonsters = generateInitialOverworldMonsterPacks();
+    if (restoredMonsters) {
+      const merged = [...restoredMonsters];
+      const usedUids = new Set(merged.map((m) => m.uid));
+      const occupiedCoords = new Set(
+        merged.filter((m) => !m.dead && m.hp > 0).map((m) => `${m.rx},${m.ry}`)
+      );
+      let extraIdx = 1;
+      for (const fm of freshOverworldMonsters) {
+        const hasNearbyExisting = restoredMonsters.some(
+          (rm) => Math.hypot(rm.homeX - fm.homeX, rm.homeY - fm.homeY) <= 3
+        );
+        if (hasNearbyExisting || occupiedCoords.has(`${fm.rx},${fm.ry}`)) {
+          continue;
+        }
+        let nextUid = fm.uid;
+        while (usedUids.has(nextUid)) {
+          nextUid = `ow_m_${extraIdx++}`;
+        }
+        usedUids.add(nextUid);
+        occupiedCoords.add(`${fm.rx},${fm.ry}`);
+        merged.push({ ...fm, uid: nextUid });
+      }
+      this.overworldMonsters = merged;
+    } else {
+      this.overworldMonsters = freshOverworldMonsters;
+    }
     this.processOverworldRespawns();
 
     this.floorStates = deserializeFloorStates(data.floorStates);
@@ -575,21 +615,27 @@ export class CryptOfEchoes2Core {
     this.townLocation = data.townLocation ?? 'square';
     this.townSubMode = 'menu';
     this.regionEntrancePrompt = null;
+    this.focusedQuestId = this.activeQuests[0]?.questId ?? null;
     this.dyingMonsters = [];
     this.portalTimer = 0;
     this.guardTurns = 0;
     this.poisonTurns = 0;
     this.burnTurns = 0;
     this.slowTurns = 0;
+    this.walkCooldown = 0;
+    this.wasForwardHeld = false;
+    this.forwardCooldownInForest = false;
     this.saveMenuNotice = '';
     this.importExportMode = 'none';
     this.autosaveTimer = 0;
+    this.respawnCheckTimer = 0;
     this.savedBadgeTimer = 0;
 
     if (data.location === 'dungeon') {
       const fl = this.ensureFloorState(this.currentMapIndex, this.currentFloor);
       this.playerPos = data.playerPos ? { ...data.playerPos } : { ...fl.spawnUp };
       this.floorHasKey = fl.hasKey;
+      this.processDungeonRespawns();
       this.revealAroundPlayer(fl);
       this.updateRoomName(fl);
       this.screen = 'dungeon';
@@ -750,8 +796,42 @@ export class CryptOfEchoes2Core {
     this.queueSound('menuMove');
   }
 
+  public getCurrentActiveQuest(): { record: QuestProgressRecord; def: QuestDef } | null {
+    if (this.activeQuests.length === 0) return null;
+    let chosen: QuestProgressRecord | undefined;
+    if (this.focusedQuestId) {
+      chosen = this.activeQuests.find((q) => q.questId === this.focusedQuestId);
+    }
+    if (!chosen) {
+      chosen = this.activeQuests.find((q) => !q.completed) ?? this.activeQuests[0];
+    }
+    if (!chosen) return null;
+    const def = QUESTS_CONFIG.find((q) => q.id === chosen!.questId);
+    if (!def) return null;
+    return { record: chosen, def };
+  }
+
+  public cycleFocusedQuest(delta = 1): void {
+    if (this.activeQuests.length === 0) {
+      this.focusedQuestId = null;
+      return;
+    }
+    const curIdx = this.focusedQuestId
+      ? this.activeQuests.findIndex((q) => q.questId === this.focusedQuestId)
+      : 0;
+    const base = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (base + delta + this.activeQuests.length) % this.activeQuests.length;
+    this.focusedQuestId = this.activeQuests[nextIdx]!.questId;
+  }
+
   public update(input: InputState, dt: number): void {
     this.clock += dt;
+    if (this.walkCooldown > 0) {
+      this.walkCooldown = Math.max(0, this.walkCooldown - dt);
+    }
+    if (!input.isHeld('up') && !input.has('up')) {
+      this.wasForwardHeld = false;
+    }
 
     if (input.isCodeHeld('KeyH') && !hasModifierHeld(input)) {
       this.debugHoldTimer += dt;
@@ -805,6 +885,17 @@ export class CryptOfEchoes2Core {
       return;
     }
 
+    if (this.screen === 'town' || this.screen === 'dungeon') {
+      this.respawnCheckTimer += dt;
+      if (this.respawnCheckTimer >= 1.0) {
+        this.respawnCheckTimer = 0;
+        this.processOverworldRespawns();
+        if (this.screen === 'dungeon') {
+          this.processDungeonRespawns();
+        }
+      }
+    }
+
     if (
       (this.screen === 'town' && this.townSubMode === 'menu') ||
       this.screen === 'dungeon'
@@ -854,6 +945,12 @@ export class CryptOfEchoes2Core {
           input.wasCodeJustPressed('Escape')
         ) {
           this.screen = this.returnScreen;
+          this.queueSound('menuMove');
+        } else if (this.activeQuests.length > 1 && input.has('left')) {
+          this.cycleFocusedQuest(-1);
+          this.queueSound('menuMove');
+        } else if (this.activeQuests.length > 1 && input.has('right')) {
+          this.cycleFocusedQuest(1);
           this.queueSound('menuMove');
         }
         return;
@@ -1238,9 +1335,11 @@ export class CryptOfEchoes2Core {
       if (input.has('up')) {
         this.journalCursor =
           (this.journalCursor + this.activeQuests.length - 1) % this.activeQuests.length;
+        this.focusedQuestId = this.activeQuests[this.journalCursor]?.questId ?? null;
         this.queueSound('menuMove');
       } else if (input.has('down')) {
         this.journalCursor = (this.journalCursor + 1) % this.activeQuests.length;
+        this.focusedQuestId = this.activeQuests[this.journalCursor]?.questId ?? null;
         this.queueSound('menuMove');
       }
     }
@@ -1697,17 +1796,17 @@ export class CryptOfEchoes2Core {
       return;
     }
 
+    const forwardActive = input.has('up') || input.isHeld('up');
     if (input.has('left')) {
       this.townPos.facing = ((this.townPos.facing + 3) % 4) as Facing;
       this.transition = { active: true, kind: 'turnLeft', progress: 0 };
       this.queueSound('turn');
-      return;
-    }
-    if (input.has('right')) {
+      if (!forwardActive) return;
+    } else if (input.has('right')) {
       this.townPos.facing = ((this.townPos.facing + 1) % 4) as Facing;
       this.transition = { active: true, kind: 'turnRight', progress: 0 };
       this.queueSound('turn');
-      return;
+      if (!forwardActive) return;
     }
 
     if (input.wasCodeJustPressed('Space')) {
@@ -1734,9 +1833,15 @@ export class CryptOfEchoes2Core {
 
     let stepDir: Facing | null = null;
     let transKind: TransitionState['kind'] = 'forward';
-    if (input.has('up')) {
-      stepDir = this.townPos.facing;
-      transKind = 'forward';
+    const upPressed = input.has('up');
+    const upHeld = input.isHeld('up');
+    const freshTapOutsideForest = upPressed && !this.wasForwardHeld && !this.forwardCooldownInForest;
+    if (upPressed || upHeld) {
+      this.wasForwardHeld = true;
+      if (this.walkCooldown <= 0 || freshTapOutsideForest) {
+        stepDir = this.townPos.facing;
+        transKind = 'forward';
+      }
     } else if (input.has('down')) {
       stepDir = ((this.townPos.facing + 2) % 4) as Facing;
       transKind = 'back';
@@ -1760,12 +1865,16 @@ export class CryptOfEchoes2Core {
     const ry = TOWN_ORIGIN_Y + ny;
 
     if (rx < 0 || rx >= EMBERFALL_REGION_WIDTH || ry < 0 || ry >= EMBERFALL_REGION_HEIGHT) {
+      this.walkCooldown = 0.22;
+      this.forwardCooldownInForest = false;
       this.queueSound('blocked');
       return;
     }
 
     const foe = this.overworldMonsterAt(rx, ry);
     if (foe) {
+      this.walkCooldown = 0.28;
+      this.forwardCooldownInForest = false;
       this.attackOverworldMonster(foe);
       return;
     }
@@ -1808,15 +1917,20 @@ export class CryptOfEchoes2Core {
     }
 
     if (!isWalkable(tile)) {
+      this.walkCooldown = 0.22;
+      this.forwardCooldownInForest = false;
       this.queueSound('blocked');
       return;
     }
 
     const wasInTown = isInsideEmberfallTown(this.townPos.x, this.townPos.y);
     const nowInTown = isInsideEmberfallTown(nx, ny);
+    const inForest = !nowInTown && isForestSlowAt(rx, ry);
 
     this.townPos.x = nx;
     this.townPos.y = ny;
+    this.walkCooldown = inForest ? 0.36 : 0.15;
+    this.forwardCooldownInForest = inForest;
     this.transition = { active: true, kind: transKind, progress: 0 };
     this.queueSound('step');
 
@@ -1992,14 +2106,81 @@ export class CryptOfEchoes2Core {
       if (m.deadAt > 0 && now - m.deadAt >= respawnMs) {
         const dist = Math.hypot(px - m.homeX, py - m.homeY);
         if (dist >= OVERWORLD_MONSTER_CONFIG.respawnMinPlayerDist) {
+          let spawnRX = m.homeX;
+          let spawnRY = m.homeY;
+          let found = false;
+          for (let rad = 0; rad <= 2 && !found; rad++) {
+            for (let dy = -rad; dy <= rad && !found; dy++) {
+              for (let dx = -rad; dx <= rad; dx++) {
+                const cx = m.homeX + dx;
+                const cy = m.homeY + dy;
+                if (cx === px && cy === py) continue;
+                if (!canSpawnOverworldMonsterAt(cx, cy)) continue;
+                if (this.overworldMonsterAt(cx, cy)) continue;
+                spawnRX = cx;
+                spawnRY = cy;
+                found = true;
+                break;
+              }
+            }
+          }
+          if (!found) continue;
           m.dead = false;
           m.deadAt = 0;
           m.hp = m.maxHp;
           m.awake = false;
-          m.rx = m.homeX;
-          m.ry = m.homeY;
+          m.rx = spawnRX;
+          m.ry = spawnRY;
         }
       }
+    }
+  }
+
+  private processDungeonRespawns(): void {
+    if (RESPAWN_TIMER_MINUTES <= 0) return;
+    const fl = this.activeFloor;
+    if (!fl) return;
+    const now = Date.now();
+    const respawnMs = RESPAWN_TIMER_MINUTES * 60_000;
+    for (let idx = 0; idx < fl.monsters.length; idx++) {
+      const m = fl.monsters[idx]!;
+      if (!m.dead || m.isBoss) continue;
+      if (!m.deadAt || m.deadAt <= 0 || now - m.deadAt < respawnMs) continue;
+      const anchor: { x: number; y: number } | undefined = fl.monsterSpawns[idx];
+      const baseX: number = anchor?.x ?? m.x;
+      const baseY: number = anchor?.y ?? m.y;
+      const dist = Math.hypot(this.playerPos.x - baseX, this.playerPos.y - baseY);
+      if (dist < 6) continue;
+      let rx = baseX;
+      let ry = baseY;
+      let found = false;
+      for (let rad = 0; rad <= 2 && !found; rad++) {
+        for (let dy = -rad; dy <= rad && !found; dy++) {
+          for (let dx = -rad; dx <= rad; dx++) {
+            const cx = baseX + dx;
+            const cy = baseY + dy;
+            if (cy < 0 || cy >= fl.height || cx < 0 || cx >= fl.width) continue;
+            if (cx === this.playerPos.x && cy === this.playerPos.y) continue;
+            const tile = fl.tiles[cy]?.[cx];
+            if (!tile || tile === '#' || tile === 'D' || tile === '<' || tile === '>') continue;
+            if (this.monsterAt(cx, cy)) continue;
+            rx = cx;
+            ry = cy;
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) continue;
+      m.dead = false;
+      m.deadAt = 0;
+      m.hp = m.maxHp;
+      m.awake = false;
+      m.x = rx;
+      m.y = ry;
+      m.poisonTurns = 0;
+      m.burnTurns = 0;
+      m.slowTurns = 0;
     }
   }
 
@@ -2118,7 +2299,7 @@ export class CryptOfEchoes2Core {
       for (const [nx, ny] of tryMoves) {
         if (nx === m.rx && ny === m.ry) continue;
         if (nx === px && ny === py) continue;
-        if (isNearTownGate(nx, ny)) continue;
+        if (isNearTownGate(nx, ny) || isNearEmberfallCity(nx, ny)) continue;
         if (canOverworldMonsterStepTo(nx, ny) && !this.overworldMonsterAt(nx, ny)) {
           m.rx = nx;
           m.ry = ny;
@@ -2414,7 +2595,11 @@ export class CryptOfEchoes2Core {
           this.turnInQuest(entry.def.id);
         } else if (entry.kind === 'available') {
           if (this.acceptQuest(entry.def.id)) {
-            this.townNotice = `Accepted: ${entry.def.title}`;
+            const hab = getQuestHabitatInfo(this.overworldMonsters, entry.def);
+            this.townNotice =
+              entry.def.kind === 'kill' || entry.def.kind === 'boss'
+                ? `Accepted: ${entry.def.title} (${hab.shortLabel})`
+                : `Accepted: ${entry.def.title}`;
             this.queueSound('select');
           } else {
             this.townNotice = 'Quest log full!';
@@ -2470,7 +2655,13 @@ export class CryptOfEchoes2Core {
       completed: false,
       turnedIn: false,
     });
-    this.addLog(`Accepted quest: ${def.title}`);
+    this.focusedQuestId = questId;
+    if (def.kind === 'kill' || def.kind === 'boss' || (def.kind === 'collect' && def.targetId.includes('pelt'))) {
+      const hab = getQuestHabitatInfo(this.overworldMonsters, def);
+      this.addLog(`Accepted: ${def.title} (${hab.label})`);
+    } else {
+      this.addLog(`Accepted quest: ${def.title}`);
+    }
     return true;
   }
 
@@ -2481,6 +2672,9 @@ export class CryptOfEchoes2Core {
     if (!def) return;
 
     this.activeQuests.splice(idx, 1);
+    if (this.focusedQuestId === questId) {
+      this.focusedQuestId = this.activeQuests[0]?.questId ?? null;
+    }
     this.completedQuestIds.push(questId);
     this.gold += def.rewardGold;
     this.addLog(`Completed ${def.title}! +${def.rewardGold}G +${def.rewardExp} EXP`);
@@ -2583,9 +2777,13 @@ export class CryptOfEchoes2Core {
     const fl = this.ensureFloorState(clampedIdx, this.currentFloor);
     this.playerPos = { ...fl.spawnUp };
     this.floorHasKey = fl.hasKey;
+    this.processDungeonRespawns();
     this.screen = 'dungeon';
     this.returnScreen = 'dungeon';
     this.skillMenuOpen = false;
+    this.walkCooldown = 0;
+    this.wasForwardHeld = false;
+    this.forwardCooldownInForest = false;
     this.dyingMonsters = [];
     this.revealAroundPlayer(fl);
     this.updateRoomName(fl);
@@ -2610,6 +2808,10 @@ export class CryptOfEchoes2Core {
       facing: chooseFacingOpen(fl.tiles, landPos.x, landPos.y),
     };
     this.floorHasKey = fl.hasKey;
+    this.processDungeonRespawns();
+    this.walkCooldown = 0;
+    this.wasForwardHeld = false;
+    this.forwardCooldownInForest = false;
     this.dyingMonsters = [];
     this.revealAroundPlayer(fl);
     this.updateRoomName(fl);
@@ -2629,9 +2831,13 @@ export class CryptOfEchoes2Core {
     this.townLocation = 'square';
     this.townPos = { ...TOWN_SPAWN_POS };
     this.lastOverworldZone = 'town';
+    this.walkCooldown = 0;
+    this.wasForwardHeld = false;
+    this.forwardCooldownInForest = false;
     this.currentAreaName = 'EMBERFALL SQUARE';
     this.townNotice = 'Returned to Emberfall via Portal.';
     this.addLog('Returned to Emberfall Town.');
+    this.processOverworldRespawns();
     this.markOverworldExploredAroundHero();
     this.autosave(true);
     this.queueSound('door');
@@ -2656,6 +2862,7 @@ export class CryptOfEchoes2Core {
         ? 'town'
         : getOverworldZoneAt(rx, ry);
       this.currentAreaName = this.resolveCurrentAreaName();
+      this.processOverworldRespawns();
       this.markOverworldExploredAroundHero();
       this.autosave(true);
       this.queueSound('door');
@@ -2778,17 +2985,17 @@ export class CryptOfEchoes2Core {
       return;
     }
 
+    const forwardActive = input.has('up') || input.isHeld('up');
     if (input.has('left')) {
       this.playerPos.facing = ((this.playerPos.facing + 3) % 4) as Facing;
       this.transition = { active: true, kind: 'turnLeft', progress: 0 };
       this.queueSound('turn');
-      return;
-    }
-    if (input.has('right')) {
+      if (!forwardActive) return;
+    } else if (input.has('right')) {
       this.playerPos.facing = ((this.playerPos.facing + 1) % 4) as Facing;
       this.transition = { active: true, kind: 'turnRight', progress: 0 };
       this.queueSound('turn');
-      return;
+      if (!forwardActive) return;
     }
 
     if (input.wasCodeJustPressed('Space')) {
@@ -2832,9 +3039,15 @@ export class CryptOfEchoes2Core {
 
     let stepDir: Facing | null = null;
     let transKind: TransitionState['kind'] = 'forward';
-    if (input.has('up')) {
-      stepDir = this.playerPos.facing;
-      transKind = 'forward';
+    const upPressed = input.has('up');
+    const upHeld = input.isHeld('up');
+    const freshTap = upPressed && !this.wasForwardHeld;
+    if (upPressed || upHeld) {
+      this.wasForwardHeld = true;
+      if (this.walkCooldown <= 0 || freshTap) {
+        stepDir = this.playerPos.facing;
+        transKind = 'forward';
+      }
     } else if (input.has('down')) {
       stepDir = ((this.playerPos.facing + 2) % 4) as Facing;
       transKind = 'back';
@@ -2928,23 +3141,27 @@ export class CryptOfEchoes2Core {
     const nx = this.playerPos.x + DX[dir]!;
     const ny = this.playerPos.y + DY[dir]!;
     if (ny < 0 || ny >= fl.height || nx < 0 || nx >= fl.width) {
+      this.walkCooldown = 0.22;
       this.queueSound('blocked');
       return;
     }
 
     const foe = this.monsterAt(nx, ny);
     if (foe) {
+      this.walkCooldown = 0.28;
       this.attackDungeonMonster(foe, 1);
       return;
     }
 
     const tile = fl.tiles[ny]![nx]!;
     if (tile === '#') {
+      this.walkCooldown = 0.22;
       this.queueSound('blocked');
       return;
     }
     if (tile === 'D') {
       if (!this.floorHasKey) {
+        this.walkCooldown = 0.22;
         this.addLog(`Locked! Need ${this.currentMapConfig.keyName}.`);
         this.queueSound('blocked');
         return;
@@ -2956,6 +3173,8 @@ export class CryptOfEchoes2Core {
 
     this.playerPos.x = nx;
     this.playerPos.y = ny;
+    this.walkCooldown = 0.15;
+    this.forwardCooldownInForest = false;
     this.transition = { active: true, kind: transKind, progress: 0 };
     this.queueSound(tile === '+' ? 'door' : 'step');
 
@@ -3036,6 +3255,9 @@ export class CryptOfEchoes2Core {
 
     if (foe.hp <= 0) {
       foe.dead = true;
+      if (!foe.isBoss) {
+        foe.deadAt = Date.now();
+      }
       this.slainCount++;
       this.dyingMonsters.push({
         uid: foe.uid,
@@ -3064,7 +3286,7 @@ export class CryptOfEchoes2Core {
         this.advanceQuestProgress('boss', foe.def.id, 1, this.currentMapConfig.id);
         this.autosave(true);
       } else {
-        this.advanceQuestProgress('kill', foe.templateId, 1, this.currentMapConfig.id);
+        this.advanceQuestProgress('kill', foe.def.id, 1, this.currentMapConfig.id);
       }
 
       if (Math.random() < 0.38 && this.inventory.length < GAME2_CONFIG.inventoryCapacity) {

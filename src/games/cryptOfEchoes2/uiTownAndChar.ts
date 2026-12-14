@@ -16,6 +16,7 @@ import {
   QUESTS_CONFIG,
   QUEST_KIND_LABELS,
   TOWN_ART,
+  TOWN_BUILDINGS,
   TOWN_MAP_LEGEND,
   TOWN_NPCS,
   getItemSellValue,
@@ -31,6 +32,7 @@ import {
   TOWN_ORIGIN_Y,
   getEntranceAtRegionPos,
   getOverworldZoneAt,
+  getQuestHabitatInfo,
   getRegionTileStyle,
   isInsideEmberfallTown,
   isInsideTownWalls,
@@ -56,9 +58,11 @@ const PANEL_W = 35;
 export function getOverworldQuestMarker(
   core: CryptOfEchoes2Core,
   rx: number,
-  ry: number
+  ry: number,
+  onlyQuestId?: string
 ): { glyph: string; color: CellColor } | null {
   for (const aq of core.activeQuests) {
+    if (onlyQuestId && aq.questId !== onlyQuestId) continue;
     if (aq.completed) continue;
     const def = QUESTS_CONFIG.find((q) => q.id === aq.questId);
     if (!def || def.mapId !== 'emberfall_region') continue;
@@ -268,15 +272,17 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
+  const curQuest = core.getCurrentActiveQuest();
+  const blink = Math.floor(core.clock * 3) % 2 === 0;
+
   if (isTown) {
     const { x: playerRX, y: playerRY } = townToRegionCoords(core.townPos.x, core.townPos.y);
     const mapW = 74;
-    const mapH = 18;
+    const mapH = 17;
     const startX = 3;
     const startY = 2;
     const facingGlyph = ['^', '>', 'v', '<'][core.townPos.facing]!;
     const dirNames = ['NORTH', 'EAST', 'SOUTH', 'WEST'] as const;
-    const blink = Math.floor(core.clock * 3) % 2 === 0;
 
     const playerMX = Math.max(
       0,
@@ -287,13 +293,29 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
       Math.min(mapH - 1, Math.floor((playerRY * mapH) / EMBERFALL_REGION_HEIGHT))
     );
 
+    const curHabitat = curQuest ? getQuestHabitatInfo(core.overworldMonsters, curQuest.def) : null;
+    const guildBld = TOWN_BUILDINGS.find((b) => b.id === 'guild');
+    const guildRegion = guildBld
+      ? townToRegionCoords(guildBld.doorPos.x, guildBld.doorPos.y)
+      : { x: TOWN_ORIGIN_X + 16, y: TOWN_ORIGIN_Y + 9 };
+    const guildPos = { rx: guildRegion.x, ry: guildRegion.y };
+    const primaryHotspotPos = curQuest
+      ? curQuest.record.completed
+        ? guildPos
+        : curHabitat?.primaryHotspot ?? null
+      : null;
+    const curHotspots = curQuest && !curQuest.record.completed && curHabitat ? curHabitat.hotspots : [];
+
     const priorityGlyph = (
       rx0: number,
       rx1: number,
       ry0: number,
       ry1: number
     ): { glyph: string; color: CellColor } => {
-      let hasQuest = false;
+      let hasPrimaryHotspot = false;
+      let hasCurHotspot = false;
+      let hasCurQuestTarget = false;
+      let hasOtherQuest = false;
       let hasEntrance: string | null = null;
       let hasBuilding: string | null = null;
       let hasGate = false;
@@ -311,12 +333,31 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
       let hasOak = false;
       let hasDot = false;
 
+      if (
+        primaryHotspotPos &&
+        primaryHotspotPos.rx >= rx0 &&
+        primaryHotspotPos.rx < rx1 &&
+        primaryHotspotPos.ry >= ry0 &&
+        primaryHotspotPos.ry < ry1
+      ) {
+        hasPrimaryHotspot = true;
+      }
+      if (
+        curHotspots.some(
+          (hs) => hs.rx >= rx0 && hs.rx < rx1 && hs.ry >= ry0 && hs.ry < ry1
+        )
+      ) {
+        hasCurHotspot = true;
+      }
+
       for (let ry = ry0; ry < ry1; ry++) {
         const row = EMBERFALL_REGION_ROWS[ry]!;
         for (let rx = rx0; rx < rx1; rx++) {
           const ch = row[rx]!;
-          if (getOverworldQuestMarker(core, rx, ry)) {
-            hasQuest = true;
+          if (curQuest && getOverworldQuestMarker(core, rx, ry, curQuest.def.id)) {
+            hasCurQuestTarget = true;
+          } else if (getOverworldQuestMarker(core, rx, ry)) {
+            hasOtherQuest = true;
           }
           const foe = core.overworldMonsterAt(rx, ry);
           if (foe && (!hasFoe || foe.awake)) {
@@ -340,7 +381,11 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
         }
       }
 
-      if (hasQuest) return { glyph: '?', color: GLYPH_PALETTE.good };
+      if (hasPrimaryHotspot) return { glyph: '?', color: blink ? 'inverseBright' : '#ffff55' };
+      if (hasCurHotspot || hasCurQuestTarget) {
+        return { glyph: '?', color: blink ? 'inverseBright' : GLYPH_PALETTE.good };
+      }
+      if (hasOtherQuest) return { glyph: '?', color: GLYPH_PALETTE.good };
       if (hasEntrance) return { glyph: '∩', color: '#ffff55' };
       if (hasBuilding) return { glyph: hasBuilding, color: hasBuilding === 'P' ? '#55ffff' : '#ffff55' };
       if (hasGate) return { glyph: '^', color: '#55ffff' };
@@ -383,6 +428,28 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
     }
     grid.put(playerGX, playerGY, core.playerSymbol, blink ? 'inverseBright' : core.playerColorHex);
 
+    if (curQuest && curHabitat) {
+      const qStatus = curQuest.record.completed
+        ? 'READY! TURN IN AT GUILD [G]'
+        : `${curQuest.record.progress}/${curQuest.def.targetCount} - ${curHabitat.shortLabel}`;
+      const cycleTag = core.activeQuests.length > 1 ? ' [L/R]' : '';
+      const qLine = scrollText(
+        `QUEST: ${curQuest.def.title} (${qStatus})${cycleTag}`,
+        72,
+        core.clock
+      );
+      grid.put(3, 19, '?', blink ? 'inverseBright' : GLYPH_PALETTE.good);
+      grid.text(5, 19, qLine, GLYPH_PALETTE.good);
+    } else {
+      grid.textCentered(
+        19,
+        fitText('QUEST: NONE (VISIT [G] GUILD IN EMBERFALL TO ACCEPT)', 74, 'clip'),
+        GLYPH_PALETTE.uiDim,
+        1,
+        78
+      );
+    }
+
     const inTown = isInsideEmberfallTown(core.townPos.x, core.townPos.y);
     const zoneLabel = inTown
       ? 'EMBERFALL TOWN'
@@ -390,13 +457,21 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
     const posBanner = `YOU:${core.playerSymbol}${facingGlyph} POS:(${String(playerRX).padStart(3, '0')},${String(playerRY).padStart(3, '0')}) HEAD:${dirNames[core.townPos.facing]} ZONE:${zoneLabel}`;
     grid.textCentered(20, scrollText(posBanner, 74, core.clock), GLYPH_PALETTE.uiTitle, 1, 78);
     grid.textCentered(21, fitText(TOWN_MAP_LEGEND, 74, 'clip'), GLYPH_PALETTE.item, 1, 78);
-    grid.textCentered(22, fitText(`?QST  !FOE  ${EMBERFALL_REGION_LEGEND_TEXT}`, 74, 'clip'), GLYPH_PALETTE.uiDim, 1, 78);
+    grid.textCentered(22, fitText(`?=QUEST(BLINK)  !FOE  ${EMBERFALL_REGION_LEGEND_TEXT}`, 74, 'clip'), GLYPH_PALETTE.uiDim, 1, 78);
   } else if (core.activeFloor) {
     const fl = core.activeFloor;
     const facingGlyph = ['^', '>', 'v', '<'][core.playerPos.facing]!;
     const frontX = core.playerPos.x + DX[core.playerPos.facing]!;
     const frontY = core.playerPos.y + DY[core.playerPos.facing]!;
-    const blink = Math.floor(core.clock * 3) % 2 === 0;
+    const questMatchesMap = Boolean(curQuest && curQuest.def.mapId === core.currentMapConfig.id);
+    const hasTargetOnFloor =
+      questMatchesMap &&
+      curQuest !== null &&
+      !curQuest.record.completed &&
+      ((curQuest.def.kind === 'kill' &&
+        fl.monsters.some((m) => !m.dead && m.hp > 0 && m.def.id === curQuest.def.targetId)) ||
+        (curQuest.def.kind === 'boss' && fl.monsters.some((m) => !m.dead && m.hp > 0 && m.isBoss)) ||
+        (curQuest.def.kind === 'collect' && fl.tiles.some((row) => row.includes('?'))));
 
     for (let y = 0; y < fl.height; y++) {
       for (let x = 0; x < fl.width; x++) {
@@ -422,12 +497,27 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
 
         const foe = core.monsterAt(x, y);
         if (foe) {
-          grid.put(
-            gx,
-            gy,
-            foe.isBoss ? 'B' : '!',
-            foe.isBoss ? GLYPH_PALETTE.boss : inSight ? '#ff5555' : '#aa5500'
-          );
+          const isQuestFoe =
+            questMatchesMap &&
+            curQuest !== null &&
+            !curQuest.record.completed &&
+            ((curQuest.def.kind === 'kill' && foe.def.id === curQuest.def.targetId) ||
+              (curQuest.def.kind === 'boss' && foe.isBoss));
+          if (isQuestFoe) {
+            grid.put(
+              gx,
+              gy,
+              blink ? '?' : foe.isBoss ? 'B' : '!',
+              blink ? 'inverseBright' : foe.isBoss ? GLYPH_PALETTE.boss : GLYPH_PALETTE.good
+            );
+          } else {
+            grid.put(
+              gx,
+              gy,
+              foe.isBoss ? 'B' : '!',
+              foe.isBoss ? GLYPH_PALETTE.boss : inSight ? '#ff5555' : '#aa5500'
+            );
+          }
           continue;
         }
 
@@ -441,13 +531,44 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
         else if (cell === 'D') {
           grid.put(gx, gy, '+', core.floorHasKey ? GLYPH_PALETTE.good : GLYPH_PALETTE.lockedDoor);
         } else if (cell === '+') grid.put(gx, gy, '+', '#ffff55');
-        else if (cell === '>') grid.put(gx, gy, '>', isTower ? '#ffff55' : GLYPH_PALETTE.stairs);
-        else if (cell === '<') grid.put(gx, gy, '<', GLYPH_PALETTE.stairs);
-        else if (cell === 'K') grid.put(gx, gy, 'k', GLYPH_PALETTE.item);
+        else if (cell === '>') {
+          const blinkStair =
+            questMatchesMap &&
+            curQuest !== null &&
+            !curQuest.record.completed &&
+            !hasTargetOnFloor &&
+            core.currentFloor < GAME2_CONFIG.floorsPerMap;
+          grid.put(
+            gx,
+            gy,
+            '>',
+            blinkStair
+              ? blink
+                ? 'inverseBright'
+                : GLYPH_PALETTE.good
+              : isTower
+                ? '#ffff55'
+                : GLYPH_PALETTE.stairs
+          );
+        } else if (cell === '<') {
+          const blinkExit = questMatchesMap && curQuest?.record.completed && core.currentFloor === 1;
+          grid.put(
+            gx,
+            gy,
+            '<',
+            blinkExit ? (blink ? 'inverseBright' : GLYPH_PALETTE.good) : GLYPH_PALETTE.stairs
+          );
+        } else if (cell === 'K') grid.put(gx, gy, 'k', GLYPH_PALETTE.item);
         else if (cell === 'C') grid.put(gx, gy, 'c', GLYPH_PALETTE.item);
         else if (cell === 'o') grid.put(gx, gy, 'o', GLYPH_PALETTE.item);
-        else if (cell === '?') grid.put(gx, gy, '?', GLYPH_PALETTE.good);
-        else grid.put(gx, gy, '.', inSight ? GLYPH_PALETTE.wallFar : GLYPH_PALETTE.floor);
+        else if (cell === '?') {
+          grid.put(
+            gx,
+            gy,
+            '?',
+            questMatchesMap ? (blink ? 'inverseBright' : GLYPH_PALETTE.good) : GLYPH_PALETTE.good
+          );
+        } else grid.put(gx, gy, '.', inSight ? GLYPH_PALETTE.wallFar : GLYPH_PALETTE.floor);
       }
     }
 
@@ -468,10 +589,27 @@ export function renderFullMapOverlay(grid: CharGrid, core: CryptOfEchoes2Core): 
     grid.text(62, 16, 'B  BOSS', GLYPH_PALETTE.boss);
     grid.text(
       62,
-      18,
+      17,
       core.floorHasKey ? 'KEY: HELD' : 'KEY: NONE',
       core.floorHasKey ? GLYPH_PALETTE.good : GLYPH_PALETTE.uiDim
     );
+    if (curQuest) {
+      grid.put(62, 19, '?', blink ? 'inverseBright' : GLYPH_PALETTE.good);
+      grid.text(64, 19, 'QUEST:', GLYPH_PALETTE.good);
+      grid.text(62, 20, scrollText(curQuest.def.title, 16, core.clock), GLYPH_PALETTE.uiTitle);
+      const qSub = curQuest.record.completed
+        ? 'READY! GUILD'
+        : `${curQuest.record.progress}/${curQuest.def.targetCount} ${curQuest.def.targetName}`;
+      grid.text(
+        62,
+        21,
+        scrollText(qSub, 16, core.clock),
+        curQuest.record.completed ? GLYPH_PALETTE.good : GLYPH_PALETTE.uiText
+      );
+      if (core.activeQuests.length > 1) {
+        grid.text(62, 22, '[L/R] CYCLE QST', GLYPH_PALETTE.uiDim);
+      }
+    }
   }
 
   grid.textCentered(24, fitText('[TAB / ESC / ENTER] RETURN', 78, 'clip'), GLYPH_PALETTE.uiHighlight);
@@ -916,7 +1054,7 @@ function renderGuildPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
     return;
   }
 
-  const visibleRows = 11;
+  const visibleRows = 10;
   const start = Math.max(0, Math.min(list.length - visibleRows, core.guildCursor - 5));
   for (let i = 0; i < visibleRows && start + i < list.length; i++) {
     const idx = start + i;
@@ -947,18 +1085,26 @@ function renderGuildPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
     const catShort = QUEST_KIND_LABELS[chosen.def.kind]?.short ?? 'QUES';
     const prog = chosen.rec ? `${chosen.rec.progress}/${chosen.def.targetCount}` : `0/${chosen.def.targetCount}`;
     const gearText = chosen.def.rewardGearSlot ? ` +${chosen.def.rewardGearSlot.toUpperCase()}` : '';
+    const habitat = getQuestHabitatInfo(core.overworldMonsters, chosen.def);
 
-    grid.text(PANEL_X + 2, 15, '─'.repeat(innerW), GLYPH_PALETTE.uiDim);
+    grid.text(PANEL_X + 2, 14, '─'.repeat(innerW), GLYPH_PALETTE.uiDim);
     const metaPrefix = `LV:${String(lvl).padEnd(2)} ${catShort.padEnd(4)} MAP:`;
     grid.text(
       PANEL_X + 2,
-      16,
+      15,
       metaPrefix + scrollText(mapName, Math.max(6, innerW - metaPrefix.length), core.clock),
       GLYPH_PALETTE.uiTitle
     );
     const goalSuffix = ` (${prog})`;
     const goalName = scrollText(chosen.def.targetName, Math.max(6, innerW - 6 - goalSuffix.length), core.clock);
-    grid.text(PANEL_X + 2, 17, fitText(`GOAL: ${goalName}${goalSuffix}`, innerW, 'clip'), GLYPH_PALETTE.uiText);
+    grid.text(PANEL_X + 2, 16, fitText(`GOAL: ${goalName}${goalSuffix}`, innerW, 'clip'), GLYPH_PALETTE.uiText);
+    const findPrefix = 'FIND: ';
+    grid.text(
+      PANEL_X + 2,
+      17,
+      findPrefix + scrollText(habitat.shortLabel, Math.max(6, innerW - findPrefix.length), core.clock),
+      GLYPH_PALETTE.good
+    );
     grid.text(
       PANEL_X + 2,
       18,

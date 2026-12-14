@@ -7,8 +7,10 @@ import {
   DEFAULT_LAYOUT_MODE,
   DUNGEON_GEN_CONFIG,
   GAME2_CONFIG,
+  OVERWORLD_MONSTER_CONFIG,
   PLAYER_COLOR_SWATCHES,
   PLAYER_SYMBOLS,
+  RESPAWN_TIMER_MINUTES,
   computeHudLayout,
   type PanelRect,
 } from './config';
@@ -26,6 +28,15 @@ import {
   getItemSellValue,
 } from './data';
 import { CryptOfEchoes2Core, DX, DY } from './engine';
+import {
+  EMBERFALL_REGION_ROWS,
+  TOWN_ORIGIN_X,
+  TOWN_ORIGIN_Y,
+  getQuestHabitatInfo,
+  isForestSlowAt,
+  isNearEmberfallCity,
+  isWalkable,
+} from './emberfallRegion';
 import { CryptOfEchoes2Game } from './game';
 import { generateFloorState } from './mapGen';
 import { renderCryptOfEchoes2 } from './renderer';
@@ -1099,6 +1110,205 @@ test('Layout Swap: Compact 30x10 3D viewport & upgraded Main Map dim-vs-bright r
   assert.ok(gridText(grid).includes('POS:(03,04) N VAULT'));
   assert.equal(/[░▒▓]/.test(gridText(grid)), false);
 });
+
+function makeHeldInput(
+  justPressedActions: InputAction[] = [],
+  heldActions: InputAction[] = [],
+  codes: string[] = []
+): InputState {
+  const jp = new Set<InputAction>(justPressedActions);
+  const hd = new Set<InputAction>([...justPressedActions, ...heldActions]);
+  const cs = new Set<string>(codes);
+  return {
+    justPressed: jp,
+    held: hd,
+    heldCodes: cs,
+    justPressedCodes: cs,
+    anyKeyJustPressed: jp.size > 0 || cs.size > 0,
+    has: (a) => jp.has(a),
+    isHeld: (a) => hd.has(a),
+    isCodeHeld: (c) => cs.has(c),
+    wasCodeJustPressed: (c) => cs.has(c),
+  };
+}
+
+test('Polishing: held-forward keeps moving when turning left/right, forests are walkable with slowdown, and kill quests show habitat + blinking TAB indicator', () => {
+  const core = new CryptOfEchoes2Core(true);
+
+  // 1. Holding forward while pressing right/left does NOT stop walking
+  // Stand in open plains north of bridge: region (99, 30)
+  core.townPos = { x: 99 - TOWN_ORIGIN_X, y: 30 - TOWN_ORIGIN_Y, facing: 0 };
+  core.overworldMonsters = [];
+  // Step north once with initial press
+  core.update(makeHeldInput(['up'], ['up']), 0.016);
+  const afterStep1Y = core.townPos.y;
+  assert.equal(afterStep1Y, 29 - TOWN_ORIGIN_Y);
+
+  // Tap 'right' mid-stride while ONLY holding 'up' (no 'up' justPressed event, as in browsers)
+  const beforeTurnStepX = core.townPos.x;
+  const beforeTurnStepY = core.townPos.y;
+  core.update(makeHeldInput(['right'], ['up']), 0.016);
+  assert.equal(core.townPos.facing, 1);
+  // Continuing to hold 'up' without re-pressing keeps walking East in the new direction
+  core.update(makeHeldInput([], ['up']), 0.16);
+  assert.equal(core.townPos.x, beforeTurnStepX + 1);
+  assert.equal(core.townPos.y, beforeTurnStepY);
+
+  // Also works in dungeon
+  core.enterDungeonMap(0, 1, true);
+  const fl = core.activeFloor!;
+  fl.monsters = [];
+  fl.tiles[2]![2] = '.';
+  fl.tiles[2]![3] = '.';
+  fl.tiles[1]![2] = '.';
+  core.playerPos = { x: 2, y: 3, facing: 0 };
+  core.update(makeHeldInput(['up'], ['up']), 0.016);
+  assert.equal(core.playerPos.y, 2);
+  core.update(makeHeldInput(['right'], ['up']), 0.2);
+  assert.equal(core.playerPos.facing, 1);
+  assert.equal(core.playerPos.x, 3);
+
+  // 2. Forest tiles '&' and '%' are walkable (while '|' stays unwalkable) and slow movement down
+  assert.equal(isWalkable('&'), true);
+  assert.equal(isWalkable('%'), true);
+  assert.equal(isWalkable('|'), false);
+
+  const core2 = new CryptOfEchoes2Core(true);
+  core2.overworldMonsters = [];
+  // Find a pine/oak tree inside Whispering Woods (west forest)
+  let treeRX = -1;
+  let treeRY = -1;
+  for (let ry = 55; ry < 80 && treeRX < 0; ry++) {
+    for (let rx = 38; rx < 65; rx++) {
+      const t = EMBERFALL_REGION_ROWS[ry]![rx]!;
+      const nextT = EMBERFALL_REGION_ROWS[ry - 1]![rx]!;
+      if ((t === '&' || t === '%') && (nextT === '&' || nextT === '%' || isWalkable(nextT))) {
+        treeRX = rx;
+        treeRY = ry;
+        break;
+      }
+    }
+  }
+  assert.ok(treeRX > 0, 'Expected walkable tree inside Whispering Woods');
+  assert.equal(isForestSlowAt(treeRX, treeRY), true);
+
+  // Stepping into forest sets slower cooldown (> 0.20s so 0.16s wait does NOT step yet, 0.25s later does)
+  core2.townPos = { x: treeRX - TOWN_ORIGIN_X, y: treeRY + 1 - TOWN_ORIGIN_Y, facing: 0 };
+  core2.update(makeHeldInput(['up'], ['up']), 0.016);
+  const onTreeY = core2.townPos.y;
+  assert.equal(onTreeY, treeRY - TOWN_ORIGIN_Y);
+  // After 0.16s (enough on normal ground), still on forest tile because forest slows player down
+  core2.update(makeHeldInput([], ['up']), 0.16);
+  assert.equal(core2.townPos.y, onTreeY);
+  // After another 0.22s (total 0.38s), advances onto next tile
+  core2.update(makeHeldInput([], ['up']), 0.22);
+  assert.equal(core2.townPos.y, onTreeY - 1);
+
+  // 3. Kill-monster quests show where most are found & [TAB] map displays blinking current quest indicator
+  const core3 = new CryptOfEchoes2Core(true);
+  const wolfQuest = QUESTS_CONFIG.find((q) => q.id === 'sq_wolves')!;
+  const wolfHab = getQuestHabitatInfo(core3.overworldMonsters, wolfQuest);
+  assert.ok(wolfHab.primaryHotspot !== null);
+  assert.ok(
+    wolfHab.shortLabel.includes('WHISPER') || wolfHab.shortLabel.includes('GROVE'),
+    `Expected forest habitat label, got ${wolfHab.shortLabel}`
+  );
+
+  // Guild panel shows FIND: habitat hint for kill quests
+  core3.activateTownBuilding('guild');
+  const wolfIdx = core3.getAllGuildQuests('all').findIndex((q) => q.def.id === 'sq_wolves');
+  assert.ok(wolfIdx >= 0);
+  core3.guildCursor = wolfIdx;
+  const grid = new CharGrid();
+  renderCryptOfEchoes2(grid, core3);
+  const guildTxt = gridText(grid);
+  assert.ok(guildTxt.includes('FIND:'));
+  assert.ok(guildTxt.includes('WHISPER') || guildTxt.includes('GROVE'));
+
+  // Accept wolf quest -> shows habitat in log & blinking indicator on [TAB] Town Atlas
+  assert.equal(core3.acceptQuest('sq_wolves'), true);
+  assert.ok(core3.logs.some((l) => l.includes('MOST FOUND:')));
+
+  core3.handleEscapePressed(); // exit guild
+  core3.update(makeInput([], ['Tab']), 0.016);
+  assert.equal(core3.screen, 'fullMap');
+
+  core3.clock = 0.0; // blink phase A (inverseBright)
+  renderCryptOfEchoes2(grid, core3);
+  const mapTxt = gridText(grid);
+  assert.ok(mapTxt.includes('QUEST: Hunt Timber Wolves'));
+  assert.ok(mapTxt.includes('?=QUEST(BLINK)'));
+  const invQuestCellsA = grid.cells.filter((c) => c.char === '?' && c.color === 'inverseBright').length;
+  assert.ok(invQuestCellsA >= 1, 'Expected blinking inverseBright ? quest marker in phase A');
+
+  core3.clock = 0.4; // blink phase B (non-inverse)
+  renderCryptOfEchoes2(grid, core3);
+  const invQuestCellsB = grid.cells.filter((c) => c.char === '?' && c.color === 'inverseBright').length;
+  assert.equal(invQuestCellsB, 0, 'Expected quest marker to toggle off inverseBright in phase B');
+});
+
+test('Respawn & Density: monsters respawn on timer, outer region density is high with quest targets, and city perimeter remains monster-free', () => {
+  clearSaveData();
+  const core = new CryptOfEchoes2Core(true);
+
+  // 1. Overworld respawn config is fast & responsive, and outer monster count is plentiful
+  assert.ok(OVERWORLD_MONSTER_CONFIG.respawnMinutes <= 2);
+  assert.ok(OVERWORLD_MONSTER_CONFIG.respawnMinPlayerDist <= 10);
+  assert.ok(core.overworldMonsters.length >= 90, `Expected >= 90 outer monsters, got ${core.overworldMonsters.length}`);
+
+  // Zero monsters spawn inside or near Emberfall City perimeter
+  const nearCitySpawns = core.overworldMonsters.filter((m) => isNearEmberfallCity(m.rx, m.ry));
+  assert.equal(nearCitySpawns.length, 0, 'Expected no monsters near Emberfall City');
+
+  // Quest targets appear in healthy quantities (never just 1)
+  const ratCount = core.overworldMonsters.filter((m) => m.templateId === 'rat').length;
+  const wolfCount = core.overworldMonsters.filter((m) => m.templateId === 'wolf').length;
+  const skelCount = core.overworldMonsters.filter((m) => m.templateId === 'skeleton').length;
+  assert.ok(ratCount >= 6, `Expected >= 6 rats, got ${ratCount}`);
+  assert.ok(wolfCount >= 5, `Expected >= 5 wolves, got ${wolfCount}`);
+  assert.ok(skelCount >= 4, `Expected >= 4 skeletons, got ${skelCount}`);
+
+  // 2. Killing an overworld monster sets deadAt and it respawns automatically via update() once timer elapses
+  const target = core.overworldMonsters.find((m) => m.templateId === 'wolf')!;
+  target.dead = true;
+  target.hp = 0;
+  target.deadAt = Date.now() - OVERWORLD_MONSTER_CONFIG.respawnMinutes * 60_000 - 1000;
+  // Player is in Emberfall Town (farther than respawnMinPlayerDist from forest)
+  core.update(makeInput(), 1.1);
+  assert.equal(target.dead, false);
+  assert.equal(target.hp, target.maxHp);
+
+  // 3. Dungeon non-boss monsters record deadAt and respawn after RESPAWN_TIMER_MINUTES when player is away
+  assert.ok(RESPAWN_TIMER_MINUTES > 0);
+  core.enterDungeonMap(0, 1, true);
+  const fl = core.activeFloor!;
+  const dFoe = fl.monsters.find((m) => !m.isBoss)!;
+  dFoe.x = core.playerPos.x + DX[core.playerPos.facing]!;
+  dFoe.y = core.playerPos.y + DY[core.playerPos.facing]!;
+  dFoe.hp = 1;
+  dFoe.def = { ...dFoe.def, def: 0 };
+  core.stats.agi = 30;
+  for (let i = 0; i < 6 && !dFoe.dead; i++) {
+    core.update(makeInput(['confirm'], ['Space']), 0.016);
+  }
+  assert.equal(dFoe.dead, true);
+  assert.ok((dFoe.deadAt ?? 0) > 0);
+
+  // Move dFoe spawn far enough away or simulate elapsed respawn time while player is at spawn (>6 tiles from anchor)
+  const spIdx = fl.monsters.indexOf(dFoe);
+  const anchor = fl.monsterSpawns[spIdx]!;
+  if (Math.hypot(core.playerPos.x - anchor.x, core.playerPos.y - anchor.y) < 6) {
+    anchor.x = fl.width - 2;
+    anchor.y = fl.height - 2;
+    fl.tiles[anchor.y]![anchor.x] = '.';
+  }
+  dFoe.deadAt = Date.now() - RESPAWN_TIMER_MINUTES * 60_000 - 1000;
+  core.update(makeInput(), 1.1);
+  assert.equal(dFoe.dead, false);
+  assert.equal(dFoe.hp, dFoe.maxHp);
+});
+
+
 
 
 

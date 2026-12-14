@@ -54,14 +54,17 @@ export const CRT_CONFIG = {
 
   // Subtle CRT optical & shader parameters
   curvature: 0.042,          // Mild barrel distortion (few percent)
-  scanlineStrength: 0.17,    // Soft sine dip per source row (~15-20%)
-  triadStrength: 0.055,      // Very faint RGB subpixel triad mask (5-8% max)
+  scanlineStrength: 0.21,    // Organic beam-profile scanline gaps
+  triadStrength: 0.09,       // Microscopic RGB slot-mask / phosphor grain in bright areas
   chromaticAberration: 0.0018, // Subtle edge RGB separation
-  bloomStrength: 0.32,       // Soft phosphor glow around bright chars
-  vignetteStrength: 0.24,    // Gentle corner darkening
-  flickerAmount: 0.016,      // Slow 1-2% brightness modulation + noise
-  rollingBandStrength: 0.025,// Very faint, wide, slow rolling brightness band
-  glassReflectionStrength: 0.045, // Faint corner glass reflection highlight
+  bloomStrength: 0.34,       // Soft phosphor glow + electron-beam bleed
+  beamBleedStrength: 0.22,   // Bright pixel bleed into neighboring scanlines
+  glassHazeStrength: 0.048,  // Volumetric internal phosphor glass scatter
+  innerHaloStrength: 0.095,  // Curved glass-edge internal halo illumination
+  vignetteStrength: 0.22,    // Gentle corner darkening
+  flickerAmount: 0.014,      // Slow ~1.5% brightness modulation + noise
+  rollingBandStrength: 0.022,// Very faint, wide, slow rolling brightness band
+  glassReflectionStrength: 0.034, // Subtle 2-4% curved glass room/Fresnel reflections
   phosphorPersistence: 0.38, // Slight ghosting decay factor on moving content
   powerOnDuration: 0.65,     // Seconds for horizontal line -> full screen expand
   powerOffDuration: 0.44,    // Seconds for screen collapse to a center dot

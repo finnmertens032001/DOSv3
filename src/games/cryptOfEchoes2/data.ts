@@ -382,15 +382,15 @@ export const MAP_THEMES: Record<string, MapVisualTheme> = {
 };
 
 export const ROOM_FLAVORS: readonly RoomFlavorTemplate[] = [
-  { id: 'guard_room', name: 'Guard Room', minMonsters: 1, maxMonsters: 2, chestBias: 0.25 },
-  { id: 'armory', name: 'Old Armory', minMonsters: 1, maxMonsters: 2, chestBias: 0.6 },
-  { id: 'crypt', name: 'Silent Crypt', minMonsters: 1, maxMonsters: 3, chestBias: 0.35 },
-  { id: 'flooded_hall', name: 'Flooded Hall', minMonsters: 1, maxMonsters: 2, chestBias: 0.25 },
-  { id: 'ossuary', name: 'Bone Ossuary', minMonsters: 2, maxMonsters: 3, chestBias: 0.35 },
-  { id: 'alchemy_lab', name: 'Alchemy Lab', minMonsters: 1, maxMonsters: 2, chestBias: 0.5 },
-  { id: 'watchpost', name: 'Stone Watchpost', minMonsters: 1, maxMonsters: 2, chestBias: 0.2 },
-  { id: 'reliquary', name: 'Vault Reliquary', minMonsters: 1, maxMonsters: 2, chestBias: 0.7 },
-  { id: 'gallery', name: 'Echoing Gallery', minMonsters: 1, maxMonsters: 2, chestBias: 0.3 },
+  { id: 'guard_room', name: 'Guard Room', minMonsters: 2, maxMonsters: 3, chestBias: 0.25 },
+  { id: 'armory', name: 'Old Armory', minMonsters: 2, maxMonsters: 3, chestBias: 0.6 },
+  { id: 'crypt', name: 'Silent Crypt', minMonsters: 2, maxMonsters: 4, chestBias: 0.35 },
+  { id: 'flooded_hall', name: 'Flooded Hall', minMonsters: 1, maxMonsters: 3, chestBias: 0.25 },
+  { id: 'ossuary', name: 'Bone Ossuary', minMonsters: 2, maxMonsters: 4, chestBias: 0.35 },
+  { id: 'alchemy_lab', name: 'Alchemy Lab', minMonsters: 2, maxMonsters: 3, chestBias: 0.5 },
+  { id: 'watchpost', name: 'Stone Watchpost', minMonsters: 2, maxMonsters: 3, chestBias: 0.2 },
+  { id: 'reliquary', name: 'Vault Reliquary', minMonsters: 2, maxMonsters: 3, chestBias: 0.7 },
+  { id: 'gallery', name: 'Echoing Gallery', minMonsters: 2, maxMonsters: 3, chestBias: 0.3 },
 ];
 
 export const MONSTER_TEMPLATES: Record<string, MonsterDef> = {

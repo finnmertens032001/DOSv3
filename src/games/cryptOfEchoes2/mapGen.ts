@@ -32,6 +32,7 @@ export interface MonsterInstance {
   turnCounter: number;
   isBoss: boolean;
   dead: boolean;
+  deadAt?: number;
   poisonTurns?: number;
   burnTurns?: number;
   slowTurns?: number;
@@ -822,8 +823,8 @@ function tryBuildFloor(
     }
   }
 
-  // At most 1 lone wandering monster in corridors
-  if (DUNGEON_GEN_CONFIG.corridorMaxMonsters > 0 && rng() < 0.55) {
+  // Up to DUNGEON_GEN_CONFIG.corridorMaxMonsters wandering monsters in corridors
+  if (DUNGEON_GEN_CONFIG.corridorMaxMonsters > 0 && rng() < 0.85) {
     const corrSpots = corridorTiles.filter(
       ([cx, cy]) =>
         tiles[cy]![cx] === '.' &&
@@ -831,11 +832,19 @@ function tryBuildFloor(
         manhattan(cx, cy, spawnX, spawnY) >= 4 &&
         (!sanctumDoorPos || manhattan(cx, cy, sanctumDoorPos[0], sanctumDoorPos[1]) >= 2)
     );
-    if (corrSpots.length > 0) {
-      const [cx, cy] = corrSpots[Math.floor(rng() * corrSpots.length)]!;
+    const desiredCorr = Math.min(
+      DUNGEON_GEN_CONFIG.corridorMaxMonsters,
+      corrSpots.length,
+      1 + Math.floor(rng() * DUNGEON_GEN_CONFIG.corridorMaxMonsters)
+    );
+    for (let c = 0; c < desiredCorr && corrSpots.length > 0; c++) {
+      const idx = Math.floor(rng() * corrSpots.length);
+      const [cx, cy] = corrSpots.splice(idx, 1)[0]!;
+      usedMonsterTiles.add(`${cx},${cy}`);
       const pool = mapCfg.monsters;
+      const tplId = pool[Math.floor(rng() * pool.length)]!;
       monsterSpawns.push({
-        templateId: pool[0]!,
+        templateId: tplId,
         x: cx,
         y: cy,
         isBoss: false,

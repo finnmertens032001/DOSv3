@@ -1,12 +1,14 @@
 import type { CellColor } from '../../engine/grid';
 import { EMBERFALL_REGION_CONFIG, OVERWORLD_MONSTER_CONFIG } from './config';
 import {
+  MAPS_CONFIG,
   MONSTER_TEMPLATES,
   TOWN_MAP_HEIGHT,
   TOWN_MAP_ROWS,
   TOWN_MAP_WIDTH,
   TOWN_SPAWN_POS,
   type MonsterDef,
+  type QuestDef,
 } from './data';
 
 /**
@@ -45,8 +47,8 @@ export const EMBERFALL_COLOR_TABLE: Readonly<Record<string, RegionTileStyle>> = 
   '.': { glyph: '.', color: 'dim', walkable: true, label: 'Sparse Grass' },
   ',': { glyph: ',', color: 'dim', walkable: true, label: 'Sparse Grass' },
   "'": { glyph: "'", color: 'dim', walkable: true, label: 'Sparse Grass' },
-  '&': { glyph: '&', color: '#00aa00', walkable: false, label: 'Pine Tree' },
-  '%': { glyph: '%', color: '#55ff55', walkable: false, label: 'Oak Tree' },
+  '&': { glyph: '&', color: '#00aa00', walkable: true, label: 'Pine Tree' },
+  '%': { glyph: '%', color: '#55ff55', walkable: true, label: 'Oak Tree' },
   '|': { glyph: '|', color: '#aa5500', walkable: false, label: 'Tree Trunk' },
   O: { glyph: 'O', color: '#aaaaaa', walkable: false, label: 'Rock' },
   '*': { glyph: '*', color: '#ffff55', walkable: true, label: 'Wildflower' },
@@ -1009,19 +1011,24 @@ export function canOverworldMonsterStepTo(rx: number, ry: number): boolean {
   return true;
 }
 
+export function isNearEmberfallCity(
+  rx: number,
+  ry: number,
+  buffer = OVERWORLD_MONSTER_CONFIG.cityNoSpawnBuffer
+): boolean {
+  return (
+    rx >= MOAT_OUTER_X_MIN - buffer &&
+    rx <= MOAT_OUTER_X_MAX + buffer &&
+    ry >= MOAT_OUTER_Y_MIN - buffer &&
+    ry <= MOAT_OUTER_Y_MAX + buffer
+  );
+}
+
 export function canSpawnOverworldMonsterAt(rx: number, ry: number): boolean {
   if (!canOverworldMonsterStepTo(rx, ry)) return false;
   if (isOnBridgeOrApproach(rx, ry)) return false;
   if (isNearTownGate(rx, ry)) return false;
-  // Also stay outside the moat perimeter apron so bridges & moat edges remain clean
-  if (
-    rx >= MOAT_OUTER_X_MIN &&
-    rx <= MOAT_OUTER_X_MAX &&
-    ry >= MOAT_OUTER_Y_MIN &&
-    ry <= MOAT_OUTER_Y_MAX
-  ) {
-    return false;
-  }
+  if (isNearEmberfallCity(rx, ry)) return false;
   return true;
 }
 
@@ -1047,6 +1054,190 @@ export function getOverworldZoneAt(rx: number, ry: number): OverworldZoneId {
     return 'forest';
   }
   return 'plains';
+}
+
+export function isForestSlowAt(rx: number, ry: number): boolean {
+  const tile = getRegionTileAt(rx, ry);
+  if (tile === '&' || tile === '%') {
+    return true;
+  }
+  return getOverworldZoneAt(rx, ry) === 'forest' && tile !== ':' && tile !== '-' && tile !== '=';
+}
+
+export interface QuestHabitatInfo {
+  label: string;
+  shortLabel: string;
+  primaryHotspot: { rx: number; ry: number; count: number } | null;
+  hotspots: ReadonlyArray<{ rx: number; ry: number; count: number }>;
+  entrance?: RegionEntrance;
+}
+
+function zoneSubBucket(m: OverworldMonsterInstance): {
+  key: string;
+  short: string;
+  full: string;
+} {
+  if (m.zone === 'forest') {
+    return m.rx < 100
+      ? { key: 'whisper_woods', short: 'WHISPER WOODS (W)', full: 'Whispering Woods (W)' }
+      : { key: 'sunlit_grove', short: 'SUNLIT GROVE (NE)', full: 'Sunlit Grove (NE)' };
+  }
+  switch (m.zone) {
+    case 'plains':
+      return { key: 'plains', short: 'EMBERFALL PLAINS', full: 'Emberfall Plains' };
+    case 'riverside':
+      return { key: 'riverside', short: 'RIVERBANKS', full: 'Emberfall Riverbanks' };
+    case 'graveyard':
+      return { key: 'graveyard', short: 'N. GRAVEYARD (N)', full: 'North Graveyard (N)' };
+    case 'foothills':
+      return { key: 'foothills', short: 'NE FOOTHILLS', full: 'NE Mountain Foothills' };
+    case 'tower_grounds':
+      return { key: 'tower_grounds', short: 'S. TOWER YARD (S)', full: 'South Tower Yard (S)' };
+  }
+}
+
+export function getQuestHabitatInfo(
+  monsters: readonly OverworldMonsterInstance[],
+  quest: QuestDef
+): QuestHabitatInfo {
+  if (quest.mapId !== 'emberfall_region') {
+    const mapCfg = MAPS_CONFIG.find((m) => m.id === quest.mapId);
+    const mapName = mapCfg?.name ?? quest.mapId.toUpperCase();
+    const ent = REGION_ENTRANCES.find((e) => e.mapId === quest.mapId);
+    const entShort = ent ? ent.title.split(' ')[0]!.toUpperCase() : '[M] GATE';
+    const hotspots = ent ? [{ rx: ent.rx, ry: ent.ry, count: 1 }] : [];
+    if (quest.kind === 'boss') {
+      return {
+        label: ent
+          ? `LOCATED: ${mapName} FL.3 (enter ${ent.title})`
+          : `LOCATED: ${mapName} FL.3 ([M] Gate)`,
+        shortLabel: `${mapName} FL.3 (${entShort})`,
+        primaryHotspot: hotspots[0] ?? null,
+        hotspots,
+        entrance: ent,
+      };
+    }
+    return {
+      label: ent
+        ? `MOST FOUND: ${mapName} FL.1-3 (enter ${ent.title})`
+        : `MOST FOUND: ${mapName} FL.1-3 ([M] Gate)`,
+      shortLabel: `${mapName} FL.1-3 (${entShort})`,
+      primaryHotspot: hotspots[0] ?? null,
+      hotspots,
+      entrance: ent,
+    };
+  }
+
+  if (quest.kind === 'explore') {
+    const spots = REGION_ENTRANCES.map((e) => ({ rx: e.rx, ry: e.ry, count: 1 }));
+    return {
+      label: 'LOCATED: Tomb (N), Cave (NE), Tower (S)',
+      shortLabel: 'TOMB(N) CAVE(NE) TWR(S)',
+      primaryHotspot: spots[0] ?? null,
+      hotspots: spots,
+    };
+  }
+
+  if (quest.kind === 'collect' && quest.targetId.includes('herb')) {
+    const spots = [
+      { rx: 105, ry: 34, count: 3 },
+      { rx: 64, ry: 24, count: 3 },
+    ];
+    return {
+      label: 'MOST FOUND: Wildflowers (*) across Emberfall Plains',
+      shortLabel: 'PLAINS FLOWERS (*)',
+      primaryHotspot: spots[0]!,
+      hotspots: spots,
+    };
+  }
+
+  const targetTemplate = quest.targetId.includes('pelt') ? 'wolf' : quest.targetId;
+  const aliveMatches = monsters.filter(
+    (m) => m.templateId === targetTemplate && !m.dead && m.hp > 0
+  );
+  const pool =
+    aliveMatches.length > 0
+      ? aliveMatches
+      : monsters.filter((m) => m.templateId === targetTemplate);
+
+  if (pool.length > 0) {
+    const buckets = new Map<
+      string,
+      { short: string; full: string; items: OverworldMonsterInstance[] }
+    >();
+    for (const m of pool) {
+      const b = zoneSubBucket(m);
+      const existing = buckets.get(b.key);
+      if (existing) {
+        existing.items.push(m);
+      } else {
+        buckets.set(b.key, { short: b.short, full: b.full, items: [m] });
+      }
+    }
+
+    const sortedBuckets = Array.from(buckets.values()).sort(
+      (a, b) => b.items.length - a.items.length
+    );
+
+    // Within each bucket, pick the densest pack home coordinate as its hotspot
+    const hotspots = sortedBuckets.map((b) => {
+      const homeCounts = new Map<string, { rx: number; ry: number; count: number }>();
+      for (const m of b.items) {
+        const key = `${m.homeX},${m.homeY}`;
+        const cur = homeCounts.get(key);
+        if (cur) {
+          cur.count++;
+        } else {
+          homeCounts.set(key, { rx: m.rx, ry: m.ry, count: 1 });
+        }
+      }
+      const bestHome = Array.from(homeCounts.values()).sort((a, c) => c.count - a.count)[0]!;
+      return { rx: bestHome.rx, ry: bestHome.ry, count: b.items.length };
+    });
+
+    const top = sortedBuckets[0]!;
+    const second = sortedBuckets[1];
+    const shortLabel = second && second.items.length >= Math.max(2, top.items.length - 1)
+      ? `${top.short} / ${second.short}`
+      : top.short;
+
+    return {
+      label: `MOST FOUND: ${top.full}`,
+      shortLabel,
+      primaryHotspot: hotspots[0] ?? null,
+      hotspots,
+    };
+  }
+
+  // Fallback to zone rosters if no spawned instance exists
+  for (const [zone, roster] of Object.entries(OVERWORLD_ZONE_ROSTERS) as Array<
+    [OverworldZoneId, readonly string[]]
+  >) {
+    if (roster.includes(targetTemplate)) {
+      const fallbackPos: Record<OverworldZoneId, { rx: number; ry: number; short: string; full: string }> = {
+        plains: { rx: 105, ry: 34, short: 'EMBERFALL PLAINS', full: 'Emberfall Plains' },
+        forest: { rx: 52, ry: 60, short: 'WHISPER WOODS (W)', full: 'Whispering Woods (W)' },
+        riverside: { rx: 82, ry: 40, short: 'RIVERBANKS', full: 'Emberfall Riverbanks' },
+        graveyard: { rx: 99, ry: 10, short: 'N. GRAVEYARD (N)', full: 'North Graveyard (N)' },
+        foothills: { rx: 168, ry: 30, short: 'NE FOOTHILLS', full: 'NE Mountain Foothills' },
+        tower_grounds: { rx: 99, ry: 118, short: 'S. TOWER YARD (S)', full: 'South Tower Yard (S)' },
+      };
+      const fb = fallbackPos[zone];
+      return {
+        label: `MOST FOUND: ${fb.full}`,
+        shortLabel: fb.short,
+        primaryHotspot: { rx: fb.rx, ry: fb.ry, count: 1 },
+        hotspots: [{ rx: fb.rx, ry: fb.ry, count: 1 }],
+      };
+    }
+  }
+
+  return {
+    label: 'MOST FOUND: Emberfall Region',
+    shortLabel: 'EMBERFALL REGION',
+    primaryHotspot: null,
+    hotspots: [],
+  };
 }
 
 export function buildOverworldMonsterFromTemplate(
@@ -1106,7 +1297,8 @@ export function generateInitialOverworldMonsterPacks(): OverworldMonsterInstance
     anchorY: number,
     expectedZone?: OverworldZoneId,
     forcedCount?: number,
-    minSpacing = 12
+    minSpacing = 8,
+    leadTemplateId?: string
   ): void => {
     if (
       packHomes.some(
@@ -1139,7 +1331,7 @@ export function generateInitialOverworldMonsterPacks(): OverworldMonsterInstance
     const zone = expectedZone ?? getOverworldZoneAt(homeX, homeY);
     const roster = OVERWORLD_ZONE_ROSTERS[zone];
     const roll = rng();
-    const packSize = forcedCount ?? (roll < 0.55 ? 1 : roll < 0.9 ? 2 : 3); // 1-3 monsters, mostly 1-2
+    const packSize = forcedCount ?? (roll < 0.35 ? 2 : roll < 0.8 ? 3 : 4); // 2-4 monsters per pack
 
     let placed = 0;
     for (let rad = 0; rad <= 2 && placed < packSize; rad++) {
@@ -1150,7 +1342,10 @@ export function generateInitialOverworldMonsterPacks(): OverworldMonsterInstance
           const key = `${sx},${sy}`;
           if (occupied.has(key)) continue;
           if (!canSpawnOverworldMonsterAt(sx, sy)) continue;
-          const tplId = roster[Math.floor(rng() * roster.length)]!;
+          const tplId =
+            placed === 0 && leadTemplateId && roster.includes(leadTemplateId)
+              ? leadTemplateId
+              : roster[Math.floor(rng() * roster.length)]!;
           const m = buildOverworldMonsterFromTemplate(
             `ow_${uidCounter++}`,
             tplId,
@@ -1168,38 +1363,74 @@ export function generateInitialOverworldMonsterPacks(): OverworldMonsterInstance
     }
   };
 
-  // Curated, well-spaced zone pack anchors across the 200x150 region
-  const zoneAnchors: ReadonlyArray<{ x: number; y: number; zone: OverworldZoneId }> = [
-    // Plains (spaced comfortably so only 1 pack engages at a time)
-    { x: 94, y: 54, zone: 'plains' },
-    { x: 112, y: 52, zone: 'plains' },
-    { x: 105, y: 36, zone: 'plains' },
-    { x: 64, y: 26, zone: 'plains' },
-    { x: 142, y: 68, zone: 'plains' },
-    { x: 52, y: 112, zone: 'plains' },
-    // Riverside (west & east river banks outside bridge)
-    { x: 82, y: 42, zone: 'riverside' },
-    { x: 118, y: 49, zone: 'riverside' },
-    { x: 46, y: 42, zone: 'riverside' },
-    { x: 158, y: 49, zone: 'riverside' },
-    // Forest (Whispering Woods & Sunlit Grove)
-    { x: 52, y: 60, zone: 'forest' },
-    { x: 43, y: 74, zone: 'forest' },
-    { x: 138, y: 28, zone: 'forest' },
-    { x: 129, y: 19, zone: 'forest' },
-    // Graveyard (inside graveyard grounds outside tomb)
-    { x: 91, y: 11, zone: 'graveyard' },
-    { x: 108, y: 7, zone: 'graveyard' },
-    // Foothills (mountain trail & cave approach)
-    { x: 162, y: 33, zone: 'foothills' },
-    { x: 176, y: 27, zone: 'foothills' },
-    // Tower grounds (south tower yard)
-    { x: 90, y: 114, zone: 'tower_grounds' },
-    { x: 108, y: 122, zone: 'tower_grounds' },
+  // Curated, well-spaced zone pack anchors everywhere EXCEPT around Emberfall City
+  const zoneAnchors: ReadonlyArray<{
+    x: number;
+    y: number;
+    zone: OverworldZoneId;
+    lead?: string;
+    spacing?: number;
+  }> = [
+    // Outer Plains (N, NW, NE, W, SW, E, SE — all well outside city perimeter)
+    { x: 105, y: 34, zone: 'plains', lead: 'rat' },
+    { x: 86, y: 30, zone: 'plains', lead: 'rat' },
+    { x: 118, y: 30, zone: 'plains', lead: 'wild_dog' },
+    { x: 64, y: 24, zone: 'plains', lead: 'rat' },
+    { x: 42, y: 22, zone: 'plains', lead: 'green_slime' },
+    { x: 24, y: 30, zone: 'plains', lead: 'crow' },
+    { x: 20, y: 68, zone: 'plains', lead: 'rat' },
+    { x: 24, y: 102, zone: 'plains', lead: 'wild_dog' },
+    { x: 52, y: 114, zone: 'plains', lead: 'rat' },
+    { x: 72, y: 134, zone: 'plains', lead: 'green_slime' },
+    { x: 128, y: 132, zone: 'plains', lead: 'wild_dog' },
+    { x: 144, y: 70, zone: 'plains', lead: 'rat' },
+    { x: 166, y: 74, zone: 'plains', lead: 'crow' },
+    { x: 168, y: 112, zone: 'plains', lead: 'green_slime' },
+    { x: 148, y: 102, zone: 'plains', lead: 'rat' },
+    // Riverside (north bank & outer west/east banks away from city & bridges)
+    { x: 26, y: 42, zone: 'riverside', lead: 'giant_frog' },
+    { x: 46, y: 42, zone: 'riverside', lead: 'river_crab' },
+    { x: 62, y: 41, zone: 'riverside', lead: 'giant_frog' },
+    { x: 82, y: 40, zone: 'riverside', lead: 'river_crab' },
+    { x: 118, y: 40, zone: 'riverside', lead: 'giant_frog' },
+    { x: 140, y: 48, zone: 'riverside', lead: 'river_crab' },
+    { x: 160, y: 49, zone: 'riverside', lead: 'giant_frog' },
+    { x: 178, y: 48, zone: 'riverside', lead: 'river_crab' },
+    // Forest — Whispering Woods (W, staying outside city buffer)
+    { x: 40, y: 62, zone: 'forest', lead: 'wolf' },
+    { x: 52, y: 60, zone: 'forest', lead: 'wolf' },
+    { x: 62, y: 63, zone: 'forest', lead: 'boar' },
+    { x: 38, y: 72, zone: 'forest', lead: 'forest_spider' },
+    { x: 48, y: 76, zone: 'forest', lead: 'wolf' },
+    { x: 60, y: 74, zone: 'forest', lead: 'goblin_scout' },
+    // Forest — Sunlit Grove (NE)
+    { x: 126, y: 20, zone: 'forest', lead: 'wolf' },
+    { x: 136, y: 17, zone: 'forest', lead: 'boar' },
+    { x: 148, y: 21, zone: 'forest', lead: 'wolf' },
+    { x: 130, y: 29, zone: 'forest', lead: 'goblin_scout' },
+    { x: 144, y: 29, zone: 'forest', lead: 'forest_spider' },
+    // North Graveyard (compact grounds outside Tomb)
+    { x: 89, y: 12, zone: 'graveyard', lead: 'skeleton', spacing: 5 },
+    { x: 92, y: 6, zone: 'graveyard', lead: 'skeleton', spacing: 5 },
+    { x: 100, y: 12, zone: 'graveyard', lead: 'zombie', spacing: 5 },
+    { x: 108, y: 6, zone: 'graveyard', lead: 'skeleton', spacing: 5 },
+    { x: 109, y: 12, zone: 'graveyard', lead: 'ghoul', spacing: 5 },
+    // NE Foothills (mountain trail & cave approach)
+    { x: 156, y: 36, zone: 'foothills', lead: 'rock_lizard', spacing: 7 },
+    { x: 162, y: 24, zone: 'foothills', lead: 'mountain_goblin', spacing: 7 },
+    { x: 174, y: 34, zone: 'foothills', lead: 'cave_bat', spacing: 7 },
+    { x: 184, y: 26, zone: 'foothills', lead: 'rock_lizard', spacing: 7 },
+    { x: 170, y: 16, zone: 'foothills', lead: 'mountain_goblin', spacing: 7 },
+    // South Tower Grounds
+    { x: 84, y: 106, zone: 'tower_grounds', lead: 'shade_wisp', spacing: 7 },
+    { x: 114, y: 106, zone: 'tower_grounds', lead: 'scarecrow', spacing: 7 },
+    { x: 88, y: 120, zone: 'tower_grounds', lead: 'dark_acolyte', spacing: 7 },
+    { x: 110, y: 122, zone: 'tower_grounds', lead: 'shade_wisp', spacing: 7 },
+    { x: 98, y: 128, zone: 'tower_grounds', lead: 'scarecrow', spacing: 7 },
   ];
 
   for (const a of zoneAnchors) {
-    trySpawnPackAt(a.x, a.y, a.zone, undefined, 10);
+    trySpawnPackAt(a.x, a.y, a.zone, undefined, a.spacing ?? 8, a.lead);
   }
 
   // Spawn the two unique overworld bosses: Graveyard Unique and Foothills Unique

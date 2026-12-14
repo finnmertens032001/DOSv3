@@ -11,6 +11,7 @@ import {
   type PanelRect,
 } from './config';
 import { MAPS_CONFIG, QUESTS_CONFIG, type StatKey } from './data';
+import { getQuestHabitatInfo } from './emberfallRegion';
 import { DX, DY, type CryptOfEchoes2Core } from './engine';
 import type { FloorState } from './mapGen';
 import { renderFirstPerson3D, renderPortalOverlay } from './renderer3d';
@@ -877,8 +878,9 @@ function renderJournalScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
       const mapCfg = MAPS_CONFIG.find((m) => m.id === def.mapId);
       const mapName = mapCfg?.name ?? (def.mapId === 'emberfall_region' ? 'EMBERFALL REG' : '');
       const sel = idx === core.journalCursor;
+      const tracked = core.getCurrentActiveQuest()?.def.id === def.id ? '*' : ' ';
       const status = aq.completed ? 'READY TO TURN IN' : `${aq.progress}/${def.targetCount}`;
-      const line = `${sel ? '>' : ' '} ${scrollText(def.title, 25, core.clock).padEnd(25, ' ')} [${scrollText(mapName, 16, core.clock).padEnd(16, ' ')}] ${status}`;
+      const line = `${sel ? '>' : tracked} ${scrollText(def.title, 25, core.clock).padEnd(25, ' ')} [${scrollText(mapName, 16, core.clock).padEnd(16, ' ')}] ${status}`;
       grid.text(
         4,
         5 + idx * 2,
@@ -886,14 +888,25 @@ function renderJournalScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
         sel ? GLYPH_PALETTE.uiHighlight : aq.completed ? GLYPH_PALETTE.quest : GLYPH_PALETTE.uiText
       );
     });
+    const selAq = core.activeQuests[core.journalCursor] ?? core.activeQuests[0];
+    const selDef = selAq ? QUESTS_CONFIG.find((q) => q.id === selAq.questId) : null;
+    if (selDef) {
+      const hab = getQuestHabitatInfo(core.overworldMonsters, selDef);
+      grid.text(
+        4,
+        15,
+        scrollText(`TARGET: ${selDef.targetName} — ${hab.label}`, 72, core.clock),
+        GLYPH_PALETTE.good
+      );
+    }
   }
 
-  grid.text(4, 16, fitText(`COMPLETED QUESTS (${core.completedQuestIds.length}/${QUESTS_CONFIG.length}):`, 72, 'clip'), GLYPH_PALETTE.uiTitle);
+  grid.text(4, 17, fitText(`COMPLETED QUESTS (${core.completedQuestIds.length}/${QUESTS_CONFIG.length}):`, 72, 'clip'), GLYPH_PALETTE.uiTitle);
   const doneTitles = core.completedQuestIds
     .slice(-3)
     .map((id) => QUESTS_CONFIG.find((q) => q.id === id)?.title ?? id)
     .join(', ');
-  grid.text(6, 18, scrollText(doneTitles || 'None completed yet.', 68, core.clock), GLYPH_PALETTE.uiDim);
+  grid.text(6, 19, scrollText(doneTitles || 'None completed yet.', 68, core.clock), GLYPH_PALETTE.uiDim);
 
-  grid.textCentered(23, fitText('[UP/DN] BROWSE  [ENTER] / [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
+  grid.textCentered(23, fitText('[UP/DN] TRACK QUEST  [ENTER] / [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
 }

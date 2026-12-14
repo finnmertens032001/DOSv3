@@ -52,6 +52,7 @@ export interface SerializedMonsterState {
   turnCounter: number;
   isBoss: boolean;
   dead: boolean;
+  deadAt?: number;
   poisonTurns?: number;
   burnTurns?: number;
   slowTurns?: number;
@@ -209,6 +210,7 @@ export function serializeFloorStates(
         turnCounter: m.turnCounter,
         isBoss: m.isBoss,
         dead: Boolean(m.dead || m.hp <= 0),
+        deadAt: m.deadAt,
         poisonTurns: m.poisonTurns,
         burnTurns: m.burnTurns,
         slowTurns: m.slowTurns,
@@ -261,6 +263,7 @@ export function deserializeFloorStates(
               turnCounter: m.turnCounter ?? 0,
               isBoss: Boolean(m.isBoss),
               dead: Boolean(m.dead || m.hp <= 0),
+              deadAt: m.deadAt,
               poisonTurns: m.poisonTurns,
               burnTurns: m.burnTurns,
               slowTurns: m.slowTurns,

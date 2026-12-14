@@ -127,7 +127,7 @@ export class CrtShell {
     this.bezelMaps.bumpMap.anisotropy = maxAniso;
 
     this.bezel = createCrtBezel(this.bezelMaps, this.lightSampler.texture);
-    this.screen = createCrtScreen(this.gameCanvas);
+    this.screen = createCrtScreen(this.gameCanvas, this.lightSampler.texture);
 
     this.crtGroup = new THREE.Group();
     this.crtGroup.add(this.screen.mesh);

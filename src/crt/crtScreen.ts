@@ -69,7 +69,24 @@ export interface CrtScreenObject {
   dispose: () => void;
 }
 
-export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObject {
+export function createCrtScreen(
+  sourceCanvas: HTMLCanvasElement,
+  lightMap?: THREE.Texture
+): CrtScreenObject {
+  let fallbackLightMap: THREE.DataTexture | null = null;
+  let activeLightMap = lightMap;
+  if (!activeLightMap) {
+    fallbackLightMap = new THREE.DataTexture(
+      new Uint8Array([0, 0, 0, 255]),
+      1,
+      1,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType
+    );
+    fallbackLightMap.needsUpdate = true;
+    activeLightMap = fallbackLightMap;
+  }
+
   // 1. Source 640x400 CanvasTexture (grid mode) with LINEAR filtering
   const rawTexture = new THREE.CanvasTexture(sourceCanvas);
   rawTexture.minFilter = THREE.LinearFilter;
@@ -255,6 +272,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uOsdTex: { value: osdTexture },
       uBurnInTex: { value: burnInRtA.texture },
       uGlassWearMap: { value: glassWearMap },
+      uLightMap: { value: activeLightMap },
       uOsdVisible: { value: 0.0 },
 
       uTime: { value: 0 },
@@ -269,6 +287,9 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uTriadStrength: { value: CRT_CONFIG.triadStrength },
       uChromaticAberration: { value: CRT_CONFIG.chromaticAberration },
       uBloomStrength: { value: CRT_CONFIG.bloomStrength },
+      uBeamBleedStrength: { value: CRT_CONFIG.beamBleedStrength },
+      uGlassHazeStrength: { value: CRT_CONFIG.glassHazeStrength },
+      uInnerHaloStrength: { value: CRT_CONFIG.innerHaloStrength },
       uVignetteStrength: { value: CRT_CONFIG.vignetteStrength },
       uFlickerAmount: { value: CRT_CONFIG.flickerAmount },
       uRollingBandStrength: { value: CRT_CONFIG.rollingBandStrength },
@@ -335,6 +356,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uniform sampler2D uOsdTex;
       uniform sampler2D uBurnInTex;
       uniform sampler2D uGlassWearMap;
+      uniform sampler2D uLightMap;
       uniform float uOsdVisible;
 
       uniform float uTime;
@@ -349,6 +371,9 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       uniform float uTriadStrength;
       uniform float uChromaticAberration;
       uniform float uBloomStrength;
+      uniform float uBeamBleedStrength;
+      uniform float uGlassHazeStrength;
+      uniform float uInnerHaloStrength;
       uniform float uVignetteStrength;
       uniform float uFlickerAmount;
       uniform float uRollingBandStrength;
@@ -547,21 +572,31 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
           baseColor = mix(baseColor, blurCol, clamp(totalSoft * 0.65, 0.0, 0.78));
         }
 
-        // 4. Soft multi-tap bloom + extra aging halation on bright pixels
-        vec3 bloom = vec3(0.0);
+        // 4. Soft multi-tap bloom + electron-beam scanline bleed + high-contrast pixel halo
         float bloomSpread = 1.0 + uFocusSoftness * 0.85 + uExtraHalation * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 1.6 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(0.0, texel.y * 1.5 * bloomSpread), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(0.0, texel.y * 1.5 * bloomSpread), 0.0, 1.0)).rgb;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(-texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
-        bloom += texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, -texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb * 0.6;
-        bloom /= 6.4;
+        vec3 h0 = texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 1.45 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
+        vec3 h1 = texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 1.45 * bloomSpread, 0.0), 0.0, 1.0)).rgb;
+        vec3 v0 = texture2D(uScreenTex, clamp(contentUv + vec2(0.0, texel.y * 1.15 * bloomSpread), 0.0, 1.0)).rgb;
+        vec3 v1 = texture2D(uScreenTex, clamp(contentUv - vec2(0.0, texel.y * 1.15 * bloomSpread), 0.0, 1.0)).rgb;
+        vec3 d0 = texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb;
+        vec3 d1 = texture2D(uScreenTex, clamp(contentUv - vec2(texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb;
+        vec3 d2 = texture2D(uScreenTex, clamp(contentUv + vec2(-texel.x * 2.4 * bloomSpread, texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb;
+        vec3 d3 = texture2D(uScreenTex, clamp(contentUv + vec2(texel.x * 2.4 * bloomSpread, -texel.y * 2.1 * bloomSpread), 0.0, 1.0)).rgb;
 
+        vec3 bloom = (h0 + h1 + v0 + v1 + (d0 + d1 + d2 + d3) * 0.6) / 6.4;
+
+        // Bright white/cyan/green electron-beam bleed horizontally and into adjacent scanlines
+        vec3 hBleed = (h0 + h1) * 0.5;
+        vec3 vBleed = (v0 + v1) * 0.5;
+        vec3 beamBleed = (
+          pow(max(hBleed, 0.0), vec3(1.55)) * 0.65 +
+          pow(max(vBleed, 0.0), vec3(1.65)) * 0.55
+        ) * uBeamBleedStrength;
+
+        // Natural halo around high-contrast bright pixels without lifting black background
+        vec3 tightHalo = pow(max(bloom, 0.0), vec3(1.55)) * 0.36;
         float effectiveBloom = uBloomStrength * 0.72 + uExtraHalation * 0.34;
-        vec3 phosphorGlow = (baseColor + bloom * effectiveBloom) * inContent;
+        vec3 phosphorGlow = (baseColor + beamBleed + (bloom + tightHalo) * effectiveBloom) * inContent;
 
         // Optional monochrome phosphor tint (used in framebuffer monochrome modes)
         float monoLum = dot(phosphorGlow, vec3(0.2126, 0.7152, 0.0722));
@@ -622,29 +657,40 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
           phosphorGlow = osdBase + osdBloom * effectiveBloom;
         }
 
-        // 6. Soft sine-based horizontal scanlines (beam spot softens scanline gaps with age)
+        // 6. Organic horizontal scanlines with bright-beam spot expansion & dark inter-scanline gaps
+        float pixelLum = clamp(dot(phosphorGlow, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
         float isDynamicScan = step(0.5, uScanlineCount);
         float scanRows = mix(uResolution.y, uScanlineCount, isDynamicScan);
-        float scanStr = mix(uScanlineStrength, min(uScanlineStrength, 0.11), isDynamicScan);
+        float scanStr = mix(uScanlineStrength, min(uScanlineStrength, 0.13), isDynamicScan);
         scanStr *= (1.0 - clamp(uFocusSoftness * 0.55 + uOsdMoire * 0.35, 0.0, 0.72));
         float rowCoord = uv.y * scanRows;
         float rowDeriv = fwidth(rowCoord);
         float scanAA = 1.0 - smoothstep(0.42, 0.88, rowDeriv);
-        float scanWave = 0.5 + 0.5 * cos(rowCoord * 6.2831853);
-        float scanFactor = 1.0 - scanStr * (1.0 - scanWave) * scanAA;
-        phosphorGlow *= scanFactor;
+        float rawWave = 0.5 + 0.5 * cos(rowCoord * 6.2831853);
+        float beamProfile = pow(clamp(rawWave, 0.0, 1.0), mix(1.38, 0.72, pixelLum));
+        float dynScanStr = scanStr * mix(1.06, 0.64, pixelLum);
+        float scanFactor = 1.0 - dynScanStr * (1.0 - beamProfile) * scanAA;
+        phosphorGlow *= scanFactor * (1.0 + dynScanStr * 0.28);
 
-        // 7. Very faint soft RGB triad mask (Nyquist-safe)
-        float triadCols = mix(uResolution.x * 0.65, 480.0 * 0.65, isDynamicScan);
+        // 7. Microscopic staggered RGB slot-mask / triad phosphor texture & fine grain (Nyquist-safe)
+        float triadCols = 380.0;
+        float slotRows = 285.0;
         float colCoord = uv.x * triadCols;
-        float triadAA = 1.0 - smoothstep(0.4, 0.85, fwidth(colCoord));
+        float rowSlotCoord = uv.y * slotRows;
+        float triadAA = 1.0 - smoothstep(0.45, 0.90, fwidth(colCoord));
+        float slotAA = 1.0 - smoothstep(0.45, 0.90, fwidth(rowSlotCoord));
         float phase = colCoord * 6.2831853;
-        vec3 triad = 1.0 - uTriadStrength * triadAA * (0.5 - 0.5 * vec3(
+        vec3 rgbWave = 0.5 + 0.5 * vec3(
           cos(phase),
           cos(phase - 2.0943951),
           cos(phase - 4.1887902)
-        ));
-        phosphorGlow *= triad;
+        );
+        float stagger = 0.5 * (0.5 + 0.5 * sin(colCoord * 3.14159265));
+        float slotBridge = mix(1.0, 0.88 + 0.12 * cos((rowSlotCoord + stagger) * 6.2831853), slotAA);
+        float phosphorGrain = (hash21(floor(uv * vec2(760.0, 570.0))) - 0.5) * 0.042 * triadAA;
+        float maskVisibility = uTriadStrength * triadAA * mix(0.65, 1.32, pixelLum);
+        vec3 triadMask = mix(vec3(1.0), (0.88 + 0.28 * rgbWave) * slotBridge + vec3(phosphorGrain), maskVisibility);
+        phosphorGlow *= triadMask;
 
         // 8. Gentle flicker + faint slow rolling brightness band + failing cap hum bar darkening
         float flicker = 1.0 + uFlickerAmount * (
@@ -704,6 +750,15 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
         float vig = 1.0 - uVignetteStrength * pow(edgeR2 * 2.1, 1.35);
         screenLit *= clamp(vig, 0.45, 1.0);
 
+        // 12b. Volumetric CRT glass haze & internal curved-edge halo glow (single uLightMap sample pair)
+        float activeLight = powerWindow * uTubeLit * (1.0 - uBlanking);
+        vec3 wideLight = texture2D(uLightMap, clamp(uv, 0.0, 1.0)).rgb;
+        vec3 inwardEdgeLight = texture2D(uLightMap, clamp(mix(uv, vec2(0.5), 0.07), 0.0, 1.0)).rgb;
+        float edgeFrame = smoothstep(0.18, 0.495, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
+        vec3 glassHaze = wideLight * (uGlassHazeStrength * (0.72 + 0.68 * edgeR2));
+        vec3 innerEdgeHalo = inwardEdgeLight * edgeFrame * uInnerHaloStrength;
+        screenLit += (glassHaze + innerEdgeHalo) * activeLight;
+
         // 13. Glass surface wear: dust/grime film, micro-scratches, fingerprints/smudges, anti-glare wear
         vec4 wear = texture2D(uGlassWearMap, uv);
         if (uGlassWear > 0.001) {
@@ -717,13 +772,33 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
           screenLit += vec3(0.07, 0.075, 0.068) * smudge * (0.18 + uAvgBrightness * 0.55);
         }
 
-        // 14. Glass reflection highlight in upper-left corner (modulated by patchy anti-glare wear)
-        vec2 reflPos = uv - vec2(0.16, 0.84);
-        float reflShape = exp(-dot(reflPos * vec2(1.4, 2.3), reflPos * vec2(1.4, 2.3)) * 18.0);
-        float reflStreak = exp(-pow((uv.x * 0.7 + (1.0 - uv.y) * 1.1) - 0.24, 2.0) * 55.0) * smoothstep(0.55, 0.95, uv.y) * smoothstep(0.55, 0.05, uv.x);
+        // 14. Subtle curved glass room reflections, window glint & Fresnel edge sheen (capped ~2-4%)
+        vec3 glassN = normalize(vNormalWorld);
+        vec3 glassV = normalize(cameraPosition - vWorldPos);
+        float ndotv = clamp(dot(glassN, glassV), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndotv, 2.8);
+        vec3 reflDir = reflect(-glassV, glassN);
+
+        float windowPane =
+          smoothstep(-0.34, 0.06, -reflDir.x) * smoothstep(-0.04, 0.34, reflDir.y) *
+          smoothstep(0.72, 0.24, -reflDir.x) * smoothstep(0.78, 0.32, reflDir.y);
+        float windowMullion = 1.0 - 0.35 * exp(-pow((reflDir.y - 0.24) * 28.0, 2.0));
+        float roomCeiling = smoothstep(-0.25, 0.55, reflDir.y) * 0.42 + 0.14;
+        float curveSweep =
+          exp(-pow((uv.x * 0.68 + (1.0 - uv.y) * 1.05) - 0.26, 2.0) * 32.0) *
+          smoothstep(0.45, 0.96, uv.y) * smoothstep(0.65, 0.04, uv.x);
+
         float agMod = 1.0 + wear.a * uGlassWear * 1.45;
-        float glassReflect = (reflShape * 0.65 + reflStreak * 0.55) * uGlassReflectionStrength * agMod;
-        screenLit += vec3(0.75, 0.85, 0.80) * glassReflect;
+        float ambientRefl =
+          windowPane * windowMullion * 0.58 +
+          roomCeiling * 0.24 +
+          curveSweep * 0.34 +
+          fresnel * 0.55;
+        float screenLuma = clamp(dot(screenLit, vec3(0.299, 0.587, 0.114)), 0.0, 1.0);
+        float reflFade = 1.0 - screenLuma * 0.45;
+        vec3 reflColor = mix(vec3(0.74, 0.80, 0.86), vec3(0.84, 0.90, 0.96), windowPane);
+        vec3 glassReflect = reflColor * min(0.04, ambientRefl * uGlassReflectionStrength * agMod * reflFade);
+        screenLit += glassReflect;
 
         screenLit *= glassMask;
 
@@ -1041,6 +1116,7 @@ export function createCrtScreen(sourceCanvas: HTMLCanvasElement): CrtScreenObjec
       osdTexture.dispose();
       osdCanvasTexture?.dispose();
       glassWearMap.dispose();
+      fallbackLightMap?.dispose();
       dynTexture?.dispose();
       gridRtA.dispose();
       gridRtB.dispose();
