@@ -3,7 +3,6 @@ import { CharGrid } from '../../engine/grid';
 import { fitText, GLYPH_PALETTE, scrollText } from './config';
 import {
   MAP_THEMES,
-  SKILLS,
   TOWN_NPCS,
   getTownBuildingAt,
   type MapVisualTheme,
@@ -753,37 +752,9 @@ export function renderFirstPerson3D(
     }
   }
 
-  // 5. Optional hidden [F2] debug 3x6 tile grid overlay
+  // 5. Optional debug 3x6 tile grid overlay (toggled by holding H)
   if (core.debugView) {
     renderDebugTileGrid(grid, core, fl, vx, vy, viewH);
-  }
-
-  // 6. Inline Skill Menu overlay inside Corridor/Room View
-  if (core.skillMenuOpen) {
-    const menuH = Math.min(5, viewH);
-    const sy = vy + viewH - menuH;
-    grid.box(vx + 1, sy, Math.max(16, viewW - 2), menuH, {
-      color: GLYPH_PALETTE.uiTitle,
-      fill: ' ',
-      title: 'SKILLS [1-3 / ESC]',
-      titleColor: GLYPH_PALETTE.uiTitle,
-    });
-    SKILLS.forEach((sk, idx) => {
-      if (1 + idx >= menuH - 1) return;
-      const unlocked = core.level >= sk.unlockLevel;
-      const sel = idx === core.skillCursor;
-      const nameMax = Math.min(13, Math.max(8, viewW - 14));
-      const skName = fitText(sk.name, nameMax, 'clip').padEnd(nameMax, ' ');
-      const line = unlocked
-        ? `${idx + 1}. ${skName} ${sk.epCost}EP`
-        : `${idx + 1}. ${skName} LV${sk.unlockLevel}`;
-      grid.text(
-        vx + 3,
-        sy + 1 + idx,
-        fitText((sel ? '> ' : '  ') + line, Math.max(8, viewW - 6), 'clip'),
-        !unlocked ? GLYPH_PALETTE.uiDim : sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText
-      );
-    });
   }
 }
 

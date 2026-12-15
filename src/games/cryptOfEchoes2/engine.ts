@@ -1,5 +1,7 @@
+import { compareGearItem, formatMissingRequirementText } from './compare';
 import { computeGoldDrop, GAME2_CONFIG, DEFAULT_LAYOUT_MODE, DEFAULT_PLAYER_COLOR_ID, DEFAULT_PLAYER_SYMBOL, OVERWORLD_MONSTER_CONFIG, PLAYER_COLOR_SWATCHES, PLAYER_SYMBOLS, RESPAWN_TIMER_MINUTES, getPlayerColorSwatch, type LayoutMode } from './config';
 import {
+  ALL_ABILITIES,
   MAPS_CONFIG,
   MONSTER_TEMPLATES,
   POTION_DEFS,
@@ -8,20 +10,29 @@ import {
   TOWN_BUILDINGS,
   TOWN_NPCS,
   TOWN_SPAWN_POS,
+  computeCharacterPath,
+  computeHeroStatEffects,
   createInitialInventory,
   createPotionItem,
   createStarterArmor,
   createStarterWeapon,
   generateGear,
   generateTrinket,
+  getAbilityById,
   getItemSellValue,
   getTownBuildingAt,
+  getWeaponShortTag,
+  type ComputedCharacterPath,
+  type ComputedStatEffects,
   type EquipSlot,
   type Facing,
   type InventoryItem,
   type MapConfig,
   type MonsterDef,
+  type PotionId,
   type QuestDef,
+  type SkillDef,
+  type SpecialEffect,
   type StatBlock,
   type StatKey,
   type TownLocationId,
@@ -53,6 +64,13 @@ import {
   type OverworldMonsterInstance,
   type RegionEntrance,
 } from './emberfallRegion';
+import {
+  getQuickSlotKeyEvent,
+  hasNonShiftModifierHeld,
+  isActionHeld,
+  isActionJustPressed,
+  type InputContext,
+} from './keyBindings';
 import { rollMapLoot, rollZoneLoot } from './lootTables';
 import {
   chooseFacingOpen,
@@ -62,6 +80,8 @@ import {
 } from './mapGen';
 import {
   CURRENT_SAVE_VERSION,
+  QUICK_SLOT_COUNT,
+  buildMigratedQuickSlots,
   deserializeFloorStates,
   deserializeOverworldMonsters,
   hasSaveData,
@@ -69,6 +89,7 @@ import {
   normalizeLayoutMode,
   normalizePlayerColorId,
   normalizePlayerSymbol,
+  normalizeQuickSlots,
   parseAndMigrateSaveJson,
   readSaveData,
   serializeFloorStates,
@@ -135,19 +156,25 @@ export interface GuildQuestView {
   rec?: QuestProgressRecord;
 }
 
+export interface SkillTargetCandidate {
+  kind: 'dungeon' | 'overworld';
+  uid: string;
+  name: string;
+  hp: number;
+  maxHp: number;
+  x: number;
+  y: number;
+  facingTo: Facing;
+}
+
+export interface SkillTargetState {
+  skillId: string;
+  targets: SkillTargetCandidate[];
+  cursor: number;
+}
+
 const AUTOSAVE_INTERVAL_SEC = 180;
 const SAVED_BADGE_DURATION_SEC = 2.0;
-
-function hasModifierHeld(input: InputState): boolean {
-  return (
-    input.isCodeHeld('ControlLeft') ||
-    input.isCodeHeld('ControlRight') ||
-    input.isCodeHeld('AltLeft') ||
-    input.isCodeHeld('AltRight') ||
-    input.isCodeHeld('MetaLeft') ||
-    input.isCodeHeld('MetaRight')
-  );
-}
 
 export class CryptOfEchoes2Core {
   public screen: Game2Screen = 'title';
@@ -251,6 +278,10 @@ export class CryptOfEchoes2Core {
   public mapConfirmReset = false;
   public skillMenuOpen = false;
   public skillCursor = 0;
+  public skillMenuNotice = '';
+  public skillTargetState: SkillTargetState | null = null;
+  public quickSlots: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
+  public quickSlotLabels: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
   public debugView = false;
   private debugHoldTimer = 0;
   private debugHoldTriggered = false;
@@ -300,27 +331,78 @@ export class CryptOfEchoes2Core {
     return getPlayerColorSwatch(this.playerColorId).hex;
   }
 
+  public get characterPath(): ComputedCharacterPath {
+    return computeCharacterPath(this.stats);
+  }
+
+  public get statEffects(): ComputedStatEffects {
+    return computeHeroStatEffects(this.stats);
+  }
+
+  public get maxInventoryCapacity(): number {
+    return this.statEffects.maxBagSlots;
+  }
+
+  public get spellPower(): number {
+    return this.statEffects.spellPower;
+  }
+
+  public get hitChance(): number {
+    return this.statEffects.hitChance;
+  }
+
+  public get dodgeChance(): number {
+    return this.statEffects.dodgeChance;
+  }
+
+  public get critChance(): number {
+    return this.statEffects.critChance;
+  }
+
+  public get turnOrderChance(): number {
+    return this.statEffects.turnOrderChance;
+  }
+
+  public get fleeChance(): number {
+    return this.statEffects.fleeChance;
+  }
+
   public get maxHp(): number {
+    const wpnHp = this.equipped.weapon?.hpBonus ?? 0;
     const armHp = this.equipped.armor?.hpBonus ?? 0;
     const chmHp = this.equipped.charm?.hpBonus ?? 0;
-    return GAME2_CONFIG.maxHpFor(this.stats.vit, this.level) + armHp + chmHp;
+    return (
+      GAME2_CONFIG.maxHpFor(this.stats.vit, this.level) +
+      this.characterPath.maxHpBonus +
+      wpnHp +
+      armHp +
+      chmHp
+    );
   }
 
   public get maxEp(): number {
+    const wpnEp = this.equipped.weapon?.epBonus ?? 0;
+    const armEp = this.equipped.armor?.epBonus ?? 0;
     const chmEp = this.equipped.charm?.epBonus ?? 0;
-    return GAME2_CONFIG.maxEpFor(this.stats.ene) + chmEp;
+    return (
+      GAME2_CONFIG.maxEpFor(this.stats.ene) +
+      this.characterPath.maxEpBonus +
+      wpnEp +
+      armEp +
+      chmEp
+    );
   }
 
   public get totalAtk(): number {
     const wAtk = this.equipped.weapon?.atkBonus ?? 0;
     const cAtk = this.equipped.charm?.atkBonus ?? 0;
-    return Math.max(1, this.stats.str + wAtk + cAtk);
+    return Math.max(1, this.statEffects.strAtk + wAtk + cAtk);
   }
 
   public get totalDef(): number {
     const aDef = this.equipped.armor?.defBonus ?? 0;
     const cDef = this.equipped.charm?.defBonus ?? 0;
-    return Math.max(0, Math.floor(this.stats.vit * 0.4) + aDef + cDef);
+    return Math.max(0, this.statEffects.vitDefBonus + aDef + cDef);
   }
 
   public get potionCount(): number {
@@ -373,6 +455,13 @@ export class CryptOfEchoes2Core {
       charm: null,
     };
     this.inventory = createInitialInventory();
+    const qsInit = buildMigratedQuickSlots(this.equipped, this.inventory, this.level);
+    this.quickSlots = qsInit.quickSlots;
+    this.quickSlotLabels = qsInit.quickSlotLabels;
+    this.skillMenuOpen = false;
+    this.skillCursor = 0;
+    this.skillMenuNotice = '';
+    this.skillTargetState = null;
     this.gold = GAME2_CONFIG.starterGold;
     this.hp = this.maxHp;
     this.ep = this.maxEp;
@@ -458,6 +547,8 @@ export class CryptOfEchoes2Core {
         charm: this.equipped.charm ? { ...this.equipped.charm } : null,
       },
       inventory: this.inventory.map((it) => ({ ...it })),
+      quickSlots: [...this.quickSlots],
+      quickSlotLabels: [...this.quickSlotLabels],
       activeQuests: this.activeQuests.map((q) => ({ ...q })),
       completedQuestIds: [...this.completedQuestIds],
       defeatedBossMapIds: [...this.defeatedBossMapIds],
@@ -540,6 +631,18 @@ export class CryptOfEchoes2Core {
       charm: data.equipped?.charm ? { ...data.equipped.charm } : null,
     };
     this.inventory = Array.isArray(data.inventory) ? data.inventory.map((it) => ({ ...it })) : [];
+    const qsNorm = normalizeQuickSlots(
+      data.quickSlots,
+      data.quickSlotLabels,
+      this.equipped,
+      this.inventory,
+      this.level
+    );
+    this.quickSlots = qsNorm.quickSlots;
+    this.quickSlotLabels = qsNorm.quickSlotLabels;
+    this.skillMenuOpen = false;
+    this.skillMenuNotice = '';
+    this.skillTargetState = null;
     this.gold = Math.max(0, data.gold ?? 0);
     this.hp = Math.max(1, Math.min(this.maxHp, data.hp ?? this.maxHp));
     this.ep = Math.max(0, Math.min(this.maxEp, data.ep ?? this.maxEp));
@@ -762,6 +865,17 @@ export class CryptOfEchoes2Core {
       return true;
     }
     if (this.screen === 'town') {
+      if (this.skillTargetState) {
+        this.skillTargetState = null;
+        this.queueSound('menuMove');
+        return true;
+      }
+      if (this.skillMenuOpen) {
+        this.skillMenuOpen = false;
+        this.skillMenuNotice = '';
+        this.queueSound('menuMove');
+        return true;
+      }
       if (this.regionEntrancePrompt) {
         this.regionEntrancePrompt = null;
         this.queueSound('menuMove');
@@ -775,8 +889,14 @@ export class CryptOfEchoes2Core {
       return true;
     }
     if (this.screen === 'dungeon') {
+      if (this.skillTargetState) {
+        this.skillTargetState = null;
+        this.queueSound('menuMove');
+        return true;
+      }
       if (this.skillMenuOpen) {
         this.skillMenuOpen = false;
+        this.skillMenuNotice = '';
         this.queueSound('menuMove');
         return true;
       }
@@ -829,11 +949,11 @@ export class CryptOfEchoes2Core {
     if (this.walkCooldown > 0) {
       this.walkCooldown = Math.max(0, this.walkCooldown - dt);
     }
-    if (!input.isHeld('up') && !input.has('up')) {
+    if (!isActionHeld(input, 'EXPLORE', 'moveForward') && !isActionJustPressed(input, 'EXPLORE', 'moveForward')) {
       this.wasForwardHeld = false;
     }
 
-    if (input.isCodeHeld('KeyH') && !hasModifierHeld(input)) {
+    if (input.isCodeHeld('KeyH') && !hasNonShiftModifierHeld(input)) {
       this.debugHoldTimer += dt;
       if (this.debugHoldTimer >= 2.0 && !this.debugHoldTriggered) {
         this.debugView = !this.debugView;
@@ -918,7 +1038,10 @@ export class CryptOfEchoes2Core {
         this.updateCharCreate(input);
         return;
       case 'intro':
-        if (input.anyKeyJustPressed || input.has('confirm')) {
+        if (
+          isActionJustPressed(input, 'DIALOGUE', 'confirm') ||
+          (!hasNonShiftModifierHeld(input) && input.anyKeyJustPressed)
+        ) {
           this.screen = 'town';
           this.returnScreen = 'town';
           this.markOverworldExploredAroundHero();
@@ -927,29 +1050,19 @@ export class CryptOfEchoes2Core {
         }
         return;
       case 'helpScreen':
-        if (
-          input.has('confirm') ||
-          input.has('cancel') ||
-          input.wasCodeJustPressed('KeyH') ||
-          input.wasCodeJustPressed('Escape')
-        ) {
+        if (isActionJustPressed(input, 'HELP', 'closeHelp')) {
           this.screen = this.returnScreen;
           this.queueSound('menuMove');
         }
         return;
       case 'fullMap':
-        if (
-          input.wasCodeJustPressed('Tab') ||
-          input.has('cancel') ||
-          input.has('confirm') ||
-          input.wasCodeJustPressed('Escape')
-        ) {
+        if (isActionJustPressed(input, 'FULL_MAP', 'closeFullMap')) {
           this.screen = this.returnScreen;
           this.queueSound('menuMove');
-        } else if (this.activeQuests.length > 1 && input.has('left')) {
+        } else if (this.activeQuests.length > 1 && isActionJustPressed(input, 'FULL_MAP', 'prevQuest')) {
           this.cycleFocusedQuest(-1);
           this.queueSound('menuMove');
-        } else if (this.activeQuests.length > 1 && input.has('right')) {
+        } else if (this.activeQuests.length > 1 && isActionJustPressed(input, 'FULL_MAP', 'nextQuest')) {
           this.cycleFocusedQuest(1);
           this.queueSound('menuMove');
         }
@@ -967,7 +1080,10 @@ export class CryptOfEchoes2Core {
         this.updateMapSelect(input);
         return;
       case 'deathScreen':
-        if (input.has('confirm') || input.wasCodeJustPressed('Enter')) {
+        if (
+          isActionJustPressed(input, 'DIALOGUE', 'confirm') ||
+          isActionJustPressed(input, 'DIALOGUE', 'cancel')
+        ) {
           this.reviveInTown();
         }
         return;
@@ -984,12 +1100,12 @@ export class CryptOfEchoes2Core {
   }
 
   private updateTitle(input: InputState): void {
-    if (input.wasCodeJustPressed('KeyV') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, 'TITLE', 'toggleLayout')) {
       this.layoutMode = this.layoutMode === 'mapMain' ? 'viewMain' : 'mapMain';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyH') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, 'TITLE', 'openHelp')) {
       this.returnScreen = 'town';
       this.screen = 'helpScreen';
       this.queueSound('select');
@@ -997,13 +1113,13 @@ export class CryptOfEchoes2Core {
     }
 
     const optCount = this.saveExists ? 3 : 2;
-    if (input.has('up')) {
+    if (isActionJustPressed(input, 'TITLE', 'selectPrev')) {
       this.titleCursor = (this.titleCursor + optCount - 1) % optCount;
       this.queueSound('menuMove');
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, 'TITLE', 'selectNext')) {
       this.titleCursor = (this.titleCursor + 1) % optCount;
       this.queueSound('menuMove');
-    } else if (input.has('confirm')) {
+    } else if (isActionJustPressed(input, 'TITLE', 'confirm')) {
       this.queueSound('select');
       if (this.saveExists) {
         if (this.titleCursor === 0) {
@@ -1028,31 +1144,31 @@ export class CryptOfEchoes2Core {
   }
 
   private updateCharCreate(input: InputState): void {
-    if (input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'CHAR_CREATE', 'cancel')) {
       this.handleEscapePressed();
       return;
     }
 
-    if (input.wasCodeJustPressed('Tab') || input.wasCodeJustPressed('ArrowDown')) {
+    if (isActionJustPressed(input, 'CHAR_CREATE', 'nextField')) {
       this.charCreateField = ((this.charCreateField + 1) % 4) as 0 | 1 | 2 | 3;
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('ArrowUp')) {
+    if (isActionJustPressed(input, 'CHAR_CREATE', 'prevField')) {
       this.charCreateField = ((this.charCreateField + 3) % 4) as 0 | 1 | 2 | 3;
       this.queueSound('menuMove');
       return;
     }
 
     if (this.charCreateField === 0) {
-      if (input.wasCodeJustPressed('Backspace')) {
+      if (isActionJustPressed(input, 'CHAR_CREATE', 'backspace')) {
         if (this.charCreateNameDraft.length > 0) {
           this.charCreateNameDraft = this.charCreateNameDraft.slice(0, -1);
           this.queueSound('turn');
         }
         return;
       }
-      if (input.wasCodeJustPressed('Enter') || input.wasCodeJustPressed('NumpadEnter')) {
+      if (isActionJustPressed(input, 'CHAR_CREATE', 'confirmField')) {
         if (!this.charCreateNameDraft.trim()) {
           this.charCreateNameDraft = 'HERO';
         }
@@ -1061,6 +1177,7 @@ export class CryptOfEchoes2Core {
         return;
       }
 
+      if (hasNonShiftModifierHeld(input)) return;
       const shift = input.isCodeHeld('ShiftLeft') || input.isCodeHeld('ShiftRight');
       for (const code of input.justPressedCodes) {
         if (this.charCreateNameDraft.length >= 12) break;
@@ -1086,14 +1203,14 @@ export class CryptOfEchoes2Core {
     }
 
     if (this.charCreateField === 1) {
-      if (input.wasCodeJustPressed('ArrowLeft') || input.wasCodeJustPressed('KeyA')) {
+      if (isActionJustPressed(input, 'CHAR_CREATE', 'prevChoice')) {
         this.charCreateSymbolIdx =
           (this.charCreateSymbolIdx + PLAYER_SYMBOLS.length - 1) % PLAYER_SYMBOLS.length;
         this.queueSound('menuMove');
-      } else if (input.wasCodeJustPressed('ArrowRight') || input.wasCodeJustPressed('KeyD')) {
+      } else if (isActionJustPressed(input, 'CHAR_CREATE', 'nextChoice')) {
         this.charCreateSymbolIdx = (this.charCreateSymbolIdx + 1) % PLAYER_SYMBOLS.length;
         this.queueSound('menuMove');
-      } else if (input.wasCodeJustPressed('Enter') || input.wasCodeJustPressed('NumpadEnter')) {
+      } else if (isActionJustPressed(input, 'CHAR_CREATE', 'confirmField')) {
         this.charCreateField = 2;
         this.queueSound('select');
       }
@@ -1101,21 +1218,21 @@ export class CryptOfEchoes2Core {
     }
 
     if (this.charCreateField === 2) {
-      if (input.wasCodeJustPressed('ArrowLeft') || input.wasCodeJustPressed('KeyA')) {
+      if (isActionJustPressed(input, 'CHAR_CREATE', 'prevChoice')) {
         this.charCreateColorIdx =
           (this.charCreateColorIdx + PLAYER_COLOR_SWATCHES.length - 1) % PLAYER_COLOR_SWATCHES.length;
         this.queueSound('menuMove');
-      } else if (input.wasCodeJustPressed('ArrowRight') || input.wasCodeJustPressed('KeyD')) {
+      } else if (isActionJustPressed(input, 'CHAR_CREATE', 'nextChoice')) {
         this.charCreateColorIdx = (this.charCreateColorIdx + 1) % PLAYER_COLOR_SWATCHES.length;
         this.queueSound('menuMove');
-      } else if (input.wasCodeJustPressed('Enter') || input.wasCodeJustPressed('NumpadEnter')) {
+      } else if (isActionJustPressed(input, 'CHAR_CREATE', 'confirmField')) {
         this.charCreateField = 3;
         this.queueSound('select');
       }
       return;
     }
 
-    if (input.has('confirm') || input.wasCodeJustPressed('Enter')) {
+    if (isActionJustPressed(input, 'CHAR_CREATE', 'confirmField')) {
       this.heroName = (this.charCreateNameDraft.trim() || 'HERO').slice(0, 12);
       this.playerSymbol = PLAYER_SYMBOLS[this.charCreateSymbolIdx] ?? DEFAULT_PLAYER_SYMBOL;
       this.playerColorId = PLAYER_COLOR_SWATCHES[this.charCreateColorIdx]?.id ?? DEFAULT_PLAYER_COLOR_ID;
@@ -1137,7 +1254,7 @@ export class CryptOfEchoes2Core {
   }
 
   private updateCharScreen(input: InputState): void {
-    if (input.has('cancel') || input.wasCodeJustPressed('KeyC') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'CHARACTER', 'closeChar')) {
       this.pendingStats = { str: 0, agi: 0, vit: 0, ene: 0 };
       this.screen = this.returnScreen;
       this.queueSound('menuMove');
@@ -1145,17 +1262,13 @@ export class CryptOfEchoes2Core {
     }
 
     const keys: StatKey[] = ['str', 'agi', 'vit', 'ene'];
-    if (input.has('up')) {
+    if (isActionJustPressed(input, 'CHARACTER', 'selectPrev')) {
       this.charCursor = (this.charCursor + 3) % 4;
       this.queueSound('menuMove');
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, 'CHARACTER', 'selectNext')) {
       this.charCursor = (this.charCursor + 1) % 4;
       this.queueSound('menuMove');
-    } else if (
-      input.has('right') ||
-      input.wasCodeJustPressed('Equal') ||
-      input.wasCodeJustPressed('NumpadAdd')
-    ) {
+    } else if (isActionJustPressed(input, 'CHARACTER', 'increaseStat')) {
       const pendingTotal =
         this.pendingStats.str + this.pendingStats.agi + this.pendingStats.vit + this.pendingStats.ene;
       if (this.unspentPoints - pendingTotal > 0) {
@@ -1165,20 +1278,17 @@ export class CryptOfEchoes2Core {
       } else {
         this.queueSound('blocked');
       }
-    } else if (
-      input.has('left') ||
-      input.wasCodeJustPressed('Minus') ||
-      input.wasCodeJustPressed('NumpadSubtract')
-    ) {
+    } else if (isActionJustPressed(input, 'CHARACTER', 'decreaseStat')) {
       const k = keys[this.charCursor]!;
       if (this.pendingStats[k] > 0) {
         this.pendingStats[k]--;
         this.queueSound('menuMove');
       }
-    } else if (input.has('confirm')) {
+    } else if (isActionJustPressed(input, 'CHARACTER', 'confirmStats')) {
       const pendingTotal =
         this.pendingStats.str + this.pendingStats.agi + this.pendingStats.vit + this.pendingStats.ene;
       if (pendingTotal > 0) {
+        const prevPathTitle = this.characterPath.fullTitle;
         const prevMaxHp = this.maxHp;
         const prevMaxEp = this.maxEp;
         this.stats.str += this.pendingStats.str;
@@ -1189,7 +1299,12 @@ export class CryptOfEchoes2Core {
         this.pendingStats = { str: 0, agi: 0, vit: 0, ene: 0 };
         this.hp = Math.min(this.maxHp, this.hp + Math.max(0, this.maxHp - prevMaxHp));
         this.ep = Math.min(this.maxEp, this.ep + Math.max(0, this.maxEp - prevMaxEp));
-        this.addLog('Attributes updated.');
+        const nextPathTitle = this.characterPath.fullTitle;
+        if (nextPathTitle !== prevPathTitle) {
+          this.addLog(`Attributes updated. Path: ${nextPathTitle}!`);
+        } else {
+          this.addLog('Attributes updated.');
+        }
         this.autosave(true);
         this.queueSound('select');
       } else {
@@ -1199,29 +1314,82 @@ export class CryptOfEchoes2Core {
     }
   }
 
+  private getSelectedInventoryItem(): InventoryItem | null {
+    if (this.invFocus === 'bag') {
+      return this.inventory[this.invCursor] ?? null;
+    }
+    const slot = (['weapon', 'armor', 'charm'] as const)[this.invEquipCursor]!;
+    return this.equipped[slot];
+  }
+
   private updateInvScreen(input: InputState): void {
-    if (input.has('cancel') || input.wasCodeJustPressed('KeyI') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'INVENTORY', 'closeInv')) {
       this.screen = this.returnScreen;
       this.queueSound('menuMove');
       return;
     }
 
-    if (input.wasCodeJustPressed('Tab')) {
+    if (isActionJustPressed(input, 'INVENTORY', 'toggleFocus')) {
       this.invFocus = this.invFocus === 'bag' ? 'equipped' : 'bag';
       this.queueSound('menuMove');
       return;
     }
 
+    const qsEvent = getQuickSlotKeyEvent(input);
+    if (qsEvent && qsEvent.shift) {
+      const selected = this.getSelectedInventoryItem();
+      if (!selected) {
+        this.queueSound('blocked');
+        return;
+      }
+      if (selected.kind === 'gear' && selected.slot === 'weapon') {
+        this.assignQuickSlotWeapon(qsEvent.slotIndex, selected);
+      } else if (selected.kind === 'potion') {
+        this.assignQuickSlotPotion(qsEvent.slotIndex, selected);
+      } else {
+        const msg =
+          qsEvent.slotIndex <= 2
+            ? 'SLOTS 1-3 ARE FOR WEAPONS'
+            : qsEvent.slotIndex <= 4
+              ? 'SLOTS 4-5 ARE FOR POTIONS'
+              : 'SLOTS 6-9 ARE FOR SKILLS';
+        this.addLog(msg);
+        this.queueSound('blocked');
+      }
+      return;
+    }
+
+    if (isActionJustPressed(input, 'INVENTORY', 'clearQuickSlot')) {
+      const selected = this.getSelectedInventoryItem();
+      if (selected) {
+        if (selected.kind === 'gear' && selected.slot === 'weapon') {
+          const idx = this.quickSlots.findIndex((v, i) => i <= 2 && v === selected.uid);
+          if (idx >= 0) {
+            this.clearQuickSlot(idx);
+            return;
+          }
+        } else if (selected.kind === 'potion') {
+          const idx = this.quickSlots.findIndex((v, i) => i >= 3 && i <= 4 && v === selected.potionId);
+          if (idx >= 0) {
+            this.clearQuickSlot(idx);
+            return;
+          }
+        }
+      }
+      this.queueSound('blocked');
+      return;
+    }
+
     if (this.invFocus === 'bag') {
-      if (input.has('up') && this.inventory.length > 0) {
+      if (isActionJustPressed(input, 'INVENTORY', 'selectPrev') && this.inventory.length > 0) {
         this.invCursor = (this.invCursor + this.inventory.length - 1) % this.inventory.length;
         this.queueSound('menuMove');
-      } else if (input.has('down') && this.inventory.length > 0) {
+      } else if (isActionJustPressed(input, 'INVENTORY', 'selectNext') && this.inventory.length > 0) {
         this.invCursor = (this.invCursor + 1) % this.inventory.length;
         this.queueSound('menuMove');
-      } else if (input.has('confirm') && this.inventory.length > 0) {
+      } else if (isActionJustPressed(input, 'INVENTORY', 'useOrEquip') && this.inventory.length > 0) {
         this.useOrEquipInventoryItem(this.invCursor);
-      } else if (input.wasCodeJustPressed('KeyD') && this.inventory.length > 0) {
+      } else if (isActionJustPressed(input, 'INVENTORY', 'dropItem') && this.inventory.length > 0) {
         const dropped = this.inventory.splice(this.invCursor, 1)[0];
         if (dropped) {
           this.addLog(`Dropped ${dropped.name}.`);
@@ -1229,7 +1397,7 @@ export class CryptOfEchoes2Core {
         }
         this.invCursor = Math.max(0, Math.min(this.invCursor, this.inventory.length - 1));
       } else if (
-        input.wasCodeJustPressed('KeyS') &&
+        isActionJustPressed(input, 'INVENTORY', 'sellItem') &&
         this.returnScreen === 'town' &&
         this.inventory.length > 0
       ) {
@@ -1243,16 +1411,16 @@ export class CryptOfEchoes2Core {
         this.invCursor = Math.max(0, Math.min(this.invCursor, this.inventory.length - 1));
       }
     } else {
-      if (input.has('up')) {
+      if (isActionJustPressed(input, 'INVENTORY', 'selectPrev')) {
         this.invEquipCursor = (this.invEquipCursor + 2) % 3;
         this.queueSound('menuMove');
-      } else if (input.has('down')) {
+      } else if (isActionJustPressed(input, 'INVENTORY', 'selectNext')) {
         this.invEquipCursor = (this.invEquipCursor + 1) % 3;
         this.queueSound('menuMove');
-      } else if (input.has('confirm')) {
+      } else if (isActionJustPressed(input, 'INVENTORY', 'useOrEquip')) {
         const slot = (['weapon', 'armor', 'charm'] as const)[this.invEquipCursor]!;
         const cur = this.equipped[slot];
-        if (cur && this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+        if (cur && this.inventory.length < this.maxInventoryCapacity) {
           this.equipped[slot] = null;
           this.inventory.push(cur);
           this.hp = Math.min(this.hp, this.maxHp);
@@ -1299,8 +1467,9 @@ export class CryptOfEchoes2Core {
       return true;
     }
 
-    if (this.level < item.reqLevel || this.stats.str < item.reqStr) {
-      this.addLog(`Requires LV ${item.reqLevel} & STR ${item.reqStr}.`);
+    const cmp = compareGearItem(item, this.equipped, this.stats, this.level);
+    if (!cmp.canEquip) {
+      this.addLog(formatMissingRequirementText(cmp.missingReqs) + '.');
       this.queueSound('blocked');
       return false;
     }
@@ -1321,23 +1490,18 @@ export class CryptOfEchoes2Core {
   }
 
   private updateJournalScreen(input: InputState): void {
-    if (
-      input.has('cancel') ||
-      input.has('confirm') ||
-      input.wasCodeJustPressed('KeyJ') ||
-      input.wasCodeJustPressed('Escape')
-    ) {
+    if (isActionJustPressed(input, 'JOURNAL', 'closeJournal')) {
       this.screen = this.returnScreen;
       this.queueSound('menuMove');
       return;
     }
     if (this.activeQuests.length > 0) {
-      if (input.has('up')) {
+      if (isActionJustPressed(input, 'JOURNAL', 'selectPrev')) {
         this.journalCursor =
           (this.journalCursor + this.activeQuests.length - 1) % this.activeQuests.length;
         this.focusedQuestId = this.activeQuests[this.journalCursor]?.questId ?? null;
         this.queueSound('menuMove');
-      } else if (input.has('down')) {
+      } else if (isActionJustPressed(input, 'JOURNAL', 'selectNext')) {
         this.journalCursor = (this.journalCursor + 1) % this.activeQuests.length;
         this.focusedQuestId = this.activeQuests[this.journalCursor]?.questId ?? null;
         this.queueSound('menuMove');
@@ -1347,15 +1511,12 @@ export class CryptOfEchoes2Core {
 
   private updateMapSelect(input: InputState): void {
     if (this.mapConfirmReset) {
-      if (
-        input.wasCodeJustPressed('Escape') ||
-        input.wasCodeJustPressed('KeyN')
-      ) {
+      if (isActionJustPressed(input, 'DIALOGUE', 'cancel')) {
         this.mapConfirmReset = false;
         this.queueSound('menuMove');
         return;
       }
-      if (input.has('confirm') || input.wasCodeJustPressed('KeyY')) {
+      if (isActionJustPressed(input, 'DIALOGUE', 'confirm')) {
         this.mapConfirmReset = false;
         const mapIdx = this.mapCursor - 1;
         if (mapIdx >= 0 && mapIdx < MAPS_CONFIG.length) {
@@ -1367,32 +1528,32 @@ export class CryptOfEchoes2Core {
     }
 
     if (this.mapConfirmLeave) {
-      if (input.wasCodeJustPressed('Escape') || input.wasCodeJustPressed('KeyN')) {
+      if (isActionJustPressed(input, 'DIALOGUE', 'cancel')) {
         this.mapConfirmLeave = false;
         this.queueSound('menuMove');
         return;
       }
-      if (input.has('confirm') || input.wasCodeJustPressed('KeyY')) {
+      if (isActionJustPressed(input, 'DIALOGUE', 'confirm')) {
         this.mapConfirmLeave = false;
         this.travelToMapCursor();
       }
       return;
     }
 
-    if (input.has('cancel') || input.wasCodeJustPressed('KeyM') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'MAP_SELECTOR', 'closeMapSelect')) {
       this.screen = this.returnScreen;
       this.queueSound('menuMove');
       return;
     }
 
     const total = MAPS_CONFIG.length + 1;
-    if (input.has('up')) {
+    if (isActionJustPressed(input, 'MAP_SELECTOR', 'selectPrev')) {
       this.mapCursor = (this.mapCursor + total - 1) % total;
       this.queueSound('menuMove');
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, 'MAP_SELECTOR', 'selectNext')) {
       this.mapCursor = (this.mapCursor + 1) % total;
       this.queueSound('menuMove');
-    } else if (input.wasCodeJustPressed('KeyR') && this.mapCursor > 0) {
+    } else if (isActionJustPressed(input, 'MAP_SELECTOR', 'resetRealm') && this.mapCursor > 0) {
       const m = MAPS_CONFIG[this.mapCursor - 1];
       if (m && this.isMapUnlocked(m)) {
         this.mapConfirmReset = true;
@@ -1400,7 +1561,7 @@ export class CryptOfEchoes2Core {
       } else {
         this.queueSound('blocked');
       }
-    } else if (input.has('confirm')) {
+    } else if (isActionJustPressed(input, 'MAP_SELECTOR', 'travel')) {
       if (this.mapCursor > 0) {
         const m = MAPS_CONFIG[this.mapCursor - 1];
         if (!m || !this.isMapUnlocked(m)) {
@@ -1430,34 +1591,22 @@ export class CryptOfEchoes2Core {
   }
 
   private updateSaveMenu(input: InputState): void {
-    if (hasModifierHeld(input)) {
-      return;
-    }
-
-    if (input.wasCodeJustPressed('Escape')) {
-      if (this.importExportMode !== 'none') {
-        this.importExportMode = 'none';
-        this.saveMenuNotice = '';
-        this.queueSound('menuMove');
-      } else {
-        this.screen = this.returnScreen;
-        this.queueSound('menuMove');
-      }
+    if (hasNonShiftModifierHeld(input)) {
       return;
     }
 
     if (this.importExportMode === 'export') {
-      if (input.wasCodeJustPressed('Backspace')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'cancel') || isActionJustPressed(input, 'LOAD_SAVE', 'backOrDelete')) {
         this.importExportMode = 'none';
         this.saveMenuNotice = '';
         this.queueSound('menuMove');
         return;
       }
-      if (input.wasCodeJustPressed('KeyC')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'copyExport')) {
         this.copySaveToClipboard();
         return;
       }
-      if (input.wasCodeJustPressed('KeyD') || input.has('confirm')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'confirm')) {
         this.triggerExportFileDownload();
         return;
       }
@@ -1465,7 +1614,13 @@ export class CryptOfEchoes2Core {
     }
 
     if (this.importExportMode === 'import') {
-      if (input.wasCodeJustPressed('Backspace')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'cancel')) {
+        this.importExportMode = 'none';
+        this.saveMenuNotice = '';
+        this.queueSound('menuMove');
+        return;
+      }
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'backOrDelete')) {
         if (this.importExportText.length > 0) {
           this.importExportText = this.importExportText.slice(0, -1);
           this.queueSound('turn');
@@ -1476,15 +1631,15 @@ export class CryptOfEchoes2Core {
         }
         return;
       }
-      if (input.wasCodeJustPressed('KeyF')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'pickFile')) {
         this.triggerImportFilePicker();
         return;
       }
-      if (input.wasCodeJustPressed('KeyV')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'pasteClipboard')) {
         this.pasteSaveFromClipboard();
         return;
       }
-      if (input.wasCodeJustPressed('Enter') || input.wasCodeJustPressed('NumpadEnter')) {
+      if (isActionJustPressed(input, 'LOAD_SAVE', 'confirm')) {
         this.importSaveFromString(this.importExportText);
         return;
       }
@@ -1518,6 +1673,12 @@ export class CryptOfEchoes2Core {
           addChar(shift ? '_' : '-');
         }
       }
+      return;
+    }
+
+    if (isActionJustPressed(input, 'PAUSE', 'resume')) {
+      this.screen = this.returnScreen;
+      this.queueSound('menuMove');
       return;
     }
 
@@ -1559,34 +1720,13 @@ export class CryptOfEchoes2Core {
       }
     };
 
-    if (input.has('up')) {
+    if (isActionJustPressed(input, 'PAUSE', 'selectPrev')) {
       this.saveMenuCursor = (this.saveMenuCursor + optCount - 1) % optCount;
       this.queueSound('menuMove');
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, 'PAUSE', 'selectNext')) {
       this.saveMenuCursor = (this.saveMenuCursor + 1) % optCount;
       this.queueSound('menuMove');
-    } else if (input.wasCodeJustPressed('Digit1') || input.wasCodeJustPressed('Numpad1')) {
-      this.saveMenuCursor = 0;
-      execOption(0);
-    } else if (input.wasCodeJustPressed('Digit2') || input.wasCodeJustPressed('Numpad2')) {
-      this.saveMenuCursor = 1;
-      execOption(1);
-    } else if (input.wasCodeJustPressed('Digit3') || input.wasCodeJustPressed('Numpad3')) {
-      this.saveMenuCursor = 2;
-      execOption(2);
-    } else if (input.wasCodeJustPressed('Digit4') || input.wasCodeJustPressed('Numpad4')) {
-      this.saveMenuCursor = 3;
-      execOption(3);
-    } else if (input.wasCodeJustPressed('Digit5') || input.wasCodeJustPressed('Numpad5')) {
-      this.saveMenuCursor = 4;
-      execOption(4);
-    } else if (input.wasCodeJustPressed('Digit6') || input.wasCodeJustPressed('Numpad6')) {
-      this.saveMenuCursor = 5;
-      execOption(5);
-    } else if (input.wasCodeJustPressed('Digit7') || input.wasCodeJustPressed('Numpad7')) {
-      this.saveMenuCursor = 6;
-      execOption(6);
-    } else if (input.has('confirm')) {
+    } else if (isActionJustPressed(input, 'PAUSE', 'confirm')) {
       execOption(this.saveMenuCursor);
     }
   }
@@ -1722,12 +1862,22 @@ export class CryptOfEchoes2Core {
       return;
     }
 
+    if (this.skillTargetState) {
+      this.updateSkillTargetPicker(input);
+      return;
+    }
+
+    if (this.skillMenuOpen) {
+      this.updateSkillMenu(input);
+      return;
+    }
+
     if (this.regionEntrancePrompt) {
-      if (input.wasCodeJustPressed('KeyY') || input.has('confirm')) {
+      if (isActionJustPressed(input, 'DIALOGUE', 'confirm')) {
         const ent = this.regionEntrancePrompt.entrance;
         this.regionEntrancePrompt = null;
         this.enterRegionEntrance(ent);
-      } else if (input.wasCodeJustPressed('KeyN') || input.has('cancel') || input.wasCodeJustPressed('Escape')) {
+      } else if (isActionJustPressed(input, 'DIALOGUE', 'cancel')) {
         const ent = this.regionEntrancePrompt.entrance;
         this.regionEntrancePrompt = null;
         this.townPos = {
@@ -1740,19 +1890,21 @@ export class CryptOfEchoes2Core {
       return;
     }
 
+    const ctx: InputContext = this.isInActiveFight() ? 'BATTLE' : 'EXPLORE';
+
     // Shortcuts
-    if (input.wasCodeJustPressed('KeyV') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'toggleLayout')) {
       this.layoutMode = this.layoutMode === 'mapMain' ? 'viewMain' : 'mapMain';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('Tab') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openFullMap')) {
       this.returnScreen = 'town';
       this.screen = 'fullMap';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyC') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openChar')) {
       this.returnScreen = 'town';
       this.charCursor = 0;
       this.pendingStats = { str: 0, agi: 0, vit: 0, ene: 0 };
@@ -1760,7 +1912,7 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyI') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openInv')) {
       this.returnScreen = 'town';
       this.invFocus = 'bag';
       this.invCursor = Math.max(0, Math.min(this.invCursor, Math.max(0, this.inventory.length - 1)));
@@ -1768,14 +1920,14 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyJ') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openJournal')) {
       this.returnScreen = 'town';
       this.journalCursor = 0;
       this.screen = 'journalScreen';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyM') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openMapSelect')) {
       this.returnScreen = 'town';
       this.mapCursor = 0;
       this.mapConfirmLeave = false;
@@ -1784,32 +1936,48 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyH') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openHelp')) {
       this.returnScreen = 'town';
       this.debugHoldOpenedHelp = true;
       this.screen = 'helpScreen';
       this.queueSound('menuMove');
       return;
     }
-    if (input.has('num1')) {
-      this.drinkFirstHealPotion();
+    if (isActionJustPressed(input, ctx, 'openSkills')) {
+      this.skillMenuOpen = true;
+      this.skillCursor = 0;
+      this.skillMenuNotice = '';
+      this.queueSound('menuMove');
+      return;
+    }
+    if (isActionJustPressed(input, ctx, 'flee')) {
+      if (!isInsideEmberfallTown(this.townPos.x, this.townPos.y)) {
+        this.attemptOverworldFlee();
+      }
       return;
     }
 
-    const forwardActive = input.has('up') || input.isHeld('up');
-    if (input.has('left')) {
+    const qsEvent = getQuickSlotKeyEvent(input);
+    if (qsEvent && !qsEvent.shift) {
+      this.useQuickSlot(qsEvent.slotIndex);
+      return;
+    }
+
+    const forwardActive =
+      isActionJustPressed(input, ctx, 'moveForward') || isActionHeld(input, ctx, 'moveForward');
+    if (isActionJustPressed(input, ctx, 'turnLeft')) {
       this.townPos.facing = ((this.townPos.facing + 3) % 4) as Facing;
       this.transition = { active: true, kind: 'turnLeft', progress: 0 };
       this.queueSound('turn');
       if (!forwardActive) return;
-    } else if (input.has('right')) {
+    } else if (isActionJustPressed(input, ctx, 'turnRight')) {
       this.townPos.facing = ((this.townPos.facing + 1) % 4) as Facing;
       this.transition = { active: true, kind: 'turnRight', progress: 0 };
       this.queueSound('turn');
       if (!forwardActive) return;
     }
 
-    if (input.wasCodeJustPressed('Space')) {
+    if (isActionJustPressed(input, ctx, 'attack')) {
       const fx = this.townPos.x + DX[this.townPos.facing]!;
       const fy = this.townPos.y + DY[this.townPos.facing]!;
       const foe = this.overworldMonsterAtTownPos(fx, fy);
@@ -1819,7 +1987,7 @@ export class CryptOfEchoes2Core {
       }
     }
 
-    if (input.has('confirm')) {
+    if (isActionJustPressed(input, ctx, 'interact')) {
       const fx = this.townPos.x + DX[this.townPos.facing]!;
       const fy = this.townPos.y + DY[this.townPos.facing]!;
       const foe = this.overworldMonsterAtTownPos(fx, fy);
@@ -1833,8 +2001,8 @@ export class CryptOfEchoes2Core {
 
     let stepDir: Facing | null = null;
     let transKind: TransitionState['kind'] = 'forward';
-    const upPressed = input.has('up');
-    const upHeld = input.isHeld('up');
+    const upPressed = isActionJustPressed(input, ctx, 'moveForward');
+    const upHeld = isActionHeld(input, ctx, 'moveForward');
     const freshTapOutsideForest = upPressed && !this.wasForwardHeld && !this.forwardCooldownInForest;
     if (upPressed || upHeld) {
       this.wasForwardHeld = true;
@@ -1842,13 +2010,13 @@ export class CryptOfEchoes2Core {
         stepDir = this.townPos.facing;
         transKind = 'forward';
       }
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, ctx, 'moveBack')) {
       stepDir = ((this.townPos.facing + 2) % 4) as Facing;
       transKind = 'back';
-    } else if (input.has('strafeLeft')) {
+    } else if (isActionJustPressed(input, ctx, 'strafeLeft')) {
       stepDir = ((this.townPos.facing + 3) % 4) as Facing;
       transKind = 'strafeLeft';
-    } else if (input.has('strafeRight')) {
+    } else if (isActionJustPressed(input, ctx, 'strafeRight')) {
       stepDir = ((this.townPos.facing + 1) % 4) as Facing;
       transKind = 'strafeRight';
     }
@@ -1958,6 +2126,7 @@ export class CryptOfEchoes2Core {
     }
 
     if (!nowInTown) {
+      this.applyPlayerStepTick();
       this.stepOverworldMonsters();
     }
   }
@@ -2184,21 +2353,24 @@ export class CryptOfEchoes2Core {
     }
   }
 
-  private attackOverworldMonster(foe: OverworldMonsterInstance): void {
+  private attackOverworldMonster(
+    foe: OverworldMonsterInstance,
+    dmgMult = 1,
+    flatBonus = 0
+  ): void {
     foe.awake = true;
-    const hitChance = Math.max(
-      GAME2_CONFIG.minHitChance,
-      Math.min(GAME2_CONFIG.maxHitChance, GAME2_CONFIG.baseHitChance + this.stats.agi * GAME2_CONFIG.agilityHitBonusPerPoint)
-    );
-    if (Math.random() > hitChance) {
+    if (Math.random() > this.hitChance) {
       this.addLog(`Missed ${foe.def.name}!`);
       this.queueSound('blocked');
       this.stepOverworldMonsters();
       return;
     }
 
-    const crit = Math.random() < GAME2_CONFIG.baseCritChance + this.stats.agi * GAME2_CONFIG.agilityCritPerPoint;
-    let dmg = Math.max(1, this.totalAtk - Math.floor(foe.def.def * 0.5));
+    const crit = Math.random() < this.critChance;
+    let dmg = Math.max(
+      1,
+      Math.round((this.totalAtk + flatBonus - Math.floor(foe.def.def * 0.5)) * dmgMult)
+    );
     if (crit) dmg = Math.max(2, Math.round(dmg * GAME2_CONFIG.critMultiplier));
 
     foe.hp = Math.max(0, foe.hp - dmg);
@@ -2207,6 +2379,7 @@ export class CryptOfEchoes2Core {
     this.queueSound('hit');
     this.addLog(`${crit ? 'CRIT! ' : ''}Hit ${foe.def.name} for ${dmg}.`);
 
+    let swiftTurnOrder = false;
     if (foe.hp <= 0) {
       foe.dead = true;
       foe.deadAt = Date.now();
@@ -2230,7 +2403,7 @@ export class CryptOfEchoes2Core {
       this.townNotice = `Defeated ${foe.def.name}!`;
       this.advanceQuestProgress(foe.def.isBoss ? 'boss' : 'kill', foe.def.id, 1);
 
-      if (Math.random() < 0.45 && this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+      if (Math.random() < 0.45 && this.inventory.length < this.maxInventoryCapacity) {
         const drop = rollZoneLoot(foe.zone, this.level);
         this.inventory.push(drop);
         this.addLog(`Looted ${drop.name}!`);
@@ -2241,9 +2414,31 @@ export class CryptOfEchoes2Core {
 
       this.grantExp(foe.def.exp);
       this.queueSound('victory');
+    } else if (Math.random() < this.turnOrderChance) {
+      swiftTurnOrder = true;
+      this.addLog('Swift turn order!');
     }
 
-    this.stepOverworldMonsters();
+    if (!swiftTurnOrder) {
+      this.stepOverworldMonsters();
+    }
+  }
+
+  private attemptOverworldFlee(): void {
+    const { x: px, y: py } = townToRegionCoords(this.townPos.x, this.townPos.y);
+    const nearby = this.overworldMonsters.filter(
+      (m) => !m.dead && m.hp > 0 && Math.abs(m.rx - px) + Math.abs(m.ry - py) <= 2
+    );
+    if (nearby.length === 0) return;
+    if (Math.random() < this.fleeChance) {
+      for (const m of nearby) m.awake = false;
+      this.addLog('Fled safely!');
+      this.queueSound('step');
+    } else {
+      this.addLog('Failed to flee!');
+      this.queueSound('blocked');
+      this.stepOverworldMonsters();
+    }
   }
 
   private stepOverworldMonsters(): void {
@@ -2263,8 +2458,7 @@ export class CryptOfEchoes2Core {
 
       if (dist === 1) {
         // Attack player
-        const dodge = Math.min(0.35, this.stats.agi * GAME2_CONFIG.agilityDodgePerPoint);
-        if (Math.random() < dodge) {
+        if (Math.random() < this.dodgeChance) {
           this.addLog(`Dodged ${m.def.name}!`);
           continue;
         }
@@ -2280,6 +2474,7 @@ export class CryptOfEchoes2Core {
           this.handlePlayerDeath();
           return;
         }
+        this.applyIncomingStatusEffect(m.def.special);
         continue;
       }
 
@@ -2385,23 +2580,19 @@ export class CryptOfEchoes2Core {
   }
 
   private updateShop(input: InputState): void {
-    if (input.has('cancel') || input.has('num0') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'SHOP', 'closeShop')) {
       this.exitTownBuilding();
       return;
     }
 
-    if (
-      input.has('left') ||
-      input.has('right') ||
-      input.wasCodeJustPressed('Tab')
-    ) {
+    if (isActionJustPressed(input, 'SHOP', 'toggleMode')) {
       this.shopMode = this.shopMode === 'buy' ? 'sell' : 'buy';
       this.shopCursor = 0;
       this.queueSound('menuMove');
       return;
     }
 
-    if (input.wasCodeJustPressed('KeyS')) {
+    if (isActionJustPressed(input, 'SHOP', 'sellModeOrSell')) {
       if (this.shopMode !== 'sell') {
         this.shopMode = 'sell';
         this.shopCursor = 0;
@@ -2414,19 +2605,19 @@ export class CryptOfEchoes2Core {
 
     const listLen = this.shopMode === 'buy' ? this.shopStock.length : this.inventory.length;
     if (listLen > 0) {
-      if (input.has('up')) {
+      if (isActionJustPressed(input, 'SHOP', 'selectPrev')) {
         this.shopCursor = (this.shopCursor + listLen - 1) % listLen;
         this.queueSound('menuMove');
         return;
       }
-      if (input.has('down')) {
+      if (isActionJustPressed(input, 'SHOP', 'selectNext')) {
         this.shopCursor = (this.shopCursor + 1) % listLen;
         this.queueSound('menuMove');
         return;
       }
     }
 
-    if (input.has('confirm')) {
+    if (isActionJustPressed(input, 'SHOP', 'trade')) {
       if (this.shopMode === 'buy') {
         const entry = this.shopStock[this.shopCursor];
         if (!entry) return;
@@ -2435,7 +2626,7 @@ export class CryptOfEchoes2Core {
           this.queueSound('blocked');
           return;
         }
-        if (this.inventory.length >= GAME2_CONFIG.inventoryCapacity) {
+        if (this.inventory.length >= this.maxInventoryCapacity) {
           this.townNotice = 'Pack is full!';
           this.queueSound('blocked');
           return;
@@ -2464,30 +2655,27 @@ export class CryptOfEchoes2Core {
   }
 
   private updateInn(input: InputState): void {
-    if (input.has('cancel') || input.has('num0') || input.has('num3') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'INN', 'closeInn')) {
       this.exitTownBuilding();
       return;
     }
 
-    if (input.has('up')) {
+    if (isActionJustPressed(input, 'INN', 'selectPrev')) {
       this.innCursor = (this.innCursor + 2) % 3;
       this.queueSound('menuMove');
       return;
     }
-    if (input.has('down')) {
+    if (isActionJustPressed(input, 'INN', 'selectNext')) {
       this.innCursor = (this.innCursor + 1) % 3;
       this.queueSound('menuMove');
       return;
     }
 
-    const pick = input.has('num1')
-      ? 0
-      : input.has('num2')
-        ? 1
-        : input.has('confirm')
-          ? this.innCursor
-          : -1;
+    if (!isActionJustPressed(input, 'INN', 'confirm')) {
+      return;
+    }
 
+    const pick = this.innCursor;
     if (pick === 0) {
       const fee = GAME2_CONFIG.innFeeFor(this.level);
       if (this.gold < fee) {
@@ -2522,7 +2710,7 @@ export class CryptOfEchoes2Core {
   }
 
   private updateGuild(input: InputState): void {
-    if (input.has('cancel') || input.has('num0') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'GUILD', 'closeGuild')) {
       this.exitTownBuilding();
       return;
     }
@@ -2534,14 +2722,14 @@ export class CryptOfEchoes2Core {
       'explore',
       'boss',
     ];
-    if (input.has('left')) {
+    if (isActionJustPressed(input, 'GUILD', 'prevCategory')) {
       const idx = cats.indexOf(this.guildCategory);
       this.guildCategory = cats[(idx + cats.length - 1) % cats.length]!;
       this.guildCursor = 0;
       this.queueSound('menuMove');
       return;
     }
-    if (input.has('right')) {
+    if (isActionJustPressed(input, 'GUILD', 'nextCategory')) {
       const idx = cats.indexOf(this.guildCategory);
       this.guildCategory = cats[(idx + 1) % cats.length]!;
       this.guildCursor = 0;
@@ -2549,46 +2737,15 @@ export class CryptOfEchoes2Core {
       return;
     }
 
-    if (input.has('num1')) {
-      this.guildCategory = 'all';
-      this.guildCursor = 0;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('num2')) {
-      this.guildCategory = 'kill';
-      this.guildCursor = 0;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('num3')) {
-      this.guildCategory = 'collect';
-      this.guildCursor = 0;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('num4')) {
-      this.guildCategory = 'explore';
-      this.guildCursor = 0;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('num5')) {
-      this.guildCategory = 'boss';
-      this.guildCursor = 0;
-      this.queueSound('menuMove');
-      return;
-    }
-
     const list = this.getAllGuildQuests(this.guildCategory);
     if (list.length > 0) {
-      if (input.has('up')) {
+      if (isActionJustPressed(input, 'GUILD', 'selectPrev')) {
         this.guildCursor = (this.guildCursor + list.length - 1) % list.length;
         this.queueSound('menuMove');
-      } else if (input.has('down')) {
+      } else if (isActionJustPressed(input, 'GUILD', 'selectNext')) {
         this.guildCursor = (this.guildCursor + 1) % list.length;
         this.queueSound('menuMove');
-      } else if (input.has('confirm')) {
+      } else if (isActionJustPressed(input, 'GUILD', 'acceptOrClaim')) {
         const entry = list[this.guildCursor];
         if (!entry) return;
         if (entry.kind === 'turnin') {
@@ -2680,7 +2837,7 @@ export class CryptOfEchoes2Core {
     this.addLog(`Completed ${def.title}! +${def.rewardGold}G +${def.rewardExp} EXP`);
     this.townNotice = `Reward claimed: +${def.rewardGold}G!`;
 
-    if (def.rewardGearSlot && this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+    if (def.rewardGearSlot && this.inventory.length < this.maxInventoryCapacity) {
       const mapCfg = MAPS_CONFIG.find((m) => m.id === def.mapId);
       const tier = mapCfg ? mapCfg.lootTier : 1;
       const gear = generateGear(tier, def.rewardGearSlot);
@@ -2905,9 +3062,8 @@ export class CryptOfEchoes2Core {
   }
 
   private updateDungeon(input: InputState): void {
-    if (input.wasCodeJustPressed('F2')) {
-      this.debugView = !this.debugView;
-      this.queueSound('menuMove');
+    if (this.skillTargetState) {
+      this.updateSkillTargetPicker(input);
       return;
     }
 
@@ -2916,18 +3072,20 @@ export class CryptOfEchoes2Core {
       return;
     }
 
-    if (input.wasCodeJustPressed('KeyV') && !hasModifierHeld(input)) {
+    const ctx: InputContext = this.isInActiveFight() ? 'BATTLE' : 'EXPLORE';
+
+    if (isActionJustPressed(input, ctx, 'toggleLayout')) {
       this.layoutMode = this.layoutMode === 'mapMain' ? 'viewMain' : 'mapMain';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('Tab') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openFullMap')) {
       this.returnScreen = 'dungeon';
       this.screen = 'fullMap';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyC') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openChar')) {
       this.returnScreen = 'dungeon';
       this.charCursor = 0;
       this.pendingStats = { str: 0, agi: 0, vit: 0, ene: 0 };
@@ -2935,7 +3093,7 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyI') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openInv')) {
       this.returnScreen = 'dungeon';
       this.invFocus = 'bag';
       this.invCursor = Math.max(0, Math.min(this.invCursor, Math.max(0, this.inventory.length - 1)));
@@ -2943,14 +3101,14 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyJ') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openJournal')) {
       this.returnScreen = 'dungeon';
       this.journalCursor = 0;
       this.screen = 'journalScreen';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyM') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openMapSelect')) {
       this.returnScreen = 'dungeon';
       this.mapCursor = this.currentMapIndex + 1;
       this.mapConfirmLeave = false;
@@ -2959,46 +3117,52 @@ export class CryptOfEchoes2Core {
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyH') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'openHelp')) {
       this.returnScreen = 'dungeon';
       this.debugHoldOpenedHelp = true;
       this.screen = 'helpScreen';
       this.queueSound('menuMove');
       return;
     }
-    if (input.wasCodeJustPressed('KeyT') && !hasModifierHeld(input)) {
+    if (isActionJustPressed(input, ctx, 'townPortal')) {
       this.portalTimer = 0.45;
       this.addLog('Opening Town Portal...');
       this.queueSound('select');
       return;
     }
-    if (input.has('num1')) {
-      if (this.drinkFirstHealPotion()) {
-        this.stepDungeonMonsters();
-      }
-      return;
-    }
-    if (input.has('num2')) {
+    if (isActionJustPressed(input, ctx, 'openSkills')) {
       this.skillMenuOpen = true;
       this.skillCursor = 0;
+      this.skillMenuNotice = '';
       this.queueSound('menuMove');
       return;
     }
+    if (isActionJustPressed(input, ctx, 'flee')) {
+      this.attemptDungeonFlee();
+      return;
+    }
 
-    const forwardActive = input.has('up') || input.isHeld('up');
-    if (input.has('left')) {
+    const qsEvent = getQuickSlotKeyEvent(input);
+    if (qsEvent && !qsEvent.shift) {
+      this.useQuickSlot(qsEvent.slotIndex);
+      return;
+    }
+
+    const forwardActive =
+      isActionJustPressed(input, ctx, 'moveForward') || isActionHeld(input, ctx, 'moveForward');
+    if (isActionJustPressed(input, ctx, 'turnLeft')) {
       this.playerPos.facing = ((this.playerPos.facing + 3) % 4) as Facing;
       this.transition = { active: true, kind: 'turnLeft', progress: 0 };
       this.queueSound('turn');
       if (!forwardActive) return;
-    } else if (input.has('right')) {
+    } else if (isActionJustPressed(input, ctx, 'turnRight')) {
       this.playerPos.facing = ((this.playerPos.facing + 1) % 4) as Facing;
       this.transition = { active: true, kind: 'turnRight', progress: 0 };
       this.queueSound('turn');
       if (!forwardActive) return;
     }
 
-    if (input.wasCodeJustPressed('Space')) {
+    if (isActionJustPressed(input, ctx, 'attack')) {
       const fx = this.playerPos.x + DX[this.playerPos.facing]!;
       const fy = this.playerPos.y + DY[this.playerPos.facing]!;
       const foe = this.monsterAt(fx, fy);
@@ -3010,7 +3174,7 @@ export class CryptOfEchoes2Core {
       return;
     }
 
-    if (input.has('confirm')) {
+    if (isActionJustPressed(input, ctx, 'interact')) {
       const fl = this.activeFloor;
       if (!fl) return;
       const curTile = fl.tiles[this.playerPos.y]?.[this.playerPos.x];
@@ -3039,8 +3203,8 @@ export class CryptOfEchoes2Core {
 
     let stepDir: Facing | null = null;
     let transKind: TransitionState['kind'] = 'forward';
-    const upPressed = input.has('up');
-    const upHeld = input.isHeld('up');
+    const upPressed = isActionJustPressed(input, ctx, 'moveForward');
+    const upHeld = isActionHeld(input, ctx, 'moveForward');
     const freshTap = upPressed && !this.wasForwardHeld;
     if (upPressed || upHeld) {
       this.wasForwardHeld = true;
@@ -3048,13 +3212,13 @@ export class CryptOfEchoes2Core {
         stepDir = this.playerPos.facing;
         transKind = 'forward';
       }
-    } else if (input.has('down')) {
+    } else if (isActionJustPressed(input, ctx, 'moveBack')) {
       stepDir = ((this.playerPos.facing + 2) % 4) as Facing;
       transKind = 'back';
-    } else if (input.has('strafeLeft')) {
+    } else if (isActionJustPressed(input, ctx, 'strafeLeft')) {
       stepDir = ((this.playerPos.facing + 3) % 4) as Facing;
       transKind = 'strafeLeft';
-    } else if (input.has('strafeRight')) {
+    } else if (isActionJustPressed(input, ctx, 'strafeRight')) {
       stepDir = ((this.playerPos.facing + 1) % 4) as Facing;
       transKind = 'strafeRight';
     }
@@ -3065,74 +3229,410 @@ export class CryptOfEchoes2Core {
   }
 
   private updateSkillMenu(input: InputState): void {
-    if (input.has('cancel') || input.wasCodeJustPressed('Escape')) {
+    if (isActionJustPressed(input, 'SKILL_MENU', 'closeSkills')) {
       this.skillMenuOpen = false;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('up')) {
-      this.skillCursor = (this.skillCursor + SKILLS.length - 1) % SKILLS.length;
-      this.queueSound('menuMove');
-      return;
-    }
-    if (input.has('down')) {
-      this.skillCursor = (this.skillCursor + 1) % SKILLS.length;
+      this.skillMenuNotice = '';
       this.queueSound('menuMove');
       return;
     }
 
-    const pick = input.has('num1')
-      ? 0
-      : input.has('num2')
-        ? 1
-        : input.has('num3')
-          ? 2
-          : input.has('confirm')
-            ? this.skillCursor
-            : -1;
+    const total = ALL_ABILITIES.length;
+    if (total === 0) return;
 
-    if (pick >= 0 && pick < SKILLS.length) {
-      const sk = SKILLS[pick]!;
-      if (this.level < sk.unlockLevel) {
-        this.addLog(`${sk.name} unlocks at LV ${sk.unlockLevel}.`);
+    if (isActionJustPressed(input, 'SKILL_MENU', 'selectPrev')) {
+      this.skillCursor = (this.skillCursor + total - 1) % total;
+      this.queueSound('menuMove');
+      return;
+    }
+    if (isActionJustPressed(input, 'SKILL_MENU', 'selectNext')) {
+      this.skillCursor = (this.skillCursor + 1) % total;
+      this.queueSound('menuMove');
+      return;
+    }
+
+    const selected = ALL_ABILITIES[this.skillCursor] ?? ALL_ABILITIES[0]!;
+
+    const qsEvent = getQuickSlotKeyEvent(input);
+    if (qsEvent && qsEvent.shift) {
+      this.assignQuickSlotSkill(qsEvent.slotIndex, selected);
+      return;
+    }
+
+    if (isActionJustPressed(input, 'SKILL_MENU', 'clearQuickSlot')) {
+      const idx = this.quickSlots.findIndex((v, i) => i >= 5 && i <= 8 && v === selected.id);
+      if (idx >= 0) {
+        this.clearQuickSlot(idx);
+      } else {
+        this.skillMenuNotice = `${selected.name} is not assigned to a quick slot.`;
+        this.queueSound('blocked');
+      }
+      return;
+    }
+
+    if (isActionJustPressed(input, 'SKILL_MENU', 'useSkill')) {
+      this.triggerSkillOrSpell(selected.id, true);
+    }
+  }
+
+  public assignQuickSlotWeapon(
+    slotIndex: number,
+    item: Extract<InventoryItem, { kind: 'gear' }>
+  ): boolean {
+    if (item.slot !== 'weapon') {
+      this.queueSound('blocked');
+      return false;
+    }
+    if (slotIndex < 0 || slotIndex > 2) {
+      const msg = slotIndex <= 4 ? 'SLOTS 4-5 ARE FOR POTIONS' : 'SLOTS 6-9 ARE FOR SKILLS';
+      this.addLog(msg);
+      this.queueSound('blocked');
+      return false;
+    }
+    for (let i = 0; i <= 2; i++) {
+      if (this.quickSlots[i] === item.uid) {
+        this.quickSlots[i] = null;
+        this.quickSlotLabels[i] = null;
+      }
+    }
+    this.quickSlots[slotIndex] = item.uid;
+    this.quickSlotLabels[slotIndex] = getWeaponShortTag(item.name);
+    this.addLog(`Assigned ${item.name} to Slot ${slotIndex + 1}.`);
+    this.queueSound('select');
+    this.autosave(true);
+    return true;
+  }
+
+  public assignQuickSlotPotion(
+    slotIndex: number,
+    item: Extract<InventoryItem, { kind: 'potion' }>
+  ): boolean {
+    if (slotIndex < 3 || slotIndex > 4) {
+      const msg = slotIndex <= 2 ? 'SLOTS 1-3 ARE FOR WEAPONS' : 'SLOTS 6-9 ARE FOR SKILLS';
+      this.addLog(msg);
+      this.queueSound('blocked');
+      return false;
+    }
+    for (let i = 3; i <= 4; i++) {
+      if (this.quickSlots[i] === item.potionId) {
+        this.quickSlots[i] = null;
+        this.quickSlotLabels[i] = null;
+      }
+    }
+    this.quickSlots[slotIndex] = item.potionId;
+    this.quickSlotLabels[slotIndex] = null;
+    this.addLog(`Assigned ${item.name} to Slot ${slotIndex + 1}.`);
+    this.queueSound('select');
+    this.autosave(true);
+    return true;
+  }
+
+  public assignQuickSlotSkill(slotIndex: number, ab: SkillDef): boolean {
+    if (slotIndex < 5 || slotIndex > 8) {
+      const msg = slotIndex <= 2 ? 'SLOTS 1-3 ARE FOR WEAPONS' : 'SLOTS 4-5 ARE FOR POTIONS';
+      this.skillMenuNotice = msg;
+      this.addLog(msg);
+      this.queueSound('blocked');
+      return false;
+    }
+    for (let i = 5; i <= 8; i++) {
+      if (this.quickSlots[i] === ab.id) {
+        this.quickSlots[i] = null;
+        this.quickSlotLabels[i] = null;
+      }
+    }
+    this.quickSlots[slotIndex] = ab.id;
+    this.quickSlotLabels[slotIndex] = null;
+    const msg = `Assigned ${ab.name} to Slot ${slotIndex + 1}.`;
+    this.skillMenuNotice = msg;
+    this.addLog(msg);
+    this.queueSound('select');
+    this.autosave(true);
+    return true;
+  }
+
+  public clearQuickSlot(slotIndex: number): void {
+    if (slotIndex < 0 || slotIndex >= QUICK_SLOT_COUNT) return;
+    this.quickSlots[slotIndex] = null;
+    this.quickSlotLabels[slotIndex] = null;
+    const msg = `Cleared Quick Slot ${slotIndex + 1}.`;
+    this.skillMenuNotice = msg;
+    this.addLog(msg);
+    this.queueSound('menuMove');
+    this.autosave(true);
+  }
+
+  public getQuickSlotPotionCount(potionId: string): number {
+    let count = 0;
+    for (const it of this.inventory) {
+      if (it.kind === 'potion' && it.potionId === potionId) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  public useQuickSlot(slotIndex: number): void {
+    const id = this.quickSlots[slotIndex];
+    if (!id) {
+      this.addLog(`Slot ${slotIndex + 1} is empty.`);
+      this.queueSound('blocked');
+      return;
+    }
+
+    if (slotIndex <= 2) {
+      if (this.equipped.weapon?.uid === id) {
+        this.addLog(`${this.equipped.weapon.name} already equipped.`);
+        return;
+      }
+      const bagIdx = this.inventory.findIndex(
+        (it) => it.kind === 'gear' && it.slot === 'weapon' && it.uid === id
+      );
+      if (bagIdx < 0) {
+        this.addLog('Assigned weapon not in pack.');
         this.queueSound('blocked');
         return;
       }
-      if (this.ep < sk.epCost) {
-        this.addLog('Not enough EP!');
+      const ok = this.useOrEquipInventoryItem(bagIdx);
+      if (ok && this.isInActiveFight()) {
+        if (this.screen === 'dungeon') {
+          this.stepDungeonMonsters();
+        } else if (this.screen === 'town') {
+          this.stepOverworldMonsters();
+        }
+      }
+      return;
+    }
+
+    if (slotIndex <= 4) {
+      const bagIdx = this.inventory.findIndex(
+        (it) => it.kind === 'potion' && it.potionId === id
+      );
+      if (bagIdx < 0) {
+        const pName = POTION_DEFS[id as PotionId]?.name ?? 'Potion';
+        this.addLog(`Out of ${pName}!`);
         this.queueSound('blocked');
         return;
       }
+      const ok = this.useOrEquipInventoryItem(bagIdx);
+      if (ok) {
+        if (this.screen === 'dungeon') {
+          this.stepDungeonMonsters();
+        } else if (this.screen === 'town' && this.isInActiveFight()) {
+          this.stepOverworldMonsters();
+        }
+      }
+      return;
+    }
 
-      if (sk.id === 'power_strike') {
-        const fx = this.playerPos.x + DX[this.playerPos.facing]!;
-        const fy = this.playerPos.y + DY[this.playerPos.facing]!;
-        const foe = this.monsterAt(fx, fy);
-        if (!foe) {
-          this.addLog('No enemy directly ahead.');
-          this.queueSound('blocked');
+    this.triggerSkillOrSpell(id, false);
+  }
+
+  private getAdjacentSkillTargets(): SkillTargetCandidate[] {
+    const candidates: SkillTargetCandidate[] = [];
+    if (this.screen === 'dungeon') {
+      const fl = this.activeFloor;
+      if (!fl) return candidates;
+      const facing = this.playerPos.facing;
+      const order: Facing[] = [
+        facing,
+        ((facing + 1) % 4) as Facing,
+        ((facing + 3) % 4) as Facing,
+        ((facing + 2) % 4) as Facing,
+      ];
+      for (const dir of order) {
+        const nx = this.playerPos.x + DX[dir]!;
+        const ny = this.playerPos.y + DY[dir]!;
+        const foe = this.monsterAt(nx, ny);
+        if (foe) {
+          candidates.push({
+            kind: 'dungeon',
+            uid: foe.uid,
+            name: foe.def.name,
+            hp: foe.hp,
+            maxHp: foe.maxHp,
+            x: foe.x,
+            y: foe.y,
+            facingTo: dir,
+          });
+        }
+      }
+    } else if (this.screen === 'town') {
+      const facing = this.townPos.facing;
+      const order: Facing[] = [
+        facing,
+        ((facing + 1) % 4) as Facing,
+        ((facing + 3) % 4) as Facing,
+        ((facing + 2) % 4) as Facing,
+      ];
+      for (const dir of order) {
+        const nx = this.townPos.x + DX[dir]!;
+        const ny = this.townPos.y + DY[dir]!;
+        const foe = this.overworldMonsterAtTownPos(nx, ny);
+        if (foe) {
+          candidates.push({
+            kind: 'overworld',
+            uid: foe.uid,
+            name: foe.def.name,
+            hp: foe.hp,
+            maxHp: foe.maxHp,
+            x: foe.rx,
+            y: foe.ry,
+            facingTo: dir,
+          });
+        }
+      }
+    }
+    return candidates;
+  }
+
+  private triggerSkillOrSpell(skillId: string, fromMenu: boolean): void {
+    const ab = getAbilityById(skillId);
+    if (!ab) {
+      this.addLog('Unknown skill.');
+      this.queueSound('blocked');
+      return;
+    }
+    if (this.level < ab.unlockLevel) {
+      const msg = `${ab.name} unlocks at LV ${ab.unlockLevel}.`;
+      if (fromMenu) this.skillMenuNotice = msg;
+      this.addLog(msg);
+      this.queueSound('blocked');
+      return;
+    }
+    if (this.ep < ab.epCost) {
+      const msg = `Not enough EP for ${ab.name}!`;
+      if (fromMenu) this.skillMenuNotice = msg;
+      this.addLog(msg);
+      this.queueSound('blocked');
+      return;
+    }
+
+    if (ab.requiresTarget) {
+      const candidates = this.getAdjacentSkillTargets();
+      if (candidates.length === 0) {
+        const msg = 'No adjacent enemy to strike!';
+        if (fromMenu) this.skillMenuNotice = msg;
+        this.addLog(msg);
+        this.queueSound('blocked');
+        return;
+      }
+      if (candidates.length === 1) {
+        this.skillMenuOpen = false;
+        this.skillMenuNotice = '';
+        this.executeSkillOnTarget(ab, candidates[0]!);
+        return;
+      }
+      this.skillMenuOpen = false;
+      this.skillMenuNotice = '';
+      this.skillTargetState = {
+        skillId: ab.id,
+        targets: candidates,
+        cursor: 0,
+      };
+      this.queueSound('menuMove');
+      return;
+    }
+
+    this.skillMenuOpen = false;
+    this.skillMenuNotice = '';
+    if (ab.id === 'heal') {
+      this.ep -= ab.epCost;
+      const baseHeal = Math.round(this.maxHp * 0.3 + this.spellPower * 1.5);
+      const healAmt = Math.max(10, Math.round(baseHeal * this.characterPath.healPowerMult));
+      this.hp = Math.min(this.maxHp, this.hp + healAmt);
+      this.addLog(`Cast HEAL (+${healAmt} HP).`);
+      this.queueSound('pickup');
+      if (this.screen === 'dungeon') {
+        this.stepDungeonMonsters();
+      } else if (this.screen === 'town' && this.isInActiveFight()) {
+        this.stepOverworldMonsters();
+      }
+    } else if (ab.id === 'guard') {
+      this.ep -= ab.epCost;
+      this.guardTurns = GAME2_CONFIG.guardDurationTurns;
+      this.addLog('Raised GUARD stance!');
+      this.queueSound('select');
+      if (this.screen === 'dungeon') {
+        this.stepDungeonMonsters();
+      } else if (this.screen === 'town' && this.isInActiveFight()) {
+        this.stepOverworldMonsters();
+      }
+    }
+  }
+
+  private updateSkillTargetPicker(input: InputState): void {
+    const state = this.skillTargetState;
+    if (!state || state.targets.length === 0) {
+      this.skillTargetState = null;
+      return;
+    }
+    if (isActionJustPressed(input, 'BATTLE_TARGET', 'cancelTarget')) {
+      this.skillTargetState = null;
+      this.addLog('Cancelled target selection.');
+      this.queueSound('menuMove');
+      return;
+    }
+    if (isActionJustPressed(input, 'BATTLE_TARGET', 'targetPrev')) {
+      state.cursor = (state.cursor + state.targets.length - 1) % state.targets.length;
+      this.queueSound('menuMove');
+      return;
+    }
+    if (isActionJustPressed(input, 'BATTLE_TARGET', 'targetNext')) {
+      state.cursor = (state.cursor + 1) % state.targets.length;
+      this.queueSound('menuMove');
+      return;
+    }
+    if (isActionJustPressed(input, 'BATTLE_TARGET', 'confirmTarget')) {
+      const target = state.targets[state.cursor];
+      const ab = getAbilityById(state.skillId);
+      this.skillTargetState = null;
+      if (ab && target) {
+        this.executeSkillOnTarget(ab, target);
+      }
+    }
+  }
+
+  private executeSkillOnTarget(ab: SkillDef, target: SkillTargetCandidate): void {
+    if (this.ep < ab.epCost) {
+      this.addLog(`Not enough EP for ${ab.name}!`);
+      this.queueSound('blocked');
+      return;
+    }
+    if (this.screen === 'dungeon') {
+      this.playerPos.facing = target.facingTo;
+    } else if (this.screen === 'town') {
+      this.townPos.facing = target.facingTo;
+    }
+    this.ep -= ab.epCost;
+    if (ab.id === 'power_strike') {
+      if (target.kind === 'dungeon') {
+        const foe = this.activeFloor?.monsters.find(
+          (m) => m.uid === target.uid && !m.dead && m.hp > 0
+        );
+        if (foe) {
+          this.attackDungeonMonster(
+            foe,
+            GAME2_CONFIG.powerStrikeMultiplier,
+            GAME2_CONFIG.powerStrikeFlatBonus
+          );
           return;
         }
-        this.ep -= sk.epCost;
-        this.skillMenuOpen = false;
-        this.attackDungeonMonster(foe, GAME2_CONFIG.powerStrikeMultiplier, GAME2_CONFIG.powerStrikeFlatBonus);
-      } else if (sk.id === 'heal') {
-        this.ep -= sk.epCost;
-        const healAmt = Math.round(this.maxHp * 0.35 + this.stats.ene * 2);
-        this.hp = Math.min(this.maxHp, this.hp + healAmt);
-        this.skillMenuOpen = false;
-        this.addLog(`Cast HEAL (+${healAmt} HP).`);
-        this.queueSound('pickup');
-        this.stepDungeonMonsters();
-      } else if (sk.id === 'guard') {
-        this.ep -= sk.epCost;
-        this.guardTurns = GAME2_CONFIG.guardDurationTurns;
-        this.skillMenuOpen = false;
-        this.addLog('Raised GUARD stance!');
-        this.queueSound('select');
-        this.stepDungeonMonsters();
+      } else {
+        const foe = this.overworldMonsters.find(
+          (m) => m.uid === target.uid && !m.dead && m.hp > 0
+        );
+        if (foe) {
+          this.attackOverworldMonster(
+            foe,
+            GAME2_CONFIG.powerStrikeMultiplier,
+            GAME2_CONFIG.powerStrikeFlatBonus
+          );
+          return;
+        }
       }
     }
+    this.addLog('Target is no longer in range.');
+    this.queueSound('blocked');
   }
 
   private tryStepInDungeon(dir: Facing, transKind: TransitionState['kind']): void {
@@ -3196,7 +3696,7 @@ export class CryptOfEchoes2Core {
     } else if (ch === 'o') {
       fl.tiles[y]![x] = '.';
       const trinket = generateTrinket(this.currentMapConfig);
-      if (this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+      if (this.inventory.length < this.maxInventoryCapacity) {
         this.inventory.push(trinket);
       } else {
         this.gold += trinket.value;
@@ -3217,7 +3717,7 @@ export class CryptOfEchoes2Core {
       const loot = rollMapLoot(this.currentMapConfig);
       const bonusGold = computeGoldDrop(15, this.level, this.currentMapConfig.tierMultiplier);
       this.gold += bonusGold;
-      if (this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+      if (this.inventory.length < this.maxInventoryCapacity) {
         this.inventory.push(loot);
         this.addLog(`Chest: +${bonusGold}G & ${loot.name}!`);
       } else {
@@ -3232,18 +3732,14 @@ export class CryptOfEchoes2Core {
     if (!fl) return;
     foe.awake = true;
 
-    const hitChance = Math.max(
-      GAME2_CONFIG.minHitChance,
-      Math.min(GAME2_CONFIG.maxHitChance, GAME2_CONFIG.baseHitChance + this.stats.agi * GAME2_CONFIG.agilityHitBonusPerPoint)
-    );
-    if (Math.random() > hitChance) {
+    if (Math.random() > this.hitChance) {
       this.addLog(`Missed ${foe.def.name}!`);
       this.queueSound('blocked');
       this.stepDungeonMonsters();
       return;
     }
 
-    const crit = Math.random() < GAME2_CONFIG.baseCritChance + this.stats.agi * GAME2_CONFIG.agilityCritPerPoint;
+    const crit = Math.random() < this.critChance;
     let dmg = Math.max(1, Math.round((this.totalAtk + flatBonus - Math.floor(foe.def.def * 0.5)) * dmgMult));
     if (crit) dmg = Math.max(2, Math.round(dmg * GAME2_CONFIG.critMultiplier));
 
@@ -3253,6 +3749,7 @@ export class CryptOfEchoes2Core {
     this.queueSound('hit');
     this.addLog(`${crit ? 'CRIT! ' : ''}Hit ${foe.def.name} for ${dmg}.`);
 
+    let swiftTurnOrder = false;
     if (foe.hp <= 0) {
       foe.dead = true;
       if (!foe.isBoss) {
@@ -3289,7 +3786,7 @@ export class CryptOfEchoes2Core {
         this.advanceQuestProgress('kill', foe.def.id, 1, this.currentMapConfig.id);
       }
 
-      if (Math.random() < 0.38 && this.inventory.length < GAME2_CONFIG.inventoryCapacity) {
+      if (Math.random() < 0.38 && this.inventory.length < this.maxInventoryCapacity) {
         const drop = rollMapLoot(this.currentMapConfig);
         this.inventory.push(drop);
         this.addLog(`Dropped ${drop.name}!`);
@@ -3297,9 +3794,32 @@ export class CryptOfEchoes2Core {
 
       this.grantExp(foe.def.exp);
       this.queueSound('victory');
+    } else if (Math.random() < this.turnOrderChance) {
+      swiftTurnOrder = true;
+      this.addLog('Swift turn order!');
     }
 
-    this.stepDungeonMonsters();
+    if (!swiftTurnOrder) {
+      this.stepDungeonMonsters();
+    }
+  }
+
+  private attemptDungeonFlee(): void {
+    const fl = this.activeFloor;
+    if (!fl) return;
+    const nearby = fl.monsters.filter(
+      (m) => !m.dead && m.hp > 0 && Math.abs(m.x - this.playerPos.x) + Math.abs(m.y - this.playerPos.y) <= 2
+    );
+    if (nearby.length === 0) return;
+    if (Math.random() < this.fleeChance) {
+      for (const m of nearby) m.awake = false;
+      this.addLog('Fled safely!');
+      this.queueSound('step');
+    } else {
+      this.addLog('Failed to flee!');
+      this.queueSound('blocked');
+      this.stepDungeonMonsters();
+    }
   }
 
   private stepDungeonMonsters(): void {
@@ -3314,8 +3834,7 @@ export class CryptOfEchoes2Core {
       if (!m.awake) continue;
 
       if (dist === 1) {
-        const dodge = Math.min(0.35, this.stats.agi * GAME2_CONFIG.agilityDodgePerPoint);
-        if (Math.random() < dodge) {
+        if (Math.random() < this.dodgeChance) {
           this.addLog(`Dodged ${m.def.name}!`);
           continue;
         }
@@ -3331,6 +3850,7 @@ export class CryptOfEchoes2Core {
           this.handlePlayerDeath();
           return;
         }
+        this.applyIncomingStatusEffect(m.def.special);
         continue;
       }
 
@@ -3366,6 +3886,28 @@ export class CryptOfEchoes2Core {
     }
   }
 
+  private applyIncomingStatusEffect(special: SpecialEffect): void {
+    if (special !== 'poison' && special !== 'burn' && special !== 'slow') return;
+    if (Math.random() > 0.35) return;
+    const baseTurns = 4;
+    const resist = this.statEffects.statusResist;
+    const reduced = Math.round(baseTurns * (1 - resist));
+    if (reduced <= 0) {
+      this.addLog(`Resisted ${special}!`);
+      return;
+    }
+    if (special === 'poison') {
+      this.poisonTurns = Math.max(this.poisonTurns, reduced);
+      this.addLog(`Poisoned (${reduced}t)!`);
+    } else if (special === 'burn') {
+      this.burnTurns = Math.max(this.burnTurns, reduced);
+      this.addLog(`Bleeding/Burned (${reduced}t)!`);
+    } else if (special === 'slow') {
+      this.slowTurns = Math.max(this.slowTurns, reduced);
+      this.addLog(`Chilled (${reduced}t)!`);
+    }
+  }
+
   private applyPlayerStepTick(): void {
     this.stepRegenCounter++;
     if (this.guardTurns > 0) this.guardTurns--;
@@ -3379,11 +3921,12 @@ export class CryptOfEchoes2Core {
     }
     if (this.slowTurns > 0) this.slowTurns--;
 
-    if (this.stepRegenCounter % GAME2_CONFIG.hpRegenInterval(this.stats.vit) === 0) {
-      this.hp = Math.min(this.maxHp, this.hp + 1);
+    const eff = this.statEffects;
+    if (this.stepRegenCounter % eff.hpRegenSteps === 0) {
+      this.hp = Math.min(this.maxHp, this.hp + eff.hpRegenAmount);
     }
-    if (this.stepRegenCounter % GAME2_CONFIG.epRegenInterval(this.stats.ene) === 0) {
-      this.ep = Math.min(this.maxEp, this.ep + 1);
+    if (this.stepRegenCounter % eff.epRegenSteps === 0) {
+      this.ep = Math.min(this.maxEp, this.ep + eff.epRegenAmount);
     }
   }
 
@@ -3416,6 +3959,7 @@ export class CryptOfEchoes2Core {
 
   public grantExp(amount: number): void {
     if (amount <= 0 || this.level >= GAME2_CONFIG.maxLevel) return;
+    const prevLevel = this.level;
     this.exp += Math.round(amount);
     let leveledUp = false;
     while (this.level < GAME2_CONFIG.maxLevel) {
@@ -3430,6 +3974,17 @@ export class CryptOfEchoes2Core {
       this.addLog(`LEVEL UP! Reached LV ${this.level}! (+${GAME2_CONFIG.statPointsPerLevel} pts)`);
     }
     if (leveledUp) {
+      for (const ab of ALL_ABILITIES) {
+        if (prevLevel < ab.unlockLevel && this.level >= ab.unlockLevel) {
+          this.addLog(`Unlocked ${ab.name}!`);
+          if (!this.quickSlots.slice(5, 9).includes(ab.id)) {
+            const freeSlot = this.quickSlots.findIndex((v, i) => i >= 5 && i <= 8 && !v);
+            if (freeSlot >= 5) {
+              this.quickSlots[freeSlot] = ab.id;
+            }
+          }
+        }
+      }
       this.queueSound('victory');
       if (this.screen !== 'title' && this.screen !== 'charCreate') {
         this.autosave(true);

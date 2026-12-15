@@ -27,7 +27,7 @@ export function renderSaveMenuScreen(grid: CharGrid, core: CryptOfEchoes2Core): 
     if (core.saveMenuNotice) {
       grid.text(6, 20, fitText(core.saveMenuNotice, 68, 'clip'), GLYPH_PALETTE.uiHighlight);
     }
-    grid.text(6, 21, fitText('[D] DOWNLOAD .JSON  [C] COPY AS TEXT  [ESC] BACK', 68, 'clip'), GLYPH_PALETTE.uiHighlight);
+    grid.text(6, 21, fitText('[ENTER] DOWNLOAD .JSON  [C] COPY AS TEXT  [ESC] BACK', 68, 'clip'), GLYPH_PALETTE.uiHighlight);
     return;
   }
 
@@ -47,13 +47,13 @@ export function renderSaveMenuScreen(grid: CharGrid, core: CryptOfEchoes2Core): 
   }
 
   const options = [
-    '1. RESUME GAME',
-    '2. SAVE',
-    '3. LOAD',
-    '4. EXPORT THIS SAVE',
-    '5. IMPORT SAVE',
-    '6. EXIT TO TITLE',
-    '7. EXIT TO DOS',
+    'RESUME GAME',
+    'SAVE',
+    'LOAD',
+    'EXPORT THIS SAVE',
+    'IMPORT SAVE',
+    'EXIT TO TITLE',
+    'EXIT TO DOS',
   ];
 
   grid.text(8, 3, fitText('Select an option:', 64, 'clip'), GLYPH_PALETTE.uiTitle);
@@ -68,5 +68,5 @@ export function renderSaveMenuScreen(grid: CharGrid, core: CryptOfEchoes2Core): 
   } else {
     grid.text(8, 19, fitText('Autosaves on area change, town entry, level-up & every 3 mins.', 64, 'clip'), GLYPH_PALETTE.uiDim);
   }
-  grid.text(8, 21, fitText('[UP/DN] [1-7] [ENTER] SELECT   [ESC] RESUME', 64, 'clip'), GLYPH_PALETTE.uiTitle);
+  grid.text(8, 21, fitText('[UP/DN] SELECT  [ENTER] CONFIRM  [ESC] RESUME', 64, 'clip'), GLYPH_PALETTE.uiTitle);
 }

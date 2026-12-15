@@ -40,7 +40,12 @@ import {
   townToRegionCoords,
 } from './emberfallRegion';
 import { DX, DY, type CryptOfEchoes2Core } from './engine';
-import { renderTopBar, renderWrappedLogBlock } from './renderer';
+import {
+  renderSkillMenuOverlay,
+  renderSkillTargetBanner,
+  renderTopBar,
+  renderWrappedLogBlock,
+} from './renderer';
 import { renderTownFirstPerson3D, VP_H, VP_W, VP_X, VP_Y } from './renderer3d';
 import { renderShopCompareLeft } from './uiCompare';
 
@@ -642,7 +647,7 @@ export function renderTownScreen(
     grid.text(
       1,
       23,
-      fitText('[UP/DN] ITEM  [L/R/TAB] BUY/SELL  [ENT] TRADE  [S] SELL  [ESC] BACK', 78, 'clip'),
+      fitText('[UP/DN] ITEM  [L/R/TAB] BUY/SELL  [ENT] TRADE  [L] SELL  [ESC] BACK', 78, 'clip'),
       GLYPH_PALETTE.uiDim
     );
     grid.text(1, 24, fitText(`GOLD: ${core.gold}G   [ESC] RETURN TO EMBERFALL PLAZA`, 78, 'clip'), GLYPH_PALETTE.item);
@@ -675,7 +680,7 @@ export function renderTownScreen(
     const viewBtn = layout.mode === 'mapMain' ? '[V] VIEW' : '[V] MAP';
     grid.textCentered(
       layout.footerY,
-      fitText(`[TAB] MAP   ${viewBtn}   [C] CHAR   [I] INV   [H] HELP`, 78, 'clip'),
+      fitText(`[TAB] MAP  ${viewBtn}  [C] CHAR  [I] INV  [S] SKL  [H] HELP`, 78, 'clip'),
       GLYPH_PALETTE.uiDim
     );
 
@@ -707,6 +712,10 @@ export function renderTownScreen(
         bx,
         boxW
       );
+    } else if (core.skillTargetState) {
+      renderSkillTargetBanner(grid, core);
+    } else if (core.skillMenuOpen) {
+      renderSkillMenuOverlay(grid, core);
     }
     return;
   }
@@ -730,16 +739,16 @@ export function renderTownScreen(
     GLYPH_PALETTE.uiTitle
   );
   grid.text(VP_X + 2, 18, fitText(`HP:${core.hp}/${core.maxHp}  EP:${core.ep}/${core.maxEp}`, 38, 'clip'), GLYPH_PALETTE.uiText);
-  grid.text(VP_X + 2, 19, fitText(`GOLD:${core.gold}G   BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`, 38, 'clip'), GLYPH_PALETTE.item);
+  grid.text(VP_X + 2, 19, fitText(`GOLD:${core.gold}G   BAG:${core.inventory.length}/${core.maxInventoryCapacity}`, 38, 'clip'), GLYPH_PALETTE.item);
   renderWrappedLogBlock(grid, [core.townNotice], VP_X + 2, 20, 38, 2, '#ffffff');
 
   if (core.townSubMode === 'guild') {
     renderGuildPanel(grid, core);
-    grid.text(1, 23, fitText('[UP/DN] QUEST  [ENTER] ACCEPT/CLAIM  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(1, 23, fitText('[UP/DN] QUEST  [L/R/TAB] CAT  [ENTER] ACCEPT/CLAIM  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
     grid.text(1, 24, fitText('[ESC] LEAVE GUILD', 78, 'clip'), GLYPH_PALETTE.uiDim);
   } else {
     renderInnPanel(grid, core);
-    grid.text(1, 23, fitText('[1-3] CHOICE  [UP/DN+ENT] SELECT  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(1, 23, fitText('[UP/DN] CHOICE  [ENTER] SELECT  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
     grid.text(1, 24, fitText('[ESC] STEP BACK INTO EMBERFALL SQUARE', 78, 'clip'), GLYPH_PALETTE.uiDim);
   }
 }
@@ -825,7 +834,14 @@ function renderTownMapBox(
       const qMarker = getOverworldQuestMarker(core, rx, ry);
       const foe = core.overworldMonsterAt(rx, ry);
       if (foe) {
-        grid.put(gx, gy, foe.def.shortGlyph, foe.awake ? '#ff5555' : '#aa5500');
+        const isTarget =
+          core.skillTargetState?.targets[core.skillTargetState.cursor]?.uid === foe.uid;
+        grid.put(
+          gx,
+          gy,
+          foe.def.shortGlyph,
+          isTarget ? 'inverseBright' : foe.awake ? '#ff5555' : '#aa5500'
+        );
         if (qMarker && gx + 1 < rect.x + rect.w - 1) {
           grid.put(gx + 1, gy, '?', GLYPH_PALETTE.good);
         } else if (foe.awake && gx + 1 < rect.x + rect.w - 1) {
@@ -940,9 +956,9 @@ function renderInnPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
 
   const fee = GAME2_CONFIG.innFeeFor(core.level);
   const options = [
-    `1. REST & SAVE (${fee}G)`,
-    '2. RENAME / RESTYLE HERO',
-    '3. LEAVE INN [ESC]',
+    `REST & SAVE (${fee}G)`,
+    'RENAME / RESTYLE HERO',
+    'LEAVE INN [ESC]',
   ];
 
   options.forEach((lbl, idx) => {
@@ -1065,8 +1081,8 @@ function renderGuildPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
 
   if (list.length === 0) {
     grid.text(PANEL_X + 2, 7, fitText('No quests in this category.', innerW, 'clip'), GLYPH_PALETTE.uiDim);
-    grid.text(PANEL_X + 2, 9, fitText('Press [A/D] or [1-5] to switch.', innerW, 'clip'), GLYPH_PALETTE.uiText);
-    grid.text(PANEL_X + 2, 21, fitText('[A/D] Cat  [ESC] Back', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(PANEL_X + 2, 9, fitText('Press [L/R/TAB] to switch.', innerW, 'clip'), GLYPH_PALETTE.uiText);
+    grid.text(PANEL_X + 2, 21, fitText('[L/R/TAB] Cat  [ESC] Back', innerW, 'clip'), GLYPH_PALETTE.uiDim);
     return;
   }
 
@@ -1141,6 +1157,6 @@ function renderGuildPanel(grid: CharGrid, core: CryptOfEchoes2Core): void {
           ? GLYPH_PALETTE.uiHighlight
           : GLYPH_PALETTE.uiDim;
     grid.text(PANEL_X + 2, 19, scrollText(actionText, innerW, core.clock), actionColor);
-    grid.text(PANEL_X + 2, 21, fitText('[W/S]Move [A/D]Cat [ESC] Back', innerW, 'clip'), GLYPH_PALETTE.uiDim);
+    grid.text(PANEL_X + 2, 21, fitText('[UP/DN] Move [L/R/TAB] Cat [ESC]', innerW, 'clip'), GLYPH_PALETTE.uiDim);
   }
 }

@@ -1,6 +1,7 @@
 import {
   createPotionItem,
   generateGear,
+  inferGearArchetypeStat,
   nextItemUid,
   type EquipSlot,
   type InventoryItem,
@@ -272,10 +273,20 @@ export const OVERWORLD_ZONE_LOOT_TABLES: Readonly<
       name: 'ACOLYTE DAGGER',
       kind: 'gear',
       slot: 'weapon',
-      weight: 18,
+      weight: 14,
       minTier: 2,
       maxTier: 4,
       baseValue: 56,
+    },
+    {
+      id: 'acolyte_wand',
+      name: 'TWILIGHT WAND',
+      kind: 'gear',
+      slot: 'weapon',
+      weight: 14,
+      minTier: 2,
+      maxTier: 4,
+      baseValue: 58,
     },
     {
       id: 'tower_ep_pot',
@@ -594,7 +605,27 @@ export const DUNGEON_MAP_LOOT_TABLES: Readonly<Record<string, readonly LootTable
       name: 'ECHO RUNEBLADE',
       kind: 'gear',
       slot: 'weapon',
-      weight: 22,
+      weight: 18,
+      minTier: 8,
+      maxTier: 8,
+      baseValue: 340,
+    },
+    {
+      id: 'd8_astral_staff',
+      name: 'ASTRAL ECHO STAFF',
+      kind: 'gear',
+      slot: 'weapon',
+      weight: 16,
+      minTier: 8,
+      maxTier: 8,
+      baseValue: 345,
+    },
+    {
+      id: 'd8_eclipse_bow',
+      name: 'ECLIPSE LONGBOW',
+      kind: 'gear',
+      slot: 'weapon',
+      weight: 16,
       minTier: 8,
       maxTier: 8,
       baseValue: 340,
@@ -655,7 +686,8 @@ function materializeLootEntry(
   }
   if (entry.kind === 'gear') {
     const slot: EquipSlot = entry.slot ?? 'weapon';
-    const gear = generateGear(clampedTier, slot, rng);
+    const archetype = inferGearArchetypeStat(entry.name, slot);
+    const gear = generateGear(clampedTier, slot, rng, archetype);
     return {
       ...gear,
       name: entry.name,

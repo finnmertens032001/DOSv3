@@ -99,8 +99,14 @@ export class InputManager {
       }
     }
 
-    if (e.code === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      e.preventDefault();
+    if ((e.code === 'Tab' || e.code === 'Backspace') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const target = e.target as HTMLElement | null;
+      const isDomInput =
+        target !== null &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (!isDomInput) {
+        e.preventDefault();
+      }
     }
 
     const action = KEY_TO_ACTION[e.code];

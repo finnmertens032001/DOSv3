@@ -9,7 +9,9 @@ import {
 } from './config';
 import {
   MAPS_CONFIG,
+  SKILLS,
   TOWN_SPAWN_POS,
+  getWeaponShortTag,
   scaleMonsterForMap,
   type EquipSlot,
   type Facing,
@@ -93,10 +95,11 @@ export interface SerializedOverworldMonsterState {
   deadAt: number;
 }
 
-export const CURRENT_SAVE_VERSION = 3 as const;
+export const CURRENT_SAVE_VERSION = 4 as const;
+export const QUICK_SLOT_COUNT = 9;
 
-export interface SaveDataV3 {
-  version: 1 | 2 | 3;
+export interface SaveDataV4 {
+  version: 1 | 2 | 3 | 4;
   heroName: string;
   playerSymbol?: string;
   playerColorId?: string;
@@ -110,6 +113,8 @@ export interface SaveDataV3 {
   unspentPoints: number;
   equipped: Record<EquipSlot, Extract<InventoryItem, { kind: 'gear' }> | null>;
   inventory: InventoryItem[];
+  quickSlots?: (string | null)[];
+  quickSlotLabels?: (string | null)[];
   activeQuests: QuestProgressRecord[];
   completedQuestIds: string[];
   defeatedBossMapIds: string[];
@@ -136,7 +141,63 @@ export interface SaveDataV3 {
   savedAt: number;
 }
 
-export type SaveData = SaveDataV3;
+export type SaveData = SaveDataV4;
+
+export function buildMigratedQuickSlots(
+  equipped: Record<EquipSlot, Extract<InventoryItem, { kind: 'gear' }> | null>,
+  inventory: readonly InventoryItem[],
+  level: number
+): { quickSlots: (string | null)[]; quickSlotLabels: (string | null)[] } {
+  const quickSlots: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
+  const quickSlotLabels: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
+
+  // Slot 1 (index 0): equipped weapon
+  if (equipped.weapon) {
+    quickSlots[0] = equipped.weapon.uid;
+    quickSlotLabels[0] = getWeaponShortTag(equipped.weapon.name);
+  }
+
+  // Slots 4-5 (indices 3-4): first two distinct potion types in bag
+  const seenPotions = new Set<string>();
+  let potSlot = 3;
+  for (const item of inventory) {
+    if (item.kind !== 'potion') continue;
+    if (seenPotions.has(item.potionId)) continue;
+    seenPotions.add(item.potionId);
+    quickSlots[potSlot] = item.potionId;
+    potSlot++;
+    if (potSlot > 4) break;
+  }
+
+  // Slots 6-8 (indices 5-7): learned skills in unlock order
+  const unlockedSkills = SKILLS.filter((sk) => level >= sk.unlockLevel);
+  for (let i = 0; i < unlockedSkills.length && i < 3; i++) {
+    quickSlots[5 + i] = unlockedSkills[i]!.id;
+  }
+
+  return { quickSlots, quickSlotLabels };
+}
+
+export function normalizeQuickSlots(
+  rawSlots: unknown,
+  rawLabels: unknown,
+  equipped: Record<EquipSlot, Extract<InventoryItem, { kind: 'gear' }> | null>,
+  inventory: readonly InventoryItem[],
+  level: number
+): { quickSlots: (string | null)[]; quickSlotLabels: (string | null)[] } {
+  if (!Array.isArray(rawSlots)) {
+    return buildMigratedQuickSlots(equipped, inventory, level);
+  }
+  const quickSlots: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
+  const quickSlotLabels: (string | null)[] = new Array(QUICK_SLOT_COUNT).fill(null);
+  for (let i = 0; i < QUICK_SLOT_COUNT; i++) {
+    const val = rawSlots[i];
+    quickSlots[i] = typeof val === 'string' && val.length > 0 ? val : null;
+    const lbl = Array.isArray(rawLabels) ? rawLabels[i] : null;
+    quickSlotLabels[i] = typeof lbl === 'string' && lbl.length > 0 ? lbl : null;
+  }
+  return { quickSlots, quickSlotLabels };
+}
 
 export function serializeOverworldMonsters(
   list: readonly OverworldMonsterInstance[]
@@ -333,6 +394,16 @@ export function parseAndMigrateSaveJson(raw: string): { data: SaveData; migrated
     }
     const ver = typeof parsed.version === 'number' ? parsed.version : 1;
     if (ver < CURRENT_SAVE_VERSION) {
+      const equipped = parsed.equipped ?? { weapon: null, armor: null, charm: null };
+      const inventory = Array.isArray(parsed.inventory) ? parsed.inventory : [];
+      const { quickSlots, quickSlotLabels } = normalizeQuickSlots(
+        parsed.quickSlots,
+        parsed.quickSlotLabels,
+        equipped,
+        inventory,
+        parsed.level
+      );
+      const isV3Plus = ver >= 3;
       const migrated: SaveData = {
         version: CURRENT_SAVE_VERSION,
         heroName: parsed.heroName ?? 'HERO',
@@ -346,24 +417,30 @@ export function parseAndMigrateSaveJson(raw: string): { data: SaveData; migrated
         gold: parsed.gold ?? 0,
         stats: parsed.stats,
         unspentPoints: parsed.unspentPoints ?? 0,
-        equipped: parsed.equipped ?? { weapon: null, armor: null, charm: null },
-        inventory: Array.isArray(parsed.inventory) ? parsed.inventory : [],
+        equipped,
+        inventory,
+        quickSlots,
+        quickSlotLabels,
         activeQuests: Array.isArray(parsed.activeQuests) ? parsed.activeQuests : [],
         completedQuestIds: Array.isArray(parsed.completedQuestIds) ? parsed.completedQuestIds : [],
         defeatedBossMapIds: Array.isArray(parsed.defeatedBossMapIds) ? parsed.defeatedBossMapIds : [],
         highestMapIndex: parsed.highestMapIndex ?? 0,
-        location: 'town',
+        location: isV3Plus && parsed.location === 'dungeon' ? 'dungeon' : 'town',
         currentMapIndex: parsed.currentMapIndex ?? 0,
         currentFloor: parsed.currentFloor ?? 1,
-        currentAreaName: 'EMBERFALL SQUARE',
-        townLocation: 'square',
-        townPos: { ...TOWN_SPAWN_POS },
-        overworldPos: {
-          x: TOWN_PORTAL_REGION_POS.x,
-          y: TOWN_PORTAL_REGION_POS.y,
-          facing: TOWN_PORTAL_REGION_POS.facing,
-        },
-        overworldExitPos: null,
+        currentAreaName: isV3Plus && parsed.currentAreaName ? parsed.currentAreaName : 'EMBERFALL SQUARE',
+        townLocation: isV3Plus && parsed.townLocation ? parsed.townLocation : 'square',
+        playerPos: isV3Plus ? parsed.playerPos : undefined,
+        townPos: isV3Plus && parsed.townPos ? parsed.townPos : { ...TOWN_SPAWN_POS },
+        overworldPos:
+          isV3Plus && parsed.overworldPos
+            ? parsed.overworldPos
+            : {
+                x: TOWN_PORTAL_REGION_POS.x,
+                y: TOWN_PORTAL_REGION_POS.y,
+                facing: TOWN_PORTAL_REGION_POS.facing,
+              },
+        overworldExitPos: isV3Plus ? (parsed.overworldExitPos ?? null) : null,
         discoveredEntrances: Array.isArray(parsed.discoveredEntrances) ? parsed.discoveredEntrances : [],
         overworldMonsters: Array.isArray(parsed.overworldMonsters) ? parsed.overworldMonsters : [],
         floorStates: parsed.floorStates ?? {},

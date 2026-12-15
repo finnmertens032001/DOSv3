@@ -10,7 +10,22 @@ import {
   type LayoutMode,
   type PanelRect,
 } from './config';
-import { MAPS_CONFIG, QUESTS_CONFIG, type StatKey } from './data';
+import {
+  ALL_ABILITIES,
+  MAPS_CONFIG,
+  POTION_DEFS,
+  QUESTS_CONFIG,
+  SKILLS,
+  SPELLS,
+  computeHeroStatEffects,
+  getAbilityById,
+  getAbilityShortTag,
+  getPotionShortTag,
+  getWeaponShortTag,
+  type PotionId,
+  type SkillDef,
+  type StatKey,
+} from './data';
 import { getQuestHabitatInfo } from './emberfallRegion';
 import { DX, DY, type CryptOfEchoes2Core } from './engine';
 import type { FloorState } from './mapGen';
@@ -215,11 +230,11 @@ export function renderCryptOfEchoes2(grid: CharGrid, core: CryptOfEchoes2Core): 
       reason = `screen(${grid.cols}x${grid.rows}) at (${tx},${ty}) len=${str.length}`;
     } else {
       let innerBox: { x: number; y: number; w: number; h: number } | null = null;
-      for (const b of boxes) {
+      for (let i = boxes.length - 1; i >= 0; i--) {
+        const b = boxes[i]!;
         if (tx > b.x && tx < b.x + b.w - 1 && ty > b.y && ty < b.y + b.h - 1) {
-          if (!innerBox || b.w * b.h < innerBox.w * innerBox.h) {
-            innerBox = b;
-          }
+          innerBox = b;
+          break;
         }
       }
       if (innerBox && (xEnd > innerBox.x + innerBox.w - 2 || ty > innerBox.y + innerBox.h - 2)) {
@@ -356,19 +371,19 @@ function renderHelpScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
 
   const lines: Array<[string, CellColor]> = [
     ['DUNGEON & TOWN WALKING CONTROLS:', GLYPH_PALETTE.uiTitle],
-    ['  W / UP       Move forward (hold down to keep moving, turns smoothly)', GLYPH_PALETTE.uiText],
-    ['  S / DOWN     Step backward   |   A / D / L/R   Turn left / right', GLYPH_PALETTE.uiText],
-    ['  Q / E        Strafe left / right   |   SPACE   Attack ahead', GLYPH_PALETTE.uiText],
-    ['  1..4         [1] Potion  [2] Strike  [3] Heal (LV5)  [4] Guard (LV10)', GLYPH_PALETTE.uiText],
-    ['  ENTER        Use stairs (< / >), talk to NPCs, enter buildings', GLYPH_PALETTE.uiText],
+    ['  UP / DOWN    Move forward / step back (hold UP to keep moving)', GLYPH_PALETTE.uiText],
+    ['  LEFT / RIGHT Turn left / right   |   Q / E   Strafe left / right', GLYPH_PALETTE.uiText],
+    ['  SPACE        Attack ahead   |   ENTER   Interact / stairs / attack', GLYPH_PALETTE.uiText],
+    ['  1..9         Quick Slots: [1-3] Weapon  [4-5] Potion  [6-9] Skill', GLYPH_PALETTE.uiText],
     ['', GLYPH_PALETTE.uiText],
-    ['SCREENS, INVENTORY & TRAVEL:', GLYPH_PALETTE.uiTitle],
-    ['  TAB          Full-Screen Explored Region & Dungeon Map Overlay', GLYPH_PALETTE.uiText],
-    ['  V            Toggle primary view: MAP MAIN / 3D VIEW MAIN', GLYPH_PALETTE.uiText],
-    ['  C / I / J    [C] Character & Stats  |  [I] Inventory  |  [J] Quest Log', GLYPH_PALETTE.uiText],
+    ['SKILLS, WINDOWS & TRAVEL:', GLYPH_PALETTE.uiTitle],
+    ['  S            Skills & Spells Menu (SHIFT+6..9 assign, DEL clear)', GLYPH_PALETTE.uiText],
+    ['  I            Inventory & Gear (X drop, L sell, SHIFT+1-5 slot)', GLYPH_PALETTE.uiText],
+    ['  C / J        [C] Character & Stats  |  [J] Quest Journal', GLYPH_PALETTE.uiText],
+    ['  TAB / V      [TAB] Full Explored Map  |  [V] Map / 3D View Toggle', GLYPH_PALETTE.uiText],
     ['  M / T        [M] World Map Gate  |  [T] Town Recall Portal', GLYPH_PALETTE.uiText],
-    ['  TOWN SHOPS   B=Blacksmith  A=Alchemist  G=Guild  I=Inn  ^=Gate  P=Portal', GLYPH_PALETTE.item],
-    ['  F10 / ESC    F10: CRT Monitor OSD  |  ESC: Menu / Exit to DOS', GLYPH_PALETTE.uiDim],
+    ['  TOWN SHOPS   B=Blacksmith A=Alchemist G=Guild I=Inn ^=Gate P=Portal', GLYPH_PALETTE.item],
+    ['  ESC / H      [ESC] Pause / Save / Back  |  [H] Help (Hold 2s: Debug)', GLYPH_PALETTE.uiDim],
   ];
   lines.forEach(([txt, col], idx) => {
     grid.text(4, 3 + idx, fitText(txt, 72, 'clip'), col);
@@ -382,36 +397,251 @@ export function renderSkillHotbar(
   core: CryptOfEchoes2Core,
   rect: PanelRect
 ): void {
-  const potCount = core.potionCount;
   grid.box(rect.x, rect.y, rect.w, rect.h, {
     color: GLYPH_PALETTE.uiFrame,
-    title: `SKILLS & ITEMS [POT:${potCount}]`,
+    title: 'QUICK SLOTS [S] MENU',
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
   const rowY = rect.y + 1;
-  const hasPot = potCount > 0;
-  const canStrike = core.ep >= 6;
-  const canHeal = core.level >= 5 && core.ep >= 8;
-  const canGuard = core.level >= 10 && core.ep >= 7;
-
-  const slots: Array<{ text: string; color: CellColor }> = [
-    { text: '[1]POT', color: hasPot ? GLYPH_PALETTE.good : GLYPH_PALETTE.uiDim },
-    { text: '[2]STR', color: canStrike ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiDim },
-    { text: core.level < 5 ? '[3]L.5' : '[3]HEL', color: canHeal ? '#55ffff' : GLYPH_PALETTE.uiDim },
-    { text: core.level < 10 ? '[4]L10' : '[4]GRD', color: canGuard ? '#ffaa55' : GLYPH_PALETTE.uiDim },
-    { text: '[5]', color: GLYPH_PALETTE.uiDim },
-    { text: '[6]', color: GLYPH_PALETTE.uiDim },
-    { text: '[7]', color: GLYPH_PALETTE.uiDim },
-    { text: '[8]', color: GLYPH_PALETTE.uiDim },
-    { text: '[9]', color: GLYPH_PALETTE.uiDim },
-  ];
-
   let curX = rect.x + 2;
-  slots.forEach((s) => {
-    grid.text(curX, rowY, s.text, s.color);
-    curX += s.text.length + 1;
+
+  for (let i = 0; i < 9; i++) {
+    if (i === 3 || i === 5) {
+      grid.put(curX, rowY, '│', GLYPH_PALETTE.uiFrame);
+      curX += 1;
+    }
+
+    const val = core.quickSlots[i] ?? null;
+    let tag = '--';
+    let tagColor: CellColor = GLYPH_PALETTE.uiDim;
+    let numColor: CellColor = GLYPH_PALETTE.uiDim;
+
+    if (i <= 2) {
+      if (val) {
+        if (core.equipped.weapon?.uid === val) {
+          tag = getWeaponShortTag(core.equipped.weapon.name);
+          tagColor = 'inverseBright';
+          numColor = GLYPH_PALETTE.uiHighlight;
+        } else {
+          const inBag = core.inventory.find(
+            (it) => it.kind === 'gear' && it.slot === 'weapon' && it.uid === val
+          );
+          if (inBag) {
+            tag = getWeaponShortTag(inBag.name);
+            tagColor = GLYPH_PALETTE.item;
+            numColor = GLYPH_PALETTE.uiText;
+          } else {
+            tag = core.quickSlotLabels[i] ?? '--';
+            tagColor = GLYPH_PALETTE.uiDim;
+            numColor = GLYPH_PALETTE.uiDim;
+          }
+        }
+      }
+    } else if (i <= 4) {
+      if (val) {
+        const count = core.getQuickSlotPotionCount(val);
+        tag = getPotionShortTag(val as PotionId, count);
+        const isEp = POTION_DEFS[val as PotionId]?.restoresEp;
+        if (count > 0) {
+          tagColor = isEp ? GLYPH_PALETTE.cyan : GLYPH_PALETTE.good;
+          numColor = GLYPH_PALETTE.uiText;
+        } else {
+          tagColor = GLYPH_PALETTE.uiDim;
+          numColor = GLYPH_PALETTE.uiDim;
+        }
+      }
+    } else {
+      if (val) {
+        const ab = getAbilityById(val);
+        if (ab) {
+          tag = getAbilityShortTag(ab.id);
+          const unlocked = core.level >= ab.unlockLevel;
+          const canCast = unlocked && core.ep >= ab.epCost;
+          if (canCast) {
+            tagColor =
+              ab.id === 'heal'
+                ? '#55ffff'
+                : ab.id === 'guard'
+                  ? '#ffaa55'
+                  : GLYPH_PALETTE.uiHighlight;
+            numColor = GLYPH_PALETTE.uiText;
+          } else {
+            tagColor = GLYPH_PALETTE.uiDim;
+            numColor = GLYPH_PALETTE.uiDim;
+          }
+        }
+      }
+    }
+
+    grid.text(curX, rowY, `[${i + 1}]`, numColor);
+    grid.text(curX + 3, rowY, tag, tagColor);
+    curX += 5;
+  }
+}
+
+export function renderSkillTargetBanner(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core
+): void {
+  const st = core.skillTargetState;
+  if (!st || st.targets.length === 0) return;
+  const ab = getAbilityById(st.skillId);
+  const tgt = st.targets[st.cursor] ?? st.targets[0]!;
+  const bx = 10;
+  const by = 1;
+  const bw = 60;
+  const bh = 4;
+  grid.fill(bx + 1, by + 1, bw, bh, ' ', 'dim');
+  grid.fill(bx, by, bw, bh, ' ', '#aaaaaa');
+  grid.box(bx, by, bw, bh, {
+    color: '#5555ff',
+    double: true,
+    title: ` TARGET: ${ab?.name ?? 'SKILL'} `,
+    titleColor: '#ffffff',
   });
+  grid.textCentered(
+    by + 1,
+    fitText(`${tgt.name} (HP ${tgt.hp}/${tgt.maxHp})  [${st.cursor + 1}/${st.targets.length}]`, bw - 4, 'clip'),
+    '#ffff55',
+    bx,
+    bw
+  );
+  grid.textCentered(
+    by + 2,
+    fitText('[LEFT/RIGHT] SWITCH   [ENTER] STRIKE   [ESC] CANCEL', bw - 4, 'clip'),
+    '#ffffff',
+    bx,
+    bw
+  );
+}
+
+export function renderSkillMenuOverlay(
+  grid: CharGrid,
+  core: CryptOfEchoes2Core
+): void {
+  if (!core.skillMenuOpen) return;
+  const bx = 8;
+  const by = 3;
+  const bw = 64;
+  const bh = 18;
+  const innerX = bx + 2;
+  const innerW = bw - 4; // 60
+
+  // Black drop shadow (+2 cols right, +1 row down)
+  grid.fill(bx + 2, by + 1, bw, bh, ' ', 'dim');
+  // Window backdrop & DOS EDIT.COM blue/grey frame
+  grid.fill(bx, by, bw, bh, ' ', '#aaaaaa');
+  grid.box(bx, by, bw, bh, {
+    color: '#5555ff',
+    double: true,
+    title: ' SKILLS & SPELLS ',
+    titleColor: '#ffffff',
+  });
+
+  grid.text(
+    innerX,
+    by + 1,
+    fitText(`EP: ${core.ep}/${core.maxEp}   LV: ${core.level}   SPELL PWR: ${core.spellPower}`, innerW, 'clip'),
+    '#aaaaaa'
+  );
+  grid.text(innerX, by + 2, '─'.repeat(innerW), '#5555ff');
+
+  const renderAbilityRow = (
+    ab: SkillDef,
+    globalIdx: number,
+    rowY: number
+  ): void => {
+    const sel = core.skillCursor === globalIdx;
+    const unlocked = core.level >= ab.unlockLevel;
+    const hasEp = core.ep >= ab.epCost;
+    const assignedIdx = core.quickSlots.findIndex(
+      (v, i) => i >= 5 && i <= 8 && v === ab.id
+    );
+    const slotTag = assignedIdx >= 5 ? `[${assignedIdx + 1}]` : '[ ]';
+    const costTag = unlocked
+      ? `${String(ab.epCost).padStart(2, ' ')}EP`
+      : `LV${String(ab.unlockLevel).padStart(2, ' ')}`;
+    const rowStr = `${sel ? '>' : ' '} ${slotTag} ${ab.name.padEnd(13, ' ')} ${costTag}  ${ab.shortEffect}`;
+    const col: CellColor = sel
+      ? 'inverseBright'
+      : !unlocked
+        ? 'dim'
+        : hasEp
+          ? '#ffffff'
+          : '#aaaaaa';
+    grid.text(innerX, rowY, fitText(rowStr.padEnd(innerW, ' '), innerW, 'clip'), col);
+  };
+
+  grid.text(innerX, by + 3, 'SKILLS', '#ffffff');
+  if (SKILLS.length === 0) {
+    grid.text(innerX + 2, by + 4, '(none learned)', '#aaaaaa');
+  } else {
+    SKILLS.forEach((sk, idx) => {
+      renderAbilityRow(sk, idx, by + 4 + idx);
+    });
+  }
+
+  const spellsHeaderY = by + 4 + Math.max(1, SKILLS.length) + 1;
+  grid.text(innerX, spellsHeaderY, 'SPELLS', '#ffffff');
+  if (SPELLS.length === 0) {
+    grid.text(innerX + 2, spellsHeaderY + 1, '(none learned)', '#aaaaaa');
+  } else {
+    SPELLS.forEach((sp, idx) => {
+      if (spellsHeaderY + 1 + idx < by + 12) {
+        renderAbilityRow(sp, SKILLS.length + idx, spellsHeaderY + 1 + idx);
+      }
+    });
+  }
+
+  grid.text(innerX, by + 12, '─'.repeat(innerW), '#5555ff');
+  const selected = ALL_ABILITIES[core.skillCursor] ?? ALL_ABILITIES[0];
+  if (selected) {
+    const canHint =
+      core.level < selected.unlockLevel
+        ? `Unlocks at LV ${selected.unlockLevel}. `
+        : core.ep < selected.epCost
+          ? `Need ${selected.epCost} EP. `
+          : '[ENTER] Cast  ';
+    grid.text(
+      innerX,
+      by + 13,
+      fitText(`${canHint}${selected.description}`, innerW, 'clip'),
+      '#aaaaaa'
+    );
+  }
+
+  if (core.skillMenuNotice) {
+    const isErr =
+      core.skillMenuNotice.includes('FOR ') ||
+      core.skillMenuNotice.includes('Not enough') ||
+      core.skillMenuNotice.includes('unlocks') ||
+      core.skillMenuNotice.includes('not assigned') ||
+      core.skillMenuNotice.includes('No adjacent');
+    grid.text(
+      innerX,
+      by + 14,
+      fitText(core.skillMenuNotice, innerW, 'clip'),
+      isErr ? '#ff5555' : '#ffff55'
+    );
+  } else {
+    const slotSummary = [5, 6, 7, 8]
+      .map((idx) => {
+        const id = core.quickSlots[idx];
+        return `[${idx + 1}]${id ? getAbilityShortTag(id) : '--'}`;
+      })
+      .join('  ');
+    grid.text(innerX, by + 14, fitText(`SKILL SLOTS: ${slotSummary}`, innerW, 'clip'), '#aaaaaa');
+  }
+
+  grid.text(innerX, by + 15, '─'.repeat(innerW), '#5555ff');
+  grid.textCentered(
+    by + 16,
+    fitText('SHIFT+6..9 = ASSIGN  DEL = CLEAR  ESC = CLOSE', innerW, 'clip'),
+    '#ffffff',
+    bx,
+    bw
+  );
 }
 
 export function renderResourceBarsRow(
@@ -530,9 +760,15 @@ function renderDungeonScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
   const viewBtn = layout.mode === 'mapMain' ? '[V] VIEW' : '[V] MAP';
   grid.textCentered(
     layout.footerY,
-    fitText(`[TAB] MAP   ${viewBtn}   [C] CHAR   [I] INV   [H] HELP`, 78, 'clip'),
+    fitText(`[TAB] MAP  ${viewBtn}  [C] CHAR  [I] INV  [S] SKL  [H] HELP`, 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
+
+  if (core.skillTargetState) {
+    renderSkillTargetBanner(grid, core);
+  } else if (core.skillMenuOpen) {
+    renderSkillMenuOverlay(grid, core);
+  }
 }
 
 function isTileInCurrentSight(fl: FloorState, core: CryptOfEchoes2Core, mx: number, my: number): boolean {
@@ -627,11 +863,15 @@ function renderDungeonAutomap(
         const inSight = isTileInCurrentSight(fl, core, mx, my);
         const foe = core.monsterAt(mx, my);
         if (foe) {
-          const foeColor: CellColor = foe.isBoss
-            ? GLYPH_PALETTE.boss
-            : inSight
-              ? '#ff5555'
-              : '#aa5500';
+          const isTarget =
+            core.skillTargetState?.targets[core.skillTargetState.cursor]?.uid === foe.uid;
+          const foeColor: CellColor = isTarget
+            ? 'inverseBright'
+            : foe.isBoss
+              ? GLYPH_PALETTE.boss
+              : inSight
+                ? '#ff5555'
+                : '#aa5500';
           grid.put(gx, gy, foe.isBoss ? 'B' : '!', foeColor);
           continue;
         }
@@ -791,23 +1031,22 @@ export function renderStatusBox(
     fullStats.length <= innerW ? fullStats : midStats.length <= innerW ? midStats : compactStats;
   grid.text(rect.x + 2, rect.y + 4, scrollText(statsLine, innerW, core.clock), GLYPH_PALETTE.item);
 
+  const pathTitle = core.characterPath.fullTitle;
   if (rect.h >= 7) {
     if (core.screen === 'town' && core.activeSignpost) {
       grid.text(rect.x + 2, rect.y + 5, scrollText(core.activeSignpost, innerW, core.clock), GLYPH_PALETTE.item);
     } else if (core.unspentPoints > 0) {
-      grid.text(
-        rect.x + 2,
-        rect.y + 5,
-        fitText(`Unspent points: ${core.unspentPoints} [C]`, innerW, 'clip'),
-        GLYPH_PALETTE.uiHighlight
-      );
+      const ptsTag = ` +${core.unspentPoints}[C]`;
+      const avail = Math.max(6, innerW - ptsTag.length);
+      const pTxt = fitText(pathTitle, avail, 'clip');
+      grid.text(rect.x + 2, rect.y + 5, pTxt, GLYPH_PALETTE.good);
+      grid.text(rect.x + 2 + Math.min(avail, pTxt.length), rect.y + 5, ptsTag, GLYPH_PALETTE.uiHighlight);
     } else {
-      const wName = core.equipped.weapon?.name ?? 'NONE';
       grid.text(
         rect.x + 2,
         rect.y + 5,
-        `WPN: ${scrollText(wName, Math.max(4, innerW - 5), core.clock)}`,
-        GLYPH_PALETTE.uiDim
+        scrollText(`PATH: ${pathTitle}`, innerW, core.clock),
+        GLYPH_PALETTE.good
       );
     }
   }
@@ -976,41 +1215,119 @@ function renderCharacterScreen(grid: CharGrid, core: CryptOfEchoes2Core): void {
   const pendingTotal =
     core.pendingStats.str + core.pendingStats.agi + core.pendingStats.vit + core.pendingStats.ene;
   const remaining = core.unspentPoints - pendingTotal;
+  const previewStats = {
+    str: core.stats.str + core.pendingStats.str,
+    agi: core.stats.agi + core.pendingStats.agi,
+    vit: core.stats.vit + core.pendingStats.vit,
+    ene: core.stats.ene + core.pendingStats.ene,
+  };
+  const eff = computeHeroStatEffects(previewStats);
 
-  grid.put(6, 3, core.playerSymbol, core.playerColorHex);
+  grid.put(6, 2, core.playerSymbol, core.playerColorHex);
   grid.text(
     8,
-    3,
+    2,
     fitText(
-      `${core.heroName}   LEVEL: ${core.level}/${GAME2_CONFIG.maxLevel}   EXP: ${formatExpDisplay(core.exp)}/${formatExpDisplay(GAME2_CONFIG.expToNextLevel(core.level))}`,
+      `${core.heroName}   LV: ${core.level}/${GAME2_CONFIG.maxLevel}   EXP: ${formatExpDisplay(core.exp)}/${formatExpDisplay(GAME2_CONFIG.expToNextLevel(core.level))}   GOLD: ${core.gold}G   SLAIN: ${core.slainCount}`,
       66,
       'clip'
     ),
     GLYPH_PALETTE.uiTitle
   );
-  grid.text(6, 4, fitText(`HP: ${core.hp}/${core.maxHp}   EP: ${core.ep}/${core.maxEp}   ATK: ${core.totalAtk}   DEF: ${core.totalDef}`, 68, 'clip'), GLYPH_PALETTE.uiText);
-  grid.text(6, 5, fitText(`GOLD: ${core.gold}G   FOES SLAIN: ${core.slainCount}`, 68, 'clip'), GLYPH_PALETTE.item);
-  grid.text(6, 7, fitText(`UNSPENT STAT POINTS: ${remaining}`, 68, 'clip'), remaining > 0 ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiTitle);
+  const rankNote = eff.path.nextRankAt
+    ? `${eff.path.investedTotal} pts, next ${eff.path.nextRankAt}`
+    : `${eff.path.investedTotal} pts, MAX`;
+  grid.text(
+    6,
+    3,
+    scrollText(`PATH : ${eff.path.fullTitle} (${rankNote})`, 68, core.clock),
+    GLYPH_PALETTE.item
+  );
+  grid.text(
+    6,
+    4,
+    scrollText(`BONUS: ${eff.path.bonusDesc}`, 68, core.clock),
+    GLYPH_PALETTE.good
+  );
+  grid.text(
+    6,
+    5,
+    fitText(
+      `HP: ${core.hp}/${core.maxHp}   EP: ${core.ep}/${core.maxEp}   ATK: ${core.totalAtk}   DEF: ${core.totalDef}   BAG: ${core.inventory.length}/${eff.maxBagSlots}`,
+      68,
+      'clip'
+    ),
+    GLYPH_PALETTE.uiText
+  );
+  grid.text(6, 6, '─'.repeat(68), GLYPH_PALETTE.uiDim);
+  grid.text(
+    6,
+    7,
+    fitText(`UNSPENT STAT POINTS: ${remaining}`, 68, 'clip'),
+    remaining > 0 ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiTitle
+  );
 
-  const rows: Array<{ key: StatKey; name: string; desc: string }> = [
-    { key: 'str', name: 'STRENGTH', desc: 'Melee damage & heavy gear requirement' },
-    { key: 'agi', name: 'AGILITY', desc: 'Hit chance, dodge & critical chance' },
-    { key: 'vit', name: 'VITALITY', desc: 'Max HP (+5/pt) & passive HP regen' },
-    { key: 'ene', name: 'ENERGY', desc: 'Max EP (+4/pt) & passive EP regen' },
+  const rows: Array<{ key: StatKey; tag: string; summary: string }> = [
+    {
+      key: 'str',
+      tag: 'STR',
+      summary: `atk +${eff.strAtk}  slots ${eff.maxBagSlots} (+${eff.bonusBagSlots})`,
+    },
+    {
+      key: 'agi',
+      tag: 'AGI',
+      summary: `hit +${eff.agiHitBonusPct}%  dodge ${eff.dodgeChancePct}%  crit ${eff.critChancePct}%  flee ${eff.fleeChancePct}%  turn +${eff.turnOrderPct}%`,
+    },
+    {
+      key: 'vit',
+      tag: 'VIT',
+      summary: `hp +${eff.vitHpBonus}  def +${eff.vitDefBonus}  res ${eff.statusResistPct}%  reg +${eff.hpRegenAmount}/${eff.hpRegenSteps}st`,
+    },
+    {
+      key: 'ene',
+      tag: 'ENE',
+      summary: `ep +${eff.eneEpBonus}  spell +${eff.spellPower}  reg +${eff.epRegenAmount}/${eff.epRegenSteps}st`,
+    },
   ];
 
   rows.forEach((r, idx) => {
     const sel = idx === core.charCursor;
-    const base = core.stats[r.key];
+    const val = previewStats[r.key];
     const add = core.pendingStats[r.key];
-    const line = `${sel ? '>' : ' '} ${r.name.padEnd(10, ' ')}: ${String(base).padStart(3, ' ')} ${add > 0 ? `(+${add})` : '     '}  - ${r.desc}`;
-    grid.text(6, 9 + idx * 2, fitText(line, 68, 'clip'), sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText);
+    const addTag = add > 0 ? `(+${add})` : '    ';
+    const leftCol = `${sel ? '>' : ' '} ${r.tag} ${String(val).padStart(3, ' ')}${addTag.padEnd(5, ' ')}`;
+    const line = `${leftCol} ${r.summary}`;
+    grid.text(
+      6,
+      9 + idx * 2,
+      fitText(line, 68, 'clip'),
+      sel ? GLYPH_PALETTE.uiHighlight : GLYPH_PALETTE.uiText
+    );
   });
 
-  grid.text(6, 18, scrollText(`WEAPON: ${core.equipped.weapon?.name ?? 'NONE'}   ARMOR: ${core.equipped.armor?.name ?? 'NONE'}`, 68, core.clock), GLYPH_PALETTE.uiDim);
-  grid.text(6, 19, scrollText(`CHARM : ${core.equipped.charm?.name ?? 'NONE'}`, 68, core.clock), GLYPH_PALETTE.uiDim);
+  grid.text(6, 17, '─'.repeat(68), GLYPH_PALETTE.uiDim);
+  grid.text(
+    6,
+    18,
+    scrollText(
+      `WEAPON: ${core.equipped.weapon?.name ?? 'NONE'}   ARMOR: ${core.equipped.armor?.name ?? 'NONE'}`,
+      68,
+      core.clock
+    ),
+    GLYPH_PALETTE.uiDim
+  );
+  grid.text(
+    6,
+    19,
+    scrollText(
+      `CHARM : ${core.equipped.charm?.name ?? 'NONE'}   SPELL PWR: ${eff.spellPower}`,
+      68,
+      core.clock
+    ),
+    GLYPH_PALETTE.uiDim
+  );
 
-  grid.textCentered(23, fitText('[UP/DN] STAT  [+/- or L/R] ADJUST  [ENTER] CONFIRM  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
+  grid.textCentered(23, fitText('[UP/DN] STAT  [LEFT/RIGHT] ADJUST  [ENTER] CONFIRM  [ESC] BACK', 78, 'clip'), GLYPH_PALETTE.uiDim);
 }
 
 // ==================== JOURNAL SCREEN ====================

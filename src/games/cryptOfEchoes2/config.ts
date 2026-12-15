@@ -40,11 +40,103 @@ export function computeGoldDrop(
   return Math.max(1, Math.round(baseGold * (1 + 0.04 * lv) * Math.max(0.1, mapTier) * randFactor));
 }
 
+export const STAT_SYSTEM_CONFIG = {
+  baseStat: 5,
+
+  str: {
+    meleeAtkPerPoint: 1.0,
+    baseBackpackCapacity: 20,
+    strPerExtraSlot: 5,
+  },
+
+  agi: {
+    baseHitChance: 0.78,
+    hitPerPoint: 0.01,
+    minHitChance: 0.45,
+    maxHitChance: 0.96,
+    baseDodgeChance: 0.02,
+    dodgePerPoint: 0.006,
+    maxDodgeChance: 0.45,
+    baseCritChance: 0.05,
+    critPerPoint: 0.006,
+    maxCritChance: 0.5,
+    critMultiplier: 1.65,
+    turnOrderBaseChance: 0.04,
+    turnOrderPerPoint: 0.008,
+    maxTurnOrderChance: 0.45,
+    fleeBaseChance: 0.55,
+    fleePerPoint: 0.015,
+    maxFleeChance: 0.95,
+  },
+
+  vit: {
+    hpPerPoint: 5,
+    defPerPoint: 0.4,
+    baseStatusResist: 0.04,
+    statusResistPerPoint: 0.012,
+    maxStatusResist: 0.75,
+    hpRegenBaseSteps: 8,
+    vitPerRegenStepReduction: 4,
+    hpRegenMinSteps: 2,
+    hpRegenBonusEvery: 40,
+  },
+
+  ene: {
+    epPerPoint: 4,
+    spellPowerBase: 4,
+    spellPowerPerPoint: 1.5,
+    epRegenBaseSteps: 7,
+    enePerRegenStepReduction: 4,
+    epRegenMinSteps: 2,
+    epRegenBonusEvery: 40,
+  },
+
+  gearReq: {
+    // Late tiers (6..8) require 60-150 in their primary stat (scaled up to LV 120)
+    primaryByTier: [0, 5, 12, 21, 32, 46, 62, 85, 115] as readonly number[],
+    spreadByTier: [0, 0, 3, 5, 6, 9, 14, 20, 30] as readonly number[],
+    maxLateTierStatReq: 150,
+    levelReqPerTierAbove1: 4,
+  },
+
+  path: {
+    minInvestedForPath: 10,
+    singleStatShareThreshold: 0.5,
+    ranks: [
+      { maxInvestedExclusive: 40, tier: 1, title: 'Novice' },
+      { maxInvestedExclusive: 120, tier: 2, title: 'Adept' },
+      { maxInvestedExclusive: 250, tier: 3, title: 'Expert' },
+      { maxInvestedExclusive: Infinity, tier: 4, title: 'Master' },
+    ] as readonly { maxInvestedExclusive: number; tier: number; title: string }[],
+    bonuses: {
+      wanderer: { maxHpPerRank: 4, meleeAtkPerRank: 1 },
+      warrior: { meleeAtkPerRank: 3 },
+      rogue: { critPerRank: 0.03, dodgePerRank: 0.02 },
+      guardian: { maxHpPerRank: 14, statusResistPerRank: 0.06 },
+      mage: { spellPowerPerRank: 4, epRegenBonusPerRank: 1 },
+      duelist: { hitPerRank: 0.03, meleeAtkPerRank: 2 },
+      knight: { defPerRank: 2, maxHpPerRank: 8 },
+      battle_mage: { maxEpPerRank: 8, meleeAtkPerRank: 2 },
+      skirmisher: { dodgePerRank: 0.03, defPerRank: 1 },
+      trickster: { critPerRank: 0.02, spellPowerPerRank: 3 },
+      cleric: { healMultPerRank: 0.1, spellPowerPerRank: 3 },
+    },
+  },
+} as const;
+
+export function getMaxInventoryCapacity(str: number): number {
+  const safeStr = Math.max(0, Math.floor(str));
+  return (
+    STAT_SYSTEM_CONFIG.str.baseBackpackCapacity +
+    Math.floor(safeStr / STAT_SYSTEM_CONFIG.str.strPerExtraSlot)
+  );
+}
+
 export const GAME2_CONFIG = {
   maxLevel: MAX_LEVEL,
   statPointsPerLevel: 5,
-  baseStat: 5,
-  inventoryCapacity: 20,
+  baseStat: STAT_SYSTEM_CONFIG.baseStat,
+  inventoryCapacity: STAT_SYSTEM_CONFIG.str.baseBackpackCapacity,
   maxActiveQuests: 5,
 
   // Resource & Leveling Formulas
@@ -53,25 +145,35 @@ export const GAME2_CONFIG = {
     return EXP_NEED_TABLE[lv] ?? Math.round(40 * Math.pow(lv, 1.5));
   },
   maxHpFor: (vitality: number, level: number): number =>
-    20 + vitality * 5 + level * 3,
+    20 + vitality * STAT_SYSTEM_CONFIG.vit.hpPerPoint + level * 3,
   maxEpFor: (energy: number): number =>
-    10 + energy * 4,
+    10 + energy * STAT_SYSTEM_CONFIG.ene.epPerPoint,
 
-  // Combat Formulas
-  baseHitChance: 0.78,
-  agilityHitBonusPerPoint: 0.01,
-  agilityDodgePerPoint: 0.006,
-  maxHitChance: 0.96,
-  minHitChance: 0.45,
-  baseCritChance: 0.05,
-  agilityCritPerPoint: 0.006,
-  critMultiplier: 1.65,
-  baseFleeChance: 0.55,
-  agilityFleePerPoint: 0.015,
+  // Combat Formulas (derived from STAT_SYSTEM_CONFIG)
+  baseHitChance: STAT_SYSTEM_CONFIG.agi.baseHitChance,
+  agilityHitBonusPerPoint: STAT_SYSTEM_CONFIG.agi.hitPerPoint,
+  agilityDodgePerPoint: STAT_SYSTEM_CONFIG.agi.dodgePerPoint,
+  maxHitChance: STAT_SYSTEM_CONFIG.agi.maxHitChance,
+  minHitChance: STAT_SYSTEM_CONFIG.agi.minHitChance,
+  baseCritChance: STAT_SYSTEM_CONFIG.agi.baseCritChance,
+  agilityCritPerPoint: STAT_SYSTEM_CONFIG.agi.critPerPoint,
+  critMultiplier: STAT_SYSTEM_CONFIG.agi.critMultiplier,
+  baseFleeChance: STAT_SYSTEM_CONFIG.agi.fleeBaseChance,
+  agilityFleePerPoint: STAT_SYSTEM_CONFIG.agi.fleePerPoint,
 
-  // Passive Regeneration (steps/turns per +1 point)
-  hpRegenInterval: (vitality: number): number => Math.max(2, 8 - Math.floor(vitality / 4)),
-  epRegenInterval: (energy: number): number => Math.max(2, 7 - Math.floor(energy / 4)),
+  // Passive Regeneration (steps/turns per tick)
+  hpRegenInterval: (vitality: number): number =>
+    Math.max(
+      STAT_SYSTEM_CONFIG.vit.hpRegenMinSteps,
+      STAT_SYSTEM_CONFIG.vit.hpRegenBaseSteps -
+        Math.floor(vitality / STAT_SYSTEM_CONFIG.vit.vitPerRegenStepReduction)
+    ),
+  epRegenInterval: (energy: number): number =>
+    Math.max(
+      STAT_SYSTEM_CONFIG.ene.epRegenMinSteps,
+      STAT_SYSTEM_CONFIG.ene.epRegenBaseSteps -
+        Math.floor(energy / STAT_SYSTEM_CONFIG.ene.enePerRegenStepReduction)
+    ),
 
   // Skills
   guardDurationTurns: 3,
@@ -305,10 +407,10 @@ export function computeHudLayout(
   const rightX = 1 + leftW;
   const rightW = safeCols - 2 - leftW;
 
-  const mapH = 11;
   const skillsH = 3;
-  const barsY = 1 + mapH + skillsH; // 15
-  const chronicleH = safeRows - 1 - (barsY + 1); // 24 - 16 = 8
+  const chronicleH = 6; // 4 inner text rows + 2 border rows
+  const mapH = Math.max(11, safeRows - 1 - 1 - skillsH - chronicleH - 1); // 13 rows at 80x25
+  const barsY = 1 + mapH + skillsH; // 17 at 80x25
 
   const view3dH = 8;
   const statusH = 7;

@@ -1,7 +1,7 @@
 import type { CellColor } from '../../engine/grid';
 import { CharGrid } from '../../engine/grid';
-import { compareGearItem, type GearItem } from './compare';
-import { fitText, GAME2_CONFIG, GLYPH_PALETTE, scrollText } from './config';
+import { compareGearItem, formatMissingRequirementText, type GearItem } from './compare';
+import { fitText, GLYPH_PALETTE, scrollText } from './config';
 import { TOWN_ART, getItemSellValue, type EquipSlot, type InventoryItem } from './data';
 import type { CryptOfEchoes2Core } from './engine';
 import { renderTopBar, renderWrappedLogBlock } from './renderer';
@@ -59,11 +59,24 @@ export function drawCompareBox(
       fitText(opts.buyPrice !== undefined ? `PRICE: ${opts.buyPrice}G` : `SELL : +${sellVal}G`, innerW, 'clip'),
       GLYPH_PALETTE.item
     );
+    const qSlotIdx = core.quickSlots.findIndex(
+      (v, i) => i >= 3 && i <= 4 && v === candidate.potionId
+    );
     grid.text(
       x + 2,
       y + 9,
       fitText(`PACK : ${core.potionCount} potion(s) carried`, innerW, 'clip'),
       GLYPH_PALETTE.uiDim
+    );
+    grid.text(
+      x + 2,
+      y + 10,
+      fitText(
+        qSlotIdx >= 3 ? `QUICK: Slot [${qSlotIdx + 1}] ([DEL] clear)` : 'QUICK: [SHIFT+4/5] assign',
+        innerW,
+        'clip'
+      ),
+      qSlotIdx >= 3 ? GLYPH_PALETTE.good : GLYPH_PALETTE.uiDim
     );
     return;
   }
@@ -82,7 +95,7 @@ export function drawCompareBox(
     grid.text(
       x + 2,
       y + 9,
-      fitText(opts.isShopSell ? `SELL  : +${sellVal}G [ENTER/S]` : 'SELL  : Blacksmith/Alchemist', innerW, 'clip'),
+      fitText(opts.isShopSell ? `SELL  : +${sellVal}G [ENTER/L]` : 'SELL  : Blacksmith/Alchemist', innerW, 'clip'),
       GLYPH_PALETTE.good
     );
     return;
@@ -148,11 +161,11 @@ export function drawCompareBox(
   }
 
   // Requirements & Cannot Equip warning
-  const reqTxt = `REQ: LV ${candidate.reqLevel} STR ${candidate.reqStr}`;
   if (!cmp.canEquip) {
-    grid.text(x + 2, nextRow, fitText(`${reqTxt}  CANNOT EQUIP`, innerW, 'clip'), GLYPH_PALETTE.bad);
+    const warnTxt = formatMissingRequirementText(cmp.missingReqs);
+    grid.text(x + 2, nextRow, scrollText(warnTxt, innerW, core.clock), GLYPH_PALETTE.bad);
   } else {
-    grid.text(x + 2, nextRow, fitText(`${reqTxt}  [OK]`, innerW, 'clip'), GLYPH_PALETTE.good);
+    grid.text(x + 2, nextRow, fitText(`REQ: ${cmp.reqSummary}  [OK]`, innerW, 'clip'), GLYPH_PALETTE.good);
   }
   nextRow++;
 
@@ -215,7 +228,7 @@ export function renderShopCompareLeft(grid: CharGrid, core: CryptOfEchoes2Core):
   grid.text(
     VP_X + 2,
     6,
-    fitText(`GOLD:${core.gold}G  BAG:${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity}`, 38, 'clip'),
+    fitText(`GOLD:${core.gold}G  BAG:${core.inventory.length}/${core.maxInventoryCapacity}`, 38, 'clip'),
     GLYPH_PALETTE.item
   );
   grid.text(VP_X + 2, 7, scrollText(core.townNotice, 38, core.clock), GLYPH_PALETTE.uiText);
@@ -269,7 +282,7 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
   const bagFocused = core.invFocus === 'bag';
   grid.box(2, 6, 36, 15, {
     color: bagFocused ? GLYPH_PALETTE.uiTitle : GLYPH_PALETTE.uiFrame,
-    title: fitText(`PACK (${core.inventory.length}/${GAME2_CONFIG.inventoryCapacity})`, 32, 'clip'),
+    title: fitText(`PACK (${core.inventory.length}/${core.maxInventoryCapacity})`, 32, 'clip'),
     titleColor: GLYPH_PALETTE.uiTitle,
   });
 
@@ -306,15 +319,15 @@ export function renderInventoryScreen(grid: CharGrid, core: CryptOfEchoes2Core):
 
   // Log & Keys
   renderWrappedLogBlock(grid, core.logs, 2, 21, 76, 2, GLYPH_PALETTE.item);
-  const sellHint = core.returnScreen === 'town' ? ' [S] SELL' : '';
+  const sellHint = core.returnScreen === 'town' ? ' [L] SELL' : '';
   grid.textCentered(
     23,
-    fitText(`[UP/DN] SEL [TAB] EQ/BAG [ENT] USE [D] DROP${sellHint} [ESC] BACK`, 78, 'clip'),
+    fitText(`[UP/DN] SEL [TAB] EQ/BAG [ENT] USE [X] DROP${sellHint} [SH+1-5] SLOT [ESC]`, 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
   grid.textCentered(
     24,
-    fitText('BADGES: ▲ UPGRADE  ▼ DOWNGRADE  = SAME  ! UNMET REQ', 78, 'clip'),
+    fitText('BADGES: ▲ UPGRADE  ▼ DOWNGRADE  = SAME  ! UNMET REQ  [DEL] CLEAR SLOT', 78, 'clip'),
     GLYPH_PALETTE.uiDim
   );
 }
@@ -327,7 +340,17 @@ function candidateBadgeForItem(
     return { text: 'TRK', color: GLYPH_PALETTE.item };
   }
   if (item.kind === 'potion') {
+    const slotIdx = core.quickSlots.findIndex((v, i) => i >= 3 && i <= 4 && v === item.potionId);
+    if (slotIdx >= 3) {
+      return { text: `[${slotIdx + 1}]`, color: GLYPH_PALETTE.good };
+    }
     return { text: 'POT', color: GLYPH_PALETTE.cyan };
+  }
+  if (item.slot === 'weapon') {
+    const slotIdx = core.quickSlots.findIndex((v, i) => i <= 2 && v === item.uid);
+    if (slotIdx >= 0) {
+      return { text: `[${slotIdx + 1}]`, color: GLYPH_PALETTE.item };
+    }
   }
   const cmp = compareGearItem(item, core.equipped, core.stats, core.level);
   if (!cmp.canEquip) return { text: ' ! ', color: GLYPH_PALETTE.bad };

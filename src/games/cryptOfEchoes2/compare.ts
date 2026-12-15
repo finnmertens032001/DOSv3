@@ -1,5 +1,11 @@
 import { GAME2_CONFIG } from './config';
-import type { EquipSlot, InventoryItem, StatBlock } from './data';
+import {
+  computeHeroStatEffects,
+  getGearRequirements,
+  type EquipSlot,
+  type InventoryItem,
+  type StatBlock,
+} from './data';
 
 /**
  * ============================================================================
@@ -12,12 +18,23 @@ import type { EquipSlot, InventoryItem, StatBlock } from './data';
 export type GearItem = Extract<InventoryItem, { kind: 'gear' }>;
 export type CompareVerdict = 'better' | 'worse' | 'equal' | 'locked';
 
+export interface MissingRequirement {
+  label: 'STR' | 'AGI' | 'VIT' | 'ENE' | 'LV';
+  need: number;
+  have: number;
+}
+
 export interface GearComparison {
   candidate: GearItem;
   equipped: GearItem | null;
   meetsLevel: boolean;
   meetsStr: boolean;
+  meetsAgi: boolean;
+  meetsVit: boolean;
+  meetsEne: boolean;
   canEquip: boolean;
+  missingReqs: MissingRequirement[];
+  reqSummary: string;
   tierDelta: number;
   atkDelta: number;
   defDelta: number;
@@ -45,12 +62,30 @@ export interface GearComparison {
   verdict: CompareVerdict;
 }
 
+export function formatGearReqSummary(item: GearItem): string {
+  const reqs = getGearRequirements(item);
+  const parts: string[] = [`LV ${reqs.level}`];
+  if (reqs.str > 0) parts.push(`STR ${reqs.str}`);
+  if (reqs.agi > 0) parts.push(`AGI ${reqs.agi}`);
+  if (reqs.vit > 0) parts.push(`VIT ${reqs.vit}`);
+  if (reqs.ene > 0) parts.push(`ENE ${reqs.ene}`);
+  return parts.join(' ');
+}
+
+export function formatMissingRequirementText(missingReqs: readonly MissingRequirement[]): string {
+  if (missingReqs.length === 0) return '';
+  // Prefer showing a missing stat first (exact prompt format: "NEEDS STR 40, you have 28")
+  const statFirst = missingReqs.find((r) => r.label !== 'LV') ?? missingReqs[0]!;
+  return `NEEDS ${statFirst.label} ${statFirst.need}, you have ${statFirst.have}`;
+}
+
 export function computeCombatTotals(
   equipped: Record<EquipSlot, GearItem | null>,
   stats: StatBlock,
   level: number
 ): GearComparison['beforeTotals'] {
-  const wAtk = equipped.weapon?.atkBonus ?? 1;
+  const effects = computeHeroStatEffects(stats);
+  const wAtk = equipped.weapon?.atkBonus ?? 0;
   const cAtk = equipped.charm?.atkBonus ?? 0;
   const aDef = equipped.armor?.defBonus ?? 0;
   const cDef = equipped.charm?.defBonus ?? 0;
@@ -63,30 +98,18 @@ export function computeCombatTotals(
     (equipped.armor?.epBonus ?? 0) +
     (equipped.charm?.epBonus ?? 0);
 
-  const atk = wAtk + cAtk + Math.floor(stats.str * 0.8) + Math.floor(level * 0.5);
-  const def = aDef + cDef + Math.floor(stats.vit * 0.35);
-  const maxHp = GAME2_CONFIG.maxHpFor(stats.vit, level) + gearHp;
-  const maxEp = GAME2_CONFIG.maxEpFor(stats.ene) + gearEp;
-
-  const hitChance = Math.max(
-    GAME2_CONFIG.minHitChance,
-    Math.min(
-      GAME2_CONFIG.maxHitChance,
-      GAME2_CONFIG.baseHitChance + (stats.agi - 5) * GAME2_CONFIG.agilityHitBonusPerPoint
-    )
-  );
-  const critChance = Math.min(
-    0.45,
-    GAME2_CONFIG.baseCritChance + (stats.agi - 5) * GAME2_CONFIG.agilityCritPerPoint
-  );
+  const atk = Math.max(1, effects.strAtk + wAtk + cAtk);
+  const def = Math.max(0, effects.vitDefBonus + aDef + cDef);
+  const maxHp = GAME2_CONFIG.maxHpFor(stats.vit, level) + effects.path.maxHpBonus + gearHp;
+  const maxEp = GAME2_CONFIG.maxEpFor(stats.ene) + effects.path.maxEpBonus + gearEp;
 
   return {
     atk,
     def,
     maxHp,
     maxEp,
-    hitPct: Math.round(hitChance * 100),
-    critPct: Math.round(critChance * 100),
+    hitPct: Math.round(effects.hitChance * 100),
+    critPct: Math.round(effects.critChance * 100),
   };
 }
 
@@ -97,9 +120,22 @@ export function compareGearItem(
   level: number
 ): GearComparison {
   const cur = equipped[candidate.slot];
-  const meetsLevel = level >= candidate.reqLevel;
-  const meetsStr = stats.str >= candidate.reqStr;
-  const canEquip = meetsLevel && meetsStr;
+  const reqs = getGearRequirements(candidate);
+  const meetsLevel = level >= reqs.level;
+  const meetsStr = stats.str >= reqs.str;
+  const meetsAgi = stats.agi >= reqs.agi;
+  const meetsVit = stats.vit >= reqs.vit;
+  const meetsEne = stats.ene >= reqs.ene;
+
+  const missingReqs: MissingRequirement[] = [];
+  if (!meetsStr) missingReqs.push({ label: 'STR', need: reqs.str, have: stats.str });
+  if (!meetsAgi) missingReqs.push({ label: 'AGI', need: reqs.agi, have: stats.agi });
+  if (!meetsVit) missingReqs.push({ label: 'VIT', need: reqs.vit, have: stats.vit });
+  if (!meetsEne) missingReqs.push({ label: 'ENE', need: reqs.ene, have: stats.ene });
+  if (!meetsLevel) missingReqs.push({ label: 'LV', need: reqs.level, have: level });
+
+  const canEquip = missingReqs.length === 0;
+  const reqSummary = formatGearReqSummary(candidate);
 
   const nextEquipped: Record<EquipSlot, GearItem | null> = {
     ...equipped,
@@ -135,7 +171,12 @@ export function compareGearItem(
     equipped: cur,
     meetsLevel,
     meetsStr,
+    meetsAgi,
+    meetsVit,
+    meetsEne,
     canEquip,
+    missingReqs,
+    reqSummary,
     tierDelta,
     atkDelta,
     defDelta,

@@ -1,5 +1,10 @@
 import type { CellColor } from '../../engine/grid';
-import { GAME2_CONFIG, tierMultiplier } from './config';
+import {
+  GAME2_CONFIG,
+  STAT_SYSTEM_CONFIG,
+  getMaxInventoryCapacity,
+  tierMultiplier,
+} from './config';
 
 /**
  * ============================================================================
@@ -59,6 +64,9 @@ export type InventoryItem =
       epBonus: number;
       reqLevel: number;
       reqStr: number;
+      reqAgi?: number;
+      reqVit?: number;
+      reqEne?: number;
       value: number;
     }
   | {
@@ -78,6 +86,370 @@ export type InventoryItem =
       value: number;
     };
 
+export type PathId =
+  | 'wanderer'
+  | 'warrior'
+  | 'rogue'
+  | 'guardian'
+  | 'mage'
+  | 'duelist'
+  | 'knight'
+  | 'battle_mage'
+  | 'skirmisher'
+  | 'trickster'
+  | 'cleric';
+
+export interface PathDefinition {
+  id: PathId;
+  stats: readonly StatKey[];
+  title: string;
+  bonus: string;
+}
+
+export const CHARACTER_PATHS_TABLE: readonly PathDefinition[] = [
+  {
+    id: 'wanderer',
+    stats: [],
+    title: 'Wanderer',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.wanderer.maxHpPerRank} HP, +${STAT_SYSTEM_CONFIG.path.bonuses.wanderer.meleeAtkPerRank} ATK / rank`,
+  },
+  {
+    id: 'warrior',
+    stats: ['str'],
+    title: 'Warrior',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.warrior.meleeAtkPerRank} Melee ATK / rank`,
+  },
+  {
+    id: 'rogue',
+    stats: ['agi'],
+    title: 'Rogue',
+    bonus: `+${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.rogue.critPerRank * 100)}% Crit, +${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.rogue.dodgePerRank * 100)}% Dodge / rank`,
+  },
+  {
+    id: 'guardian',
+    stats: ['vit'],
+    title: 'Guardian',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.guardian.maxHpPerRank} HP, +${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.guardian.statusResistPerRank * 100)}% Resist / rank`,
+  },
+  {
+    id: 'mage',
+    stats: ['ene'],
+    title: 'Mage',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.mage.spellPowerPerRank} Spell, +${STAT_SYSTEM_CONFIG.path.bonuses.mage.epRegenBonusPerRank} EP Regen / rank`,
+  },
+  {
+    id: 'duelist',
+    stats: ['str', 'agi'],
+    title: 'Duelist',
+    bonus: `+${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.duelist.hitPerRank * 100)}% Hit, +${STAT_SYSTEM_CONFIG.path.bonuses.duelist.meleeAtkPerRank} ATK / rank`,
+  },
+  {
+    id: 'knight',
+    stats: ['str', 'vit'],
+    title: 'Knight',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.knight.defPerRank} DEF, +${STAT_SYSTEM_CONFIG.path.bonuses.knight.maxHpPerRank} HP / rank`,
+  },
+  {
+    id: 'battle_mage',
+    stats: ['str', 'ene'],
+    title: 'Battle Mage',
+    bonus: `+${STAT_SYSTEM_CONFIG.path.bonuses.battle_mage.maxEpPerRank} EP, +${STAT_SYSTEM_CONFIG.path.bonuses.battle_mage.meleeAtkPerRank} ATK / rank`,
+  },
+  {
+    id: 'skirmisher',
+    stats: ['agi', 'vit'],
+    title: 'Skirmisher',
+    bonus: `+${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.skirmisher.dodgePerRank * 100)}% Dodge, +${STAT_SYSTEM_CONFIG.path.bonuses.skirmisher.defPerRank} DEF / rank`,
+  },
+  {
+    id: 'trickster',
+    stats: ['agi', 'ene'],
+    title: 'Trickster',
+    bonus: `+${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.trickster.critPerRank * 100)}% Crit, +${STAT_SYSTEM_CONFIG.path.bonuses.trickster.spellPowerPerRank} Spell / rank`,
+  },
+  {
+    id: 'cleric',
+    stats: ['vit', 'ene'],
+    title: 'Cleric',
+    bonus: `+${Math.round(STAT_SYSTEM_CONFIG.path.bonuses.cleric.healMultPerRank * 100)}% Heal, +${STAT_SYSTEM_CONFIG.path.bonuses.cleric.spellPowerPerRank} Spell / rank`,
+  },
+];
+
+export interface ComputedCharacterPath {
+  id: PathId;
+  title: string;
+  rankTitle: string;
+  rankTier: number;
+  fullTitle: string;
+  investedTotal: number;
+  nextRankAt: number | null;
+  bonusDesc: string;
+  meleeAtkBonus: number;
+  defBonus: number;
+  maxHpBonus: number;
+  maxEpBonus: number;
+  hitBonus: number;
+  dodgeBonus: number;
+  critBonus: number;
+  statusResistBonus: number;
+  spellPowerBonus: number;
+  epRegenBonus: number;
+  healPowerMult: number;
+}
+
+export function computeCharacterPath(stats: StatBlock): ComputedCharacterPath {
+  const base = STAT_SYSTEM_CONFIG.baseStat;
+  const inv: Record<StatKey, number> = {
+    str: Math.max(0, Math.floor(stats.str) - base),
+    agi: Math.max(0, Math.floor(stats.agi) - base),
+    vit: Math.max(0, Math.floor(stats.vit) - base),
+    ene: Math.max(0, Math.floor(stats.ene) - base),
+  };
+  const investedTotal = inv.str + inv.agi + inv.vit + inv.ene;
+
+  const rankCfg =
+    STAT_SYSTEM_CONFIG.path.ranks.find((r) => investedTotal < r.maxInvestedExclusive) ??
+    STAT_SYSTEM_CONFIG.path.ranks[STAT_SYSTEM_CONFIG.path.ranks.length - 1]!;
+  const rankTier = rankCfg.tier;
+  const rankTitle = rankCfg.title;
+  const nextRankAt = Number.isFinite(rankCfg.maxInvestedExclusive)
+    ? rankCfg.maxInvestedExclusive
+    : null;
+
+  let pathId: PathId = 'wanderer';
+  if (investedTotal >= STAT_SYSTEM_CONFIG.path.minInvestedForPath) {
+    const order: StatKey[] = ['str', 'agi', 'vit', 'ene'];
+    const sorted = [...order].sort((a, b) => inv[b] - inv[a] || order.indexOf(a) - order.indexOf(b));
+    const top1 = sorted[0]!;
+    const top2 = sorted[1]!;
+    const top1Share = inv[top1] / investedTotal;
+    // Single-stat if >= 50% and not an exact 50/50 split between two top stats
+    const isExactTwoWayTie = inv[top1] === inv[top2] && inv[top1] * 2 === investedTotal;
+    if (top1Share >= STAT_SYSTEM_CONFIG.path.singleStatShareThreshold && !isExactTwoWayTie) {
+      const singleMap: Record<StatKey, PathId> = {
+        str: 'warrior',
+        agi: 'rogue',
+        vit: 'guardian',
+        ene: 'mage',
+      };
+      pathId = singleMap[top1];
+    } else {
+      const pair = [top1, top2].sort().join('+');
+      const hybridMap: Record<string, PathId> = {
+        'agi+str': 'duelist',
+        'str+vit': 'knight',
+        'ene+str': 'battle_mage',
+        'agi+vit': 'skirmisher',
+        'agi+ene': 'trickster',
+        'ene+vit': 'cleric',
+      };
+      pathId = hybridMap[pair] ?? 'wanderer';
+    }
+  }
+
+  const def =
+    CHARACTER_PATHS_TABLE.find((p) => p.id === pathId) ?? CHARACTER_PATHS_TABLE[0]!;
+  const b = STAT_SYSTEM_CONFIG.path.bonuses;
+
+  let meleeAtkBonus = 0;
+  let defBonus = 0;
+  let maxHpBonus = 0;
+  let maxEpBonus = 0;
+  let hitBonus = 0;
+  let dodgeBonus = 0;
+  let critBonus = 0;
+  let statusResistBonus = 0;
+  let spellPowerBonus = 0;
+  let epRegenBonus = 0;
+  let healPowerMult = 1;
+  let bonusDesc = '';
+
+  switch (pathId) {
+    case 'warrior':
+      meleeAtkBonus = b.warrior.meleeAtkPerRank * rankTier;
+      bonusDesc = `+${meleeAtkBonus} Melee ATK`;
+      break;
+    case 'rogue':
+      critBonus = b.rogue.critPerRank * rankTier;
+      dodgeBonus = b.rogue.dodgePerRank * rankTier;
+      bonusDesc = `+${Math.round(critBonus * 100)}% Crit, +${Math.round(dodgeBonus * 100)}% Dodge`;
+      break;
+    case 'guardian':
+      maxHpBonus = b.guardian.maxHpPerRank * rankTier;
+      statusResistBonus = b.guardian.statusResistPerRank * rankTier;
+      bonusDesc = `+${maxHpBonus} Max HP, +${Math.round(statusResistBonus * 100)}% Resist`;
+      break;
+    case 'mage':
+      spellPowerBonus = b.mage.spellPowerPerRank * rankTier;
+      epRegenBonus = b.mage.epRegenBonusPerRank * rankTier;
+      bonusDesc = `+${spellPowerBonus} Spell Pwr, +${epRegenBonus} EP Regen`;
+      break;
+    case 'duelist':
+      hitBonus = b.duelist.hitPerRank * rankTier;
+      meleeAtkBonus = b.duelist.meleeAtkPerRank * rankTier;
+      bonusDesc = `+${Math.round(hitBonus * 100)}% Hit, +${meleeAtkBonus} Melee ATK`;
+      break;
+    case 'knight':
+      defBonus = b.knight.defPerRank * rankTier;
+      maxHpBonus = b.knight.maxHpPerRank * rankTier;
+      bonusDesc = `+${defBonus} DEF, +${maxHpBonus} Max HP`;
+      break;
+    case 'battle_mage':
+      maxEpBonus = b.battle_mage.maxEpPerRank * rankTier;
+      meleeAtkBonus = b.battle_mage.meleeAtkPerRank * rankTier;
+      bonusDesc = `+${maxEpBonus} Max EP, +${meleeAtkBonus} Melee ATK`;
+      break;
+    case 'skirmisher':
+      dodgeBonus = b.skirmisher.dodgePerRank * rankTier;
+      defBonus = b.skirmisher.defPerRank * rankTier;
+      bonusDesc = `+${Math.round(dodgeBonus * 100)}% Dodge, +${defBonus} DEF`;
+      break;
+    case 'trickster':
+      critBonus = b.trickster.critPerRank * rankTier;
+      spellPowerBonus = b.trickster.spellPowerPerRank * rankTier;
+      bonusDesc = `+${Math.round(critBonus * 100)}% Crit, +${spellPowerBonus} Spell Pwr`;
+      break;
+    case 'cleric':
+      healPowerMult = 1 + b.cleric.healMultPerRank * rankTier;
+      spellPowerBonus = b.cleric.spellPowerPerRank * rankTier;
+      bonusDesc = `+${Math.round((healPowerMult - 1) * 100)}% Heal, +${spellPowerBonus} Spell Pwr`;
+      break;
+    default:
+      maxHpBonus = b.wanderer.maxHpPerRank * rankTier;
+      meleeAtkBonus = b.wanderer.meleeAtkPerRank * rankTier;
+      bonusDesc = `+${maxHpBonus} Max HP, +${meleeAtkBonus} Melee ATK`;
+      break;
+  }
+
+  return {
+    id: pathId,
+    title: def.title,
+    rankTitle,
+    rankTier,
+    fullTitle: `${rankTitle} ${def.title}`,
+    investedTotal,
+    nextRankAt,
+    bonusDesc,
+    meleeAtkBonus,
+    defBonus,
+    maxHpBonus,
+    maxEpBonus,
+    hitBonus,
+    dodgeBonus,
+    critBonus,
+    statusResistBonus,
+    spellPowerBonus,
+    epRegenBonus,
+    healPowerMult,
+  };
+}
+
+export interface ComputedStatEffects {
+  path: ComputedCharacterPath;
+  strAtk: number;
+  maxBagSlots: number;
+  bonusBagSlots: number;
+  hitChance: number;
+  agiHitBonusPct: number;
+  dodgeChance: number;
+  dodgeChancePct: number;
+  critChance: number;
+  critChancePct: number;
+  turnOrderChance: number;
+  turnOrderPct: number;
+  fleeChance: number;
+  fleeChancePct: number;
+  vitHpBonus: number;
+  vitDefBonus: number;
+  statusResist: number;
+  statusResistPct: number;
+  hpRegenSteps: number;
+  hpRegenAmount: number;
+  eneEpBonus: number;
+  spellPower: number;
+  epRegenSteps: number;
+  epRegenAmount: number;
+}
+
+export function computeHeroStatEffects(stats: StatBlock): ComputedStatEffects {
+  const cfg = STAT_SYSTEM_CONFIG;
+  const path = computeCharacterPath(stats);
+  const str = Math.max(0, Math.floor(stats.str));
+  const agi = Math.max(0, Math.floor(stats.agi));
+  const vit = Math.max(0, Math.floor(stats.vit));
+  const ene = Math.max(0, Math.floor(stats.ene));
+  const agiOverBase = Math.max(0, agi - cfg.baseStat);
+  const vitOverBase = Math.max(0, vit - cfg.baseStat);
+
+  const strAtk = Math.floor(str * cfg.str.meleeAtkPerPoint) + path.meleeAtkBonus;
+  const maxBagSlots = getMaxInventoryCapacity(str);
+  const bonusBagSlots = maxBagSlots - cfg.str.baseBackpackCapacity;
+
+  const agiHitBonus = agiOverBase * cfg.agi.hitPerPoint + path.hitBonus;
+  const hitChance = Math.max(
+    cfg.agi.minHitChance,
+    Math.min(cfg.agi.maxHitChance, cfg.agi.baseHitChance + agiHitBonus)
+  );
+  const dodgeChance = Math.min(
+    cfg.agi.maxDodgeChance,
+    cfg.agi.baseDodgeChance + agiOverBase * cfg.agi.dodgePerPoint + path.dodgeBonus
+  );
+  const critChance = Math.min(
+    cfg.agi.maxCritChance,
+    cfg.agi.baseCritChance + agiOverBase * cfg.agi.critPerPoint + path.critBonus
+  );
+  const turnOrderChance = Math.min(
+    cfg.agi.maxTurnOrderChance,
+    cfg.agi.turnOrderBaseChance + agiOverBase * cfg.agi.turnOrderPerPoint
+  );
+  const fleeChance = Math.min(
+    cfg.agi.maxFleeChance,
+    cfg.agi.fleeBaseChance + agiOverBase * cfg.agi.fleePerPoint
+  );
+
+  const vitHpBonus = vit * cfg.vit.hpPerPoint + path.maxHpBonus;
+  const vitDefBonus = Math.floor(vit * cfg.vit.defPerPoint) + path.defBonus;
+  const statusResist = Math.min(
+    cfg.vit.maxStatusResist,
+    cfg.vit.baseStatusResist + vitOverBase * cfg.vit.statusResistPerPoint + path.statusResistBonus
+  );
+  const hpRegenSteps = GAME2_CONFIG.hpRegenInterval(vit);
+  const hpRegenAmount = 1 + Math.floor(vit / cfg.vit.hpRegenBonusEvery);
+
+  const eneEpBonus = ene * cfg.ene.epPerPoint + path.maxEpBonus;
+  const spellPower =
+    Math.round(cfg.ene.spellPowerBase + ene * cfg.ene.spellPowerPerPoint) + path.spellPowerBonus;
+  const epRegenSteps = GAME2_CONFIG.epRegenInterval(ene);
+  const epRegenAmount = 1 + Math.floor(ene / cfg.ene.epRegenBonusEvery) + path.epRegenBonus;
+
+  return {
+    path,
+    strAtk,
+    maxBagSlots,
+    bonusBagSlots,
+    hitChance,
+    agiHitBonusPct: Math.round(agiHitBonus * 100),
+    dodgeChance,
+    dodgeChancePct: Math.round(dodgeChance * 100),
+    critChance,
+    critChancePct: Math.round(critChance * 100),
+    turnOrderChance,
+    turnOrderPct: Math.round(turnOrderChance * 100),
+    fleeChance,
+    fleeChancePct: Math.round(fleeChance * 100),
+    vitHpBonus,
+    vitDefBonus,
+    statusResist,
+    statusResistPct: Math.round(statusResist * 100),
+    hpRegenSteps,
+    hpRegenAmount,
+    eneEpBonus,
+    spellPower,
+    epRegenSteps,
+    epRegenAmount,
+  };
+}
+
 export interface PotionDef {
   id: PotionId;
   name: string;
@@ -89,11 +461,16 @@ export interface PotionDef {
 }
 
 export interface SkillDef {
-  id: 'power_strike' | 'heal' | 'guard';
+  id: string;
+  category: 'skill' | 'spell';
   name: string;
+  shortTag: string;
   unlockLevel: number;
+  reqEne?: number;
   epCost: number;
+  shortEffect: string;
   description: string;
+  requiresTarget?: boolean;
 }
 
 export type WallPropKind =
@@ -185,26 +562,78 @@ export const QUEST_KIND_LABELS: Record<QuestKind, { short: string; full: string 
 export const SKILLS: readonly SkillDef[] = [
   {
     id: 'power_strike',
+    category: 'skill',
     name: 'POWER STRIKE',
+    shortTag: 'PS',
     unlockLevel: 1,
     epCost: 6,
-    description: 'Heavy blow for ~1.75x melee damage.',
+    shortEffect: '1.75x+3 melee blow',
+    description: 'Heavy blow for 1.75x melee damage + 3.',
+    requiresTarget: true,
   },
   {
     id: 'heal',
+    category: 'skill',
     name: 'HEAL',
+    shortTag: 'HL',
     unlockLevel: 5,
     epCost: 8,
-    description: 'Restore 35% + Energy*2 HP.',
+    shortEffect: '30% HP + Spell*1.5',
+    description: 'Restore 30% Max HP + Spell Power * 1.5.',
   },
   {
     id: 'guard',
+    category: 'skill',
     name: 'GUARD',
+    shortTag: 'GD',
     unlockLevel: 10,
     epCost: 7,
-    description: 'Reduce incoming damage for 3 turns.',
+    shortEffect: '-55% DMG (3 turns)',
+    description: 'Reduce incoming damage by 55% for 3 turns.',
   },
 ];
+
+export const SPELLS: readonly SkillDef[] = [];
+
+export const ALL_ABILITIES: readonly SkillDef[] = [...SKILLS, ...SPELLS];
+
+export function getAbilityById(id: string | null | undefined): SkillDef | null {
+  if (!id) return null;
+  return ALL_ABILITIES.find((a) => a.id === id) ?? null;
+}
+
+export function getAbilityShortTag(id: string): string {
+  const found = getAbilityById(id);
+  if (found) return found.shortTag;
+  return id.slice(0, 2).toUpperCase().padEnd(2, '-');
+}
+
+export function getWeaponShortTag(name: string): string {
+  const words = name.trim().toUpperCase().split(/\s+/).filter(Boolean);
+  const last = words[words.length - 1] ?? 'WPN';
+  if (last.includes('DAGGER')) return 'DG';
+  if (last.includes('SWORD') || last.includes('BLADE')) return 'SW';
+  if (last.includes('STAFF')) return 'ST';
+  if (last.includes('WAND')) return 'WN';
+  if (last.includes('BOW')) return 'BW';
+  if (last.includes('AXE')) return 'AX';
+  if (last.includes('MACE') || last.includes('HAMMER')) return 'MC';
+  if (last.includes('SPEAR') || last.includes('LANCE')) return 'SP';
+  return last.slice(0, 2).padEnd(2, 'X');
+}
+
+export function getPotionShortTag(potionId: PotionId, count: number): string {
+  const prefix =
+    potionId === 'pot_small'
+      ? 'S'
+      : potionId === 'pot_med'
+        ? 'M'
+        : potionId === 'pot_large'
+          ? 'L'
+          : 'E';
+  const cStr = count > 9 ? '+' : String(Math.max(0, count));
+  return `${prefix}${cStr}`;
+}
 
 export const POTION_DEFS: Record<PotionId, PotionDef> = {
   pot_small: {
@@ -2120,38 +2549,230 @@ const TIER_PREFIXES = [
   'ECHO',
 ];
 
-const WEAPON_BASES = [
-  'DAGGER',
-  'SHORTSWORD',
-  'BROADSWORD',
-  'GREATSWORD',
-  'WAR AXE',
-  'FLAIL',
-  'SCYTHE',
-  'RUNEBLADE',
+interface GearArchetypeEntry {
+  base: string;
+  primaryStat: StatKey;
+}
+
+const WEAPON_ARCHETYPES: readonly (readonly GearArchetypeEntry[])[] = [
+  // Tier 1
+  [
+    { base: 'DAGGER', primaryStat: 'agi' },
+    { base: 'SHORTSWORD', primaryStat: 'str' },
+    { base: 'OAK WAND', primaryStat: 'ene' },
+  ],
+  // Tier 2
+  [
+    { base: 'SHORTBOW', primaryStat: 'agi' },
+    { base: 'BROADSWORD', primaryStat: 'str' },
+    { base: 'ASH STAFF', primaryStat: 'ene' },
+  ],
+  // Tier 3
+  [
+    { base: 'HUNTER BOW', primaryStat: 'agi' },
+    { base: 'WAR AXE', primaryStat: 'str' },
+    { base: 'RUNE WAND', primaryStat: 'ene' },
+  ],
+  // Tier 4
+  [
+    { base: 'STILETTO', primaryStat: 'agi' },
+    { base: 'GREATSWORD', primaryStat: 'str' },
+    { base: 'ARCANE STAFF', primaryStat: 'ene' },
+  ],
+  // Tier 5
+  [
+    { base: 'RECURVE BOW', primaryStat: 'agi' },
+    { base: 'FLAIL', primaryStat: 'str' },
+    { base: 'CRYSTAL WAND', primaryStat: 'ene' },
+  ],
+  // Tier 6
+  [
+    { base: 'SHADOW BLADE', primaryStat: 'agi' },
+    { base: 'SCYTHE', primaryStat: 'str' },
+    { base: 'ELDER STAFF', primaryStat: 'ene' },
+  ],
+  // Tier 7
+  [
+    { base: 'LONGBOW', primaryStat: 'agi' },
+    { base: 'BATTLE HAMMER', primaryStat: 'str' },
+    { base: 'VOID WAND', primaryStat: 'ene' },
+  ],
+  // Tier 8
+  [
+    { base: 'ECLIPSE BOW', primaryStat: 'agi' },
+    { base: 'RUNEBLADE', primaryStat: 'str' },
+    { base: 'ASTRAL STAFF', primaryStat: 'ene' },
+  ],
 ];
 
-const ARMOR_BASES = [
-  'TUNIC',
-  'LEATHER',
-  'RINGMAIL',
-  'CHAINMAIL',
-  'SCALE ARMOR',
-  'PLATE MAIL',
-  'WARDPLATE',
-  'ROYAL PLATE',
+const ARMOR_ARCHETYPES: readonly (readonly GearArchetypeEntry[])[] = [
+  // Tier 1
+  [
+    { base: 'TUNIC', primaryStat: 'agi' },
+    { base: 'RINGMAIL', primaryStat: 'str' },
+    { base: 'ACOLYTE ROBE', primaryStat: 'ene' },
+  ],
+  // Tier 2
+  [
+    { base: 'LEATHER VEST', primaryStat: 'agi' },
+    { base: 'CHAINMAIL', primaryStat: 'str' },
+    { base: 'MAGE VESTMENT', primaryStat: 'ene' },
+  ],
+  // Tier 3
+  [
+    { base: 'SCOUT JERKIN', primaryStat: 'agi' },
+    { base: 'SCALE ARMOR', primaryStat: 'str' },
+    { base: 'WARDEN MAIL', primaryStat: 'vit' },
+  ],
+  // Tier 4
+  [
+    { base: 'SHADOW CLOAK', primaryStat: 'agi' },
+    { base: 'PLATE MAIL', primaryStat: 'str' },
+    { base: 'RUNE ROBE', primaryStat: 'ene' },
+  ],
+  // Tier 5
+  [
+    { base: 'NIGHTHIDE', primaryStat: 'agi' },
+    { base: 'HEAVY PLATE', primaryStat: 'str' },
+    { base: 'BASTION MAIL', primaryStat: 'vit' },
+  ],
+  // Tier 6
+  [
+    { base: 'WIND GARB', primaryStat: 'agi' },
+    { base: 'WARDPLATE', primaryStat: 'str' },
+    { base: 'ARCANE ROBE', primaryStat: 'ene' },
+  ],
+  // Tier 7
+  [
+    { base: 'PHANTOM SHROUD', primaryStat: 'agi' },
+    { base: 'TITAN PLATE', primaryStat: 'str' },
+    { base: 'AEGIS ARMOR', primaryStat: 'vit' },
+  ],
+  // Tier 8
+  [
+    { base: 'ECLIPSE SHROUD', primaryStat: 'agi' },
+    { base: 'ROYAL PLATE', primaryStat: 'str' },
+    { base: 'ASTRAL ROBE', primaryStat: 'ene' },
+  ],
 ];
 
-const CHARM_BASES = [
-  'PEBBLE',
-  'TALISMAN',
-  'AMULET',
-  'PENDANT',
-  'SIGIL',
-  'MEDALLION',
-  'RELIC',
-  'CROWN',
+const CHARM_ARCHETYPES: readonly (readonly GearArchetypeEntry[])[] = [
+  [{ base: 'PEBBLE', primaryStat: 'vit' }],
+  [
+    { base: 'TALISMAN', primaryStat: 'ene' },
+    { base: 'FEATHER CHARM', primaryStat: 'agi' },
+  ],
+  [
+    { base: 'AMULET', primaryStat: 'ene' },
+    { base: 'WARD STONE', primaryStat: 'vit' },
+  ],
+  [
+    { base: 'PENDANT', primaryStat: 'ene' },
+    { base: 'SWIFT RING', primaryStat: 'agi' },
+  ],
+  [
+    { base: 'SIGIL', primaryStat: 'ene' },
+    { base: 'WAR CREST', primaryStat: 'str' },
+  ],
+  [
+    { base: 'MEDALLION', primaryStat: 'vit' },
+    { base: 'SHADOW SEAL', primaryStat: 'agi' },
+  ],
+  [
+    { base: 'RELIC', primaryStat: 'vit' },
+    { base: 'ARCANE ORB', primaryStat: 'ene' },
+  ],
+  [
+    { base: 'CROWN', primaryStat: 'vit' },
+    { base: 'ECHO SIGIL', primaryStat: 'ene' },
+  ],
 ];
+
+export function getGearRequirements(
+  item: Pick<
+    Extract<InventoryItem, { kind: 'gear' }>,
+    'reqLevel' | 'reqStr' | 'reqAgi' | 'reqVit' | 'reqEne'
+  >
+): { level: number; str: number; agi: number; vit: number; ene: number } {
+  return {
+    level: Math.max(1, item.reqLevel ?? 1),
+    str: Math.max(0, item.reqStr ?? 0),
+    agi: Math.max(0, item.reqAgi ?? 0),
+    vit: Math.max(0, item.reqVit ?? 0),
+    ene: Math.max(0, item.reqEne ?? 0),
+  };
+}
+
+export function inferGearArchetypeStat(name: string, slot: EquipSlot): StatKey {
+  const up = name.toUpperCase();
+  if (
+    up.includes('STAFF') ||
+    up.includes('WAND') ||
+    up.includes('ROBE') ||
+    up.includes('VESTMENT') ||
+    up.includes('ORB') ||
+    up.includes('TALISMAN') ||
+    up.includes('SIGIL') ||
+    up.includes('AMULET') ||
+    up.includes('PENDANT') ||
+    up.includes('DUSK CHARM') ||
+    up.includes('PEARL CHARM')
+  ) {
+    return 'ene';
+  }
+  if (
+    up.includes('BOW') ||
+    up.includes('DAGGER') ||
+    up.includes('STILETTO') ||
+    up.includes('SHADOW BLADE') ||
+    up.includes('LEATHER') ||
+    up.includes('TUNIC') ||
+    up.includes('JERKIN') ||
+    up.includes('CLOAK') ||
+    up.includes('HIDE') ||
+    up.includes('GARB') ||
+    up.includes('SHROUD') ||
+    up.includes('FEATHER') ||
+    up.includes('SWIFT')
+  ) {
+    return 'agi';
+  }
+  if (
+    slot === 'charm' ||
+    up.includes('WARDEN') ||
+    up.includes('BASTION') ||
+    up.includes('AEGIS') ||
+    up.includes('CROWN') ||
+    up.includes('MEDALLION') ||
+    up.includes('RELIC') ||
+    up.includes('PEBBLE') ||
+    up.includes('GRAVE CHARM') ||
+    up.includes('FOREST CHARM')
+  ) {
+    return up.includes('CREST') ? 'str' : 'vit';
+  }
+  return 'str';
+}
+
+export function buildGearStatRequirements(
+  primaryStat: StatKey,
+  tier: number,
+  rollFactor = 0.5
+): { reqStr: number; reqAgi: number; reqVit: number; reqEne: number } {
+  const t = Math.max(1, Math.min(8, Math.round(tier)));
+  const baseReq = STAT_SYSTEM_CONFIG.gearReq.primaryByTier[t] ?? 5;
+  const spread = STAT_SYSTEM_CONFIG.gearReq.spreadByTier[t] ?? 0;
+  const reqVal = Math.min(
+    STAT_SYSTEM_CONFIG.gearReq.maxLateTierStatReq,
+    baseReq + Math.round(Math.max(0, Math.min(1, rollFactor)) * spread)
+  );
+  return {
+    reqStr: primaryStat === 'str' ? reqVal : 0,
+    reqAgi: primaryStat === 'agi' ? reqVal : 0,
+    reqVit: primaryStat === 'vit' ? reqVal : 0,
+    reqEne: primaryStat === 'ene' ? reqVal : 0,
+  };
+}
 
 let uidCounter = 1;
 export function nextItemUid(prefix = 'it'): string {
@@ -2172,6 +2793,9 @@ export function createStarterWeapon(): Extract<InventoryItem, { kind: 'gear' }> 
     epBonus: 0,
     reqLevel: 1,
     reqStr: 5,
+    reqAgi: 5,
+    reqVit: 0,
+    reqEne: 0,
     value: 12,
   };
 }
@@ -2189,6 +2813,9 @@ export function createStarterArmor(): Extract<InventoryItem, { kind: 'gear' }> {
     epBonus: 0,
     reqLevel: 1,
     reqStr: 5,
+    reqAgi: 5,
+    reqVit: 0,
+    reqEne: 0,
     value: 10,
   };
 }
@@ -2298,66 +2925,86 @@ export function createPotionItem(potionId: PotionId): Extract<InventoryItem, { k
 export function generateGear(
   tier: number,
   slot: EquipSlot,
-  rng: () => number = Math.random
+  rng: () => number = Math.random,
+  forcedArchetype?: StatKey
 ): Extract<InventoryItem, { kind: 'gear' }> {
   const t = Math.max(1, Math.min(8, Math.round(tier)));
   const prefix = TIER_PREFIXES[t - 1]!;
-  const roll = Math.floor(rng() * 3);
-  const reqLevel = Math.max(1, (t - 1) * 4 + 1);
-  const reqStr = slot === 'charm' ? 5 : Math.max(5, 4 + t * 2 + roll);
+  const r1 = rng();
+  const r2 = rng();
+  const roll = Math.floor(r1 * 3);
+  const reqLevel =
+    t <= 1 ? 1 : Math.min(GAME2_CONFIG.maxLevel, (t - 1) * STAT_SYSTEM_CONFIG.gearReq.levelReqPerTierAbove1 + 1);
 
   if (slot === 'weapon') {
-    const base = WEAPON_BASES[Math.min(WEAPON_BASES.length - 1, t - 1 + (roll === 2 ? 1 : 0))]!;
+    const pool = WEAPON_ARCHETYPES[t - 1] ?? WEAPON_ARCHETYPES[0]!;
+    const picked =
+      (forcedArchetype ? pool.find((e) => e.primaryStat === forcedArchetype) : undefined) ??
+      pool[Math.floor(r2 * pool.length) % pool.length]!;
+    const reqs = buildGearStatRequirements(picked.primaryStat, t, r1);
     const atkBonus = Math.round(3 + t * 3.5 + roll * 2);
+    const epBonus = picked.primaryStat === 'ene' ? 4 + t * 4 : 0;
     return {
       uid: nextItemUid('wpn'),
       kind: 'gear',
       slot: 'weapon',
-      name: `${prefix} ${base}`,
+      name: `${prefix} ${picked.base}`,
       tier: t,
       atkBonus,
       defBonus: 0,
       hpBonus: 0,
-      epBonus: 0,
+      epBonus,
       reqLevel,
-      reqStr,
+      ...reqs,
       value: 25 + t * 35 + roll * 15,
     };
   }
 
   if (slot === 'armor') {
-    const base = ARMOR_BASES[Math.min(ARMOR_BASES.length - 1, t - 1 + (roll === 2 ? 1 : 0))]!;
-    const defBonus = Math.round(2 + t * 2.2 + roll);
-    const hpBonus = t >= 3 ? t * 4 : 0;
+    const pool = ARMOR_ARCHETYPES[t - 1] ?? ARMOR_ARCHETYPES[0]!;
+    const picked =
+      (forcedArchetype ? pool.find((e) => e.primaryStat === forcedArchetype) : undefined) ??
+      pool[Math.floor(r2 * pool.length) % pool.length]!;
+    const reqs = buildGearStatRequirements(picked.primaryStat, t, r1);
+    const defBonus = Math.round(
+      2 + t * 2.2 + roll + (picked.primaryStat === 'str' ? Math.floor(t / 2) : 0)
+    );
+    const hpBonus =
+      picked.primaryStat === 'vit' ? 6 + t * 6 : t >= 3 ? t * 4 : 0;
+    const epBonus = picked.primaryStat === 'ene' ? 4 + t * 4 : 0;
     return {
       uid: nextItemUid('arm'),
       kind: 'gear',
       slot: 'armor',
-      name: `${prefix} ${base}`,
+      name: `${prefix} ${picked.base}`,
       tier: t,
       atkBonus: 0,
       defBonus,
       hpBonus,
-      epBonus: 0,
+      epBonus,
       reqLevel,
-      reqStr,
+      ...reqs,
       value: 24 + t * 34 + roll * 14,
     };
   }
 
-  const base = CHARM_BASES[Math.min(CHARM_BASES.length - 1, t - 1)]!;
+  const pool = CHARM_ARCHETYPES[t - 1] ?? CHARM_ARCHETYPES[0]!;
+  const picked =
+    (forcedArchetype ? pool.find((e) => e.primaryStat === forcedArchetype) : undefined) ??
+    pool[Math.floor(r2 * pool.length) % pool.length]!;
+  const reqs = buildGearStatRequirements(picked.primaryStat, t, r1);
   return {
     uid: nextItemUid('chm'),
     kind: 'gear',
     slot: 'charm',
-    name: `${prefix} ${base}`,
+    name: `${prefix} ${picked.base}`,
     tier: t,
     atkBonus: t >= 4 ? Math.floor(t / 2) : 0,
     defBonus: Math.max(1, Math.floor(t / 2)),
     hpBonus: 6 + t * 5,
     epBonus: 4 + t * 3,
     reqLevel,
-    reqStr: 5,
+    ...reqs,
     value: 30 + t * 40 + roll * 12,
   };
 }
